@@ -86,9 +86,21 @@ export async function apiListAudioDevices(): Promise<AudioDeviceInfo[]> {
 
 export async function apiStartRecording(
   sourceMode: AudioSourceMode,
-  deviceId: string | null
+  deviceId: string | null,
+  noteId?: string | null
 ): Promise<RecordingStatus> {
-  return invoke<RecordingStatus>('start_recording', { sourceMode, deviceId });
+  return invoke<RecordingStatus>('start_recording', {
+    sourceMode,
+    deviceId,
+    noteId: noteId ?? null,
+  });
+}
+
+export async function apiGetDeviceIdentity(): Promise<{
+  device_id: string;
+  device_name: string;
+}> {
+  return invoke('get_device_identity');
 }
 
 export async function apiPauseRecording(): Promise<RecordingStatus> {

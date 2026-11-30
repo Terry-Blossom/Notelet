@@ -63,6 +63,7 @@ import { useTauriEvent } from '../lib/tauriEvents';
 import { NoteChatPopup } from './note-editor/NoteChatPopup';
 import { NoteMemoPanel } from './note-editor/NoteMemoPanel';
 import { NoteRecordingPill } from './note-editor/NoteRecordingPill';
+import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
 import { NotionSyncBadge } from './NotionSyncBadge';
@@ -110,6 +111,7 @@ interface NoteEditorViewProps {
   openNoteSeq?: number;
   pendingSeekMs?: number | null;
   recordingNoteId?: string | null;
+  localDeviceId?: string | null;
   settings: AppSettings;
   recipes: Recipe[];
   secretStatus: SecretStatus | null;
@@ -156,6 +158,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   openNoteSeq = 0,
   pendingSeekMs = null,
   recordingNoteId = null,
+  localDeviceId = null,
   settings,
   secretStatus,
   transcribing,
@@ -654,6 +657,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const isExternalRecording =
     recordingStatus?.state === 'recording' || recordingStatus?.state === 'paused';
   const isRecording = isExternalRecording || localRecording;
+  const otherDeviceRecording = resolveOtherDeviceRecording(note, localDeviceId);
+  const showOtherDeviceBanner =
+    Boolean(otherDeviceRecording) && recordingNoteId !== note.id && !isRecording;
   const isProcessing = transcribing || localProcessing;
 
   const prevExtRecRef = useRef(isExternalRecording);
@@ -2243,6 +2249,11 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           })()
         ) : (
           <>
+        {showOtherDeviceBanner && otherDeviceRecording && (
+          <div className="remote-recording-banner" role="status">
+            {t('他のデバイスで録音中（{0}）', [otherDeviceRecording.device_name])}
+          </div>
+        )}
         {/* Header */}
         <header className="note-header">
           <textarea

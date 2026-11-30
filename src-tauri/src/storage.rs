@@ -1320,6 +1320,7 @@ mod migration_tests {
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
+            notion_remote_recording: None,
         }
     }
 

@@ -99,6 +99,7 @@ export const dict: Record<string, string> = {
   '録音エラー（途中データを保護）': 'Recording error (partial data preserved)',
   '一時停止中': 'Paused',
   '録音中': 'Recording',
+  '他のデバイスで録音中（{0}）': 'Recording on another device ({0})',
   '再開': 'Resume',
   '一時停止': 'Pause',
   '無音を検出': 'Silence detected',

@@ -35,10 +35,139 @@ struct AppState {
     data: Mutex<AppDataSnapshot>,
     recording_epoch: std::sync::atomic::AtomicU64,
     recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
+    active_recording_note_id: Mutex<Option<String>>,
+}
+
+const RECORDING_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+
+fn local_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "Notelet".to_string())
+}
+
+fn ensure_settings_device_id(settings: &mut models::AppSettings) -> String {
+    if settings
+        .device_id
+        .as_ref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        settings.device_id = Some(uuid::Uuid::new_v4().to_string());
+    }
+    settings.device_id.clone().unwrap_or_default()
+}
+
+fn resolve_peer_remote_recording(
+    status: Option<&notion::NotionRecordingStatus>,
+    local_device_id: &str,
+) -> Option<models::NotionRemoteRecordingInfo> {
+    let raw = status?;
+    if !notion::recording_status_visible_to_peer(raw, local_device_id, chrono::Utc::now()) {
+        return None;
+    }
+    Some(models::NotionRemoteRecordingInfo {
+        device_id: raw.device_id.clone(),
+        device_name: raw.device_name.clone(),
+        heartbeat_at: raw.heartbeat_at.clone(),
+    })
+}
+
+async fn write_recording_heartbeat_for_note(
+    state: &AppState,
+    note_id: &str,
+) -> Result<(), String> {
+    let (page_id, device_id, device_name) = {
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let device_id = ensure_settings_device_id(&mut data.settings);
+        let note = data
+            .notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .ok_or_else(|| "ノートが見つかりません".to_string())?;
+        let page_id = note
+            .notion_sync
+            .page_id
+            .clone()
+            .ok_or_else(|| "Notion ページ ID がありません".to_string())?;
+        (page_id, device_id, local_device_name())
+    };
+    let status = notion::NotionRecordingStatus {
+        device_id,
+        device_name,
+        heartbeat_at: chrono::Utc::now().to_rfc3339(),
+    };
+    notion::patch_notion_recording_status(&page_id, Some(&status)).await
+}
+
+async fn clear_recording_heartbeat_for_note(
+    state: &AppState,
+    note_id: &str,
+) -> Result<(), String> {
+    let page_id = {
+        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let note = data
+            .notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .ok_or_else(|| "ノートが見つかりません".to_string())?;
+        note.notion_sync.page_id.clone()
+    };
+    let Some(page_id) = page_id else {
+        return Ok(());
+    };
+    notion::patch_notion_recording_status(&page_id, None).await
+}
+
+fn spawn_recording_notion_heartbeat(app: tauri::AppHandle, note_id: String, epoch: u64) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if let Err(err) = write_recording_heartbeat_for_note(state.inner(), &note_id).await {
+            eprintln!("recording heartbeat failed: {err}");
+        }
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(RECORDING_HEARTBEAT_INTERVAL_SECS))
+                .await;
+            let st = app.state::<AppState>();
+            if st.recording_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                break;
+            }
+            let rec_state = {
+                let audio = st.audio.lock().unwrap_or_else(|e| e.into_inner());
+                audio.status().state
+            };
+            if rec_state == "idle" || rec_state == "error" {
+                break;
+            }
+            if rec_state != "recording" {
+                continue;
+            }
+            if let Err(err) = write_recording_heartbeat_for_note(st.inner(), &note_id).await {
+                eprintln!("recording heartbeat failed: {err}");
+            }
+        }
+    });
 }
 
 fn enforce_always_on_notion_viewer(settings: &mut AppSettings) {
     settings.notion_viewer_mode = true;
+}
+
+#[derive(serde::Serialize)]
+struct DeviceIdentity {
+    device_id: String,
+    device_name: String,
+}
+
+#[tauri::command]
+fn get_device_identity(state: State<AppState>) -> Result<DeviceIdentity, String> {
+    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let device_id = ensure_settings_device_id(&mut data.settings);
+    storage::save_snapshot(&data)?;
+    Ok(DeviceIdentity {
+        device_id,
+        device_name: local_device_name(),
+    })
 }
 
 #[tauri::command]
@@ -571,6 +700,7 @@ async fn start_recording(
     state: State<'_, AppState>,
     source_mode: AudioSourceMode,
     device_id: Option<String>,
+    note_id: Option<String>,
 ) -> Result<RecordingStatus, String> {
     let settings = {
         let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,6 +754,17 @@ async fn start_recording(
     if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
         let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         let _ = overlay::show_overlay_window(&app, &win, &mut data.settings);
+    }
+
+    if let Some(note_id) = note_id.filter(|s| !s.trim().is_empty()) {
+        {
+            let mut active = state
+                .active_recording_note_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *active = Some(note_id.clone());
+        }
+        spawn_recording_notion_heartbeat(app.clone(), note_id, epoch);
     }
 
     let app_handle = app.clone();
@@ -842,6 +983,18 @@ fn resize_recording_overlay(
 #[tauri::command]
 fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingStatus {
     state.recording_notification.on_recording_stopped();
+    let note_id = state
+        .active_recording_note_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(note_id) = note_id {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app_handle.state::<AppState>();
+            let _ = clear_recording_heartbeat_for_note(st.inner(), &note_id).await;
+        });
+    }
     if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
         let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         if overlay::save_overlay_position_from_window(&app, &win, &mut data.settings) {
@@ -1977,17 +2130,22 @@ fn parse_rfc3339_millis(s: &str) -> i64 {
 
 #[tauri::command]
 async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
-    let (settings, known_timestamps) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = std::collections::HashMap::new();
+    let (settings, known_timestamps, known_fingerprints, local_device_id) = {
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let local_device_id = ensure_settings_device_id(&mut data.settings);
+        let mut timestamps = std::collections::HashMap::new();
+        let mut fingerprints = std::collections::HashMap::new();
         for n in &data.notes {
             if let Some(ref pid) = n.notion_sync.page_id {
-                map.insert(pid.clone(), notion_pull_reference_timestamp(n));
+                timestamps.insert(pid.clone(), notion_pull_reference_timestamp(n));
+                if let Some(ref fp) = n.notion_sync.last_synced_fingerprint {
+                    fingerprints.insert(pid.clone(), fp.clone());
+                }
             }
         }
-        (data.settings.clone(), map)
+        (data.settings.clone(), timestamps, fingerprints, local_device_id)
     };
-    let pulled = notion::pull_notes_from_notion(&settings, &known_timestamps).await?;
+    let pulled = notion::pull_notes_from_notion(&settings, &known_timestamps, &known_fingerprints).await?;
 
     let mut pulled_page_ids = std::collections::HashSet::new();
     for item in &pulled {
@@ -2037,8 +2195,11 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
             let space_name = item.space_name;
             let blocks_loaded = item.blocks_loaded;
             let pulled_chats = item.chat_sessions;
+            let remote_recording =
+                resolve_peer_remote_recording(item.remote_recording.as_ref(), &local_device_id);
             let notion_ts = parse_rfc3339_millis(&note.updated_at);
             let page_id_opt = note.notion_sync.page_id.clone();
+            note.notion_remote_recording = remote_recording.clone();
 
             // Check local deletion tombstone first (Last-Write-Wins)
             if let Some(ref pid) = page_id_opt {
@@ -2067,6 +2228,17 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                     .iter()
                     .position(|n| n.notion_sync.page_id.as_ref() == Some(page_id))
                 {
+                    data.notes[idx].notion_remote_recording = remote_recording.clone();
+                    if blocks_loaded {
+                        if let (Some(local_fp), Some(pulled_fp)) = (
+                            data.notes[idx].notion_sync.last_synced_fingerprint.as_deref(),
+                            note.notion_sync.last_synced_fingerprint.as_deref(),
+                        ) {
+                            if local_fp == pulled_fp {
+                                continue;
+                            }
+                        }
+                    }
                     let local_ts = parse_rfc3339_millis(&data.notes[idx].updated_at);
                     let has_pending_local_edits = data.notes[idx].notion_sync.status != "synced";
                     if !blocks_loaded || has_pending_local_edits || local_ts >= notion_ts {
@@ -2625,6 +2797,8 @@ pub fn run() {
     storage::migrate_legacy_app_data();
     let mut snapshot = storage::load_snapshot();
     enforce_always_on_notion_viewer(&mut snapshot.settings);
+    ensure_settings_device_id(&mut snapshot.settings);
+    let _ = storage::save_snapshot(&snapshot);
     let app_state = AppState {
         audio: Mutex::new(AudioManager::new()),
         data: Mutex::new(snapshot),
@@ -2632,6 +2806,7 @@ pub fn run() {
         recording_notification: std::sync::Arc::new(
             recording_notification::RecordingNotificationController::new(),
         ),
+        active_recording_note_id: Mutex::new(None),
     };
 
     let builder = tauri::Builder::default()
@@ -2840,6 +3015,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_device_identity,
             get_snapshot,
             save_settings,
             save_note,
@@ -2957,6 +3133,7 @@ mod tests {
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
+            notion_remote_recording: None,
         }
     }
 

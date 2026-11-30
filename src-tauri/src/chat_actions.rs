@@ -450,6 +450,7 @@ pub(super) fn apply_chat_actions(
                     storage_mode: "local".to_string(),
                     pinned: false,
                     summary_history: Vec::new(),
+                    notion_remote_recording: None,
                 };
                 storage::upsert_note(data, note);
                 results.push(models::ChatActionResult {

@@ -94,6 +94,13 @@ pub struct ActionItem {
     pub done: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotionRemoteRecordingInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub heartbeat_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NotionSyncState {
     pub page_id: Option<String>,
@@ -151,6 +158,9 @@ pub struct Note {
     pub pinned: bool,
     #[serde(default)]
     pub summary_history: Vec<SummaryRevision>,
+    /// 他デバイスでの録音状態（Notion から Pull した表示用メタデータ）。
+    #[serde(default)]
+    pub notion_remote_recording: Option<NotionRemoteRecordingInfo>,
 }
 
 fn default_storage_mode() -> String {
@@ -312,6 +322,9 @@ pub struct AppSettings {
     pub preferred_mic_device_id: Option<String>,
     #[serde(default)]
     pub show_transcript_on_lock_screen: bool,
+    /// このインストールを識別する UUID（デバイス間の録音状態共有に使用）。
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -444,6 +457,7 @@ impl Default for AppSettings {
             calendar_reminder_enabled: false,
             preferred_mic_device_id: None,
             show_transcript_on_lock_screen: false,
+            device_id: None,
         }
     }
 }

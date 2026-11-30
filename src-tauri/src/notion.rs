@@ -10,6 +10,15 @@ use uuid::Uuid;
 
 const NOTION_VERSION: &str = "2022-06-28";
 const DEFAULT_NOTION_API_BASE: &str = "https://api.notion.com/v1";
+pub const RECORDING_STATUS_PROP: &str = "Notelet Recording";
+pub const RECORDING_STALE_SECS: i64 = 180;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotionRecordingStatus {
+    pub device_id: String,
+    pub device_name: String,
+    pub heartbeat_at: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct FetchedNotionPage {
@@ -27,6 +36,7 @@ pub struct PulledNotionNote {
     pub space_name: String,
     pub blocks_loaded: bool,
     pub chat_sessions: Vec<PopupChatSession>,
+    pub remote_recording: Option<NotionRecordingStatus>,
 }
 
 fn build_http_client(base_url: &str) -> reqwest::Client {
@@ -282,6 +292,12 @@ async fn ensure_database_schema_with_base_url(
     }
     if !has_pages {
         patch_props.insert("ページ数".to_string(), json!({ "number": { "format": "number" } }));
+    }
+    let has_recording = props
+        .map(|p| p.contains_key(RECORDING_STATUS_PROP))
+        .unwrap_or(false);
+    if !has_recording {
+        patch_props.insert(RECORDING_STATUS_PROP.to_string(), json!({ "rich_text": {} }));
     }
 
     if !patch_props.is_empty() {
@@ -1368,9 +1384,130 @@ pub(crate) async fn fetch_notion_page_for_viewer_with_base_url(
     })
 }
 
+fn parse_rfc3339_millis(value: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0)
+}
+
+fn extract_rich_text_payload(arr: Option<&Vec<Value>>) -> String {
+    let text = extract_rich_text(arr);
+    if !text.is_empty() {
+        return text;
+    }
+    let Some(items) = arr else {
+        return String::new();
+    };
+    items
+        .iter()
+        .filter_map(|x| x["text"]["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub fn parse_recording_status_from_properties(
+    props: Option<&serde_json::Map<String, Value>>,
+) -> Option<NotionRecordingStatus> {
+    let props = props?;
+    let pv = props.get(RECORDING_STATUS_PROP)?;
+    let text = extract_rich_text_payload(pv["rich_text"].as_array());
+    if text.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str(text.trim()).ok()
+}
+
+pub fn recording_heartbeat_only_edit(
+    reference_ts: &str,
+    remote_updated: &str,
+    recording: &NotionRecordingStatus,
+) -> bool {
+    let ref_ms = parse_rfc3339_millis(reference_ts);
+    let remote_ms = parse_rfc3339_millis(remote_updated);
+    let hb_ms = parse_rfc3339_millis(&recording.heartbeat_at);
+    if ref_ms <= 0 || remote_ms <= ref_ms || hb_ms <= 0 {
+        return false;
+    }
+    remote_ms >= hb_ms.saturating_sub(5_000) && remote_ms <= hb_ms.saturating_add(120_000)
+}
+
+pub fn recording_status_visible_to_peer(
+    status: &NotionRecordingStatus,
+    local_device_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if status.device_id == local_device_id {
+        return false;
+    }
+    let Ok(hb) = chrono::DateTime::parse_from_rfc3339(&status.heartbeat_at) else {
+        return false;
+    };
+    let age = now.signed_duration_since(hb.with_timezone(&Utc));
+    age.num_seconds() >= 0 && age.num_seconds() <= RECORDING_STALE_SECS
+}
+
+fn recording_status_to_property_value(status: Option<&NotionRecordingStatus>) -> Value {
+    match status {
+        None => json!({
+            "rich_text": []
+        }),
+        Some(s) => {
+            let payload = serde_json::to_string(s).unwrap_or_default();
+            json!({
+                "rich_text": [{
+                    "type": "text",
+                    "text": { "content": payload }
+                }]
+            })
+        }
+    }
+}
+
+pub async fn patch_notion_recording_status(
+    page_id: &str,
+    status: Option<&NotionRecordingStatus>,
+) -> Result<(), String> {
+    let token = secrets::get_secret("notion_access_token")?
+        .ok_or_else(|| "Notion が未接続です。".to_string())?;
+    patch_notion_recording_status_with_base_url(DEFAULT_NOTION_API_BASE, &token, page_id, status).await
+}
+
+pub(crate) async fn patch_notion_recording_status_with_base_url(
+    base_url: &str,
+    token: &str,
+    page_id: &str,
+    status: Option<&NotionRecordingStatus>,
+) -> Result<(), String> {
+    if page_id.trim().is_empty() {
+        return Ok(());
+    }
+    let client = build_http_client(base_url);
+    let url = format!("{base_url}/pages/{page_id}");
+    let body = json!({
+        "properties": {
+            RECORDING_STATUS_PROP: recording_status_to_property_value(status)
+        }
+    });
+    let resp = notion_send_mutation_with_retry(|| {
+        client
+            .patch(&url)
+            .bearer_auth(token)
+            .header("Notion-Version", NOTION_VERSION)
+            .json(&body)
+    })
+    .await?;
+    if !resp.status().is_success() {
+        let s = resp.status();
+        let b = resp.text().await.unwrap_or_default();
+        return Err(format!("Notion 録音状態更新エラー ({s}): {b}"));
+    }
+    Ok(())
+}
+
 pub async fn pull_notes_from_notion(
     settings: &AppSettings,
     known_timestamps: &std::collections::HashMap<String, String>,
+    known_fingerprints: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<PulledNotionNote>, String> {
     let token = secrets::get_secret("notion_access_token")?
         .ok_or_else(|| "Notion が未接続です。".to_string())?;
@@ -1379,6 +1516,7 @@ pub async fn pull_notes_from_notion(
         &token,
         settings,
         known_timestamps,
+        known_fingerprints,
     )
     .await
 }
@@ -1388,6 +1526,7 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
     token: &str,
     settings: &AppSettings,
     known_timestamps: &std::collections::HashMap<String, String>,
+    known_fingerprints: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<PulledNotionNote>, String> {
     if settings.notion_target_id.trim().is_empty() || settings.notion_target_type != "database" {
         return Ok(Vec::new());
@@ -1462,22 +1601,34 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
             title = "無題のノート".to_string();
         }
 
+        let props_map = page["properties"].as_object();
+        let remote_recording = parse_recording_status_from_properties(props_map);
+
         // Skip block fetch if local copy is already up-to-date or newer
-        let remote_ms = chrono::DateTime::parse_from_rfc3339(&updated_at)
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0);
-        let unchanged = known_timestamps
+        let remote_ms = parse_rfc3339_millis(&updated_at);
+        let reference_ts = known_timestamps
             .get(&page_id)
-            .map(|local_ts| {
-                if local_ts == &updated_at {
-                    return true;
-                }
-                let local_ms = chrono::DateTime::parse_from_rfc3339(local_ts)
-                    .map(|dt| dt.timestamp_millis())
-                    .unwrap_or(0);
-                local_ms > 0 && local_ms >= remote_ms
-            })
-            .unwrap_or(false);
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let ref_ms = parse_rfc3339_millis(reference_ts);
+        let unchanged = if reference_ts == updated_at {
+            true
+        } else if ref_ms > 0 && remote_ms <= ref_ms {
+            true
+        } else if let Some(ref rec) = remote_recording {
+            known_fingerprints.contains_key(&page_id) && recording_heartbeat_only_edit(reference_ts, &updated_at, rec)
+        } else {
+            known_timestamps
+                .get(&page_id)
+                .map(|local_ts| {
+                    if local_ts == &updated_at {
+                        return true;
+                    }
+                    let local_ms = parse_rfc3339_millis(local_ts);
+                    local_ms > 0 && local_ms >= remote_ms
+                })
+                .unwrap_or(false)
+        };
 
         let (parsed, blocks_loaded) = if unchanged {
             (ParsedBlocksState::default(), false)
@@ -1523,6 +1674,7 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
             storage_mode: "notion_only".to_string(),
             pinned: false,
             summary_history: Vec::new(),
+            notion_remote_recording: None,
         };
         let fingerprint = note_sync_fingerprint(&note, &parsed.space_name, &parsed.chat_sessions);
         note.notion_sync.last_synced_fingerprint = Some(fingerprint);
@@ -1531,6 +1683,7 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
             space_name: parsed.space_name,
             blocks_loaded,
             chat_sessions: parsed.chat_sessions,
+            remote_recording,
         });
     }
 
@@ -1691,7 +1844,8 @@ mod tests {
                                         "Name": { "type": "title" },
                                         "カテゴリ": { "type": "select" },
                                         "日付": { "type": "date" },
-                                        "ページ数": { "type": "number" }
+                                        "ページ数": { "type": "number" },
+                                        RECORDING_STATUS_PROP: { "type": "rich_text" }
                                     }
                                 }),
                             )
@@ -1740,13 +1894,39 @@ mod tests {
                             if guard.fail_page_patch {
                                 (500, json!({ "error": "mock patch failure" }))
                             } else if let Some(p) = guard.pages.get_mut(&pid) {
-                                if let Some(t) =
-                                    body_json["properties"]["Name"]["title"][0]["text"]["content"]
-                                        .as_str()
+                                if let Some(title_arr) =
+                                    body_json["properties"]["Name"]["title"].as_array()
                                 {
-                                    p["properties"]["Name"]["title"][0]["plain_text"] = json!(t);
+                                    if let Some(t) = title_arr
+                                        .first()
+                                        .and_then(|x| x["text"]["content"].as_str())
+                                    {
+                                        p["properties"]["Name"]["title"][0]["plain_text"] = json!(t);
+                                    }
                                 }
-                                p["last_edited_time"] = json!("2026-01-01T02:00:00.000Z");
+                                if let Some(rec_prop) = body_json["properties"].get(RECORDING_STATUS_PROP) {
+                                    if let Some(props) = p["properties"].as_object_mut() {
+                                        props.insert(RECORDING_STATUS_PROP.to_string(), rec_prop.clone());
+                                    }
+                                    if let Some(rich) = rec_prop["rich_text"].as_array() {
+                                        if let Some(content) = rich
+                                            .first()
+                                            .and_then(|x| x["text"]["content"].as_str())
+                                        {
+                                            if content.trim().is_empty() {
+                                                p["last_edited_time"] =
+                                                    json!("2026-01-01T01:30:00.000Z");
+                                            } else if let Ok(parsed) =
+                                                serde_json::from_str::<NotionRecordingStatus>(content)
+                                            {
+                                                p["last_edited_time"] =
+                                                    json!(parsed.heartbeat_at);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    p["last_edited_time"] = json!("2026-01-01T02:00:00.000Z");
+                                }
                                 (200, p.clone())
                             } else {
                                 (404, json!({ "error": "not found" }))
@@ -1829,6 +2009,7 @@ mod tests {
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
+            notion_remote_recording: None,
         }
     }
 
@@ -1952,6 +2133,7 @@ mod tests {
             &base_url,
             "test-token",
             &settings,
+            &HashMap::new(),
             &HashMap::new(),
         )
         .await
@@ -2092,5 +2274,143 @@ mod tests {
             parsed.chat_sessions[0].messages[0].text.replace('\n', ""),
             long_reply
         );
+    }
+
+    #[test]
+    fn recording_status_parse_and_stale_detection() {
+        let fresh = NotionRecordingStatus {
+            device_id: "device-a".to_string(),
+            device_name: "Alpha".to_string(),
+            heartbeat_at: "2026-01-01T00:00:00.000Z".to_string(),
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:01:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(recording_status_visible_to_peer(
+            &fresh,
+            "device-b",
+            now
+        ));
+        assert!(!recording_status_visible_to_peer(&fresh, "device-a", now));
+
+        let stale_now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:04:30.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!recording_status_visible_to_peer(&fresh, "device-b", stale_now));
+    }
+
+    #[test]
+    fn recording_heartbeat_edit_detection_skips_block_fetch() {
+        let status = NotionRecordingStatus {
+            device_id: "device-a".to_string(),
+            device_name: "Alpha".to_string(),
+            heartbeat_at: "2026-01-01T01:00:00.000Z".to_string(),
+        };
+        assert!(recording_heartbeat_only_edit(
+            "2026-01-01T00:50:00.000Z",
+            "2026-01-01T01:00:00.000Z",
+            &status
+        ));
+        assert!(!recording_heartbeat_only_edit(
+            "2026-01-01T00:50:00.000Z",
+            "2026-01-01T02:00:00.000Z",
+            &status
+        ));
+    }
+
+    #[tokio::test]
+    async fn recording_status_lifecycle_visible_to_other_devices_on_pull() {
+        let mock_state = Arc::new(Mutex::new(MockNotionState::default()));
+        let base_url = spawn_mock_notion_server(Arc::clone(&mock_state)).await;
+        let settings = AppSettings {
+            notion_target_id: "db-mock".to_string(),
+            notion_target_type: "database".to_string(),
+            notion_target_name: "議事録DB".to_string(),
+            ..Default::default()
+        };
+        let note = make_test_note();
+        let (page_id, _, _) = save_note_to_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &note,
+            "開発",
+            &[],
+            &settings,
+        )
+        .await
+        .unwrap();
+
+        let heartbeat = NotionRecordingStatus {
+            device_id: "device-a".to_string(),
+            device_name: "Laptop A".to_string(),
+            heartbeat_at: "2026-01-01T01:00:00.000Z".to_string(),
+        };
+        patch_notion_recording_status_with_base_url(
+            &base_url,
+            "test-token",
+            &page_id,
+            Some(&heartbeat),
+        )
+        .await
+        .unwrap();
+
+        let fp = note_sync_fingerprint(&note, "開発", &[]);
+        let mut known_ts = HashMap::new();
+        known_ts.insert(page_id.clone(), "2026-01-01T00:50:00.000Z".to_string());
+        let mut known_fp = HashMap::new();
+        known_fp.insert(page_id.clone(), fp);
+
+        let pulled = pull_notes_from_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &settings,
+            &known_ts,
+            &known_fp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert!(!pulled[0].blocks_loaded, "heartbeat-only edit should skip blocks");
+        assert_eq!(pulled[0].remote_recording.as_ref(), Some(&heartbeat));
+        assert!(recording_status_visible_to_peer(
+            pulled[0].remote_recording.as_ref().unwrap(),
+            "device-b",
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T01:01:00.000Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        ));
+        assert!(!recording_status_visible_to_peer(
+            pulled[0].remote_recording.as_ref().unwrap(),
+            "device-a",
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T01:01:00.000Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        ));
+
+        patch_notion_recording_status_with_base_url(&base_url, "test-token", &page_id, None)
+            .await
+            .unwrap();
+        let pulled_after_clear = pull_notes_from_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &settings,
+            &known_ts,
+            &known_fp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled_after_clear[0].remote_recording, None);
+    }
+
+    #[test]
+    fn recording_status_does_not_change_sync_fingerprint() {
+        let mut note = make_test_note();
+        let fp = note_sync_fingerprint(&note, "開発", &[]);
+        note.notion_remote_recording = Some(crate::models::NotionRemoteRecordingInfo {
+            device_id: "device-b".to_string(),
+            device_name: "Phone".to_string(),
+            heartbeat_at: "2026-01-01T00:00:00.000Z".to_string(),
+        });
+        assert_eq!(note_sync_fingerprint(&note, "開発", &[]), fp);
     }
 }

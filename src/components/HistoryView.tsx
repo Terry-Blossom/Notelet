@@ -4,11 +4,13 @@ import { Folder, Note } from '../types';
 import { formatDateTime, formatMs, getNotePreviewText } from '../lib/format';
 import { NotionSyncBadge } from './NotionSyncBadge';
 import { t } from '../i18n';
+import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 
 interface HistoryViewProps {
   notes: Note[];
   folders: Folder[];
   recordingNoteId?: string | null;
+  localDeviceId?: string | null;
   onOpenNote: (noteId: string) => void;
   onCreateManualNote?: (folderId?: string) => void;
   onSaveFolder?: (folder: Folder) => Promise<void>;
@@ -20,6 +22,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   notes,
   folders,
   recordingNoteId = null,
+  localDeviceId = null,
   onOpenNote,
   onDeleteNote,
 }) => {
@@ -98,6 +101,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             const folderName = folders.find((f) => f.id === note.folder_id)?.name ?? t('個人');
             const displayTitle = note.title.trim() || t('無題のノート');
             const isNoteRec = recordingNoteId === note.id;
+            const otherRecording = resolveOtherDeviceRecording(note, localDeviceId);
             const previewText = getNotePreviewText(note);
             return (
               <div key={note.id} className="flat-row">
@@ -118,6 +122,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       <span className="status-chip danger">
                         <Loader2 size={12} strokeWidth={2} className="spin" />
                         {t('録音中')}
+                      </span>
+                    )}
+                    {otherRecording && !isNoteRec && (
+                      <span className="status-chip warn">
+                        {t('他のデバイスで録音中（{0}）', [otherRecording.device_name])}
                       </span>
                     )}
                   </div>

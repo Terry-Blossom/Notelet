@@ -1295,6 +1295,14 @@ select.input.select-sm {
   color: var(--danger);
 }
 
+.remote-recording-banner {
+  padding: 8px 16px;
+  background-color: var(--warning-bg);
+  color: var(--warning);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+
 .status-chip.accent {
   background-color: var(--accent-tint);
   color: var(--accent);

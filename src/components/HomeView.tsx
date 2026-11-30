@@ -25,6 +25,7 @@ import {
 } from '../lib/format';
 import { NotionSyncBadge } from './NotionSyncBadge';
 import { confirmDeleteDialog } from './ConfirmDialog';
+import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 
 interface HomeViewProps {
   settings: AppSettings;
@@ -39,6 +40,8 @@ interface HomeViewProps {
   onDeleteFolder: (folderId: string) => Promise<void>;
   onChatSpace: (noteIds: string[], question: string, spaceId?: string | null) => Promise<ChatAnswer>;
   onGoSettings: () => void;
+  localDeviceId?: string | null;
+  recordingNoteId?: string | null;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -51,6 +54,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onCreateManualNote,
   onUploadFile,
   onGoSettings,
+  localDeviceId = null,
+  recordingNoteId = null,
 }) => {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const now = new Date();
@@ -183,6 +188,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const renderNoteRow = (note: Note) => {
     const spaceName = t(folders.find((f) => f.id === note.folder_id)?.name ?? '個人');
+    const otherRecording = resolveOtherDeviceRecording(note, localDeviceId);
+    const isLocalRecording = recordingNoteId === note.id;
     const matches = deferredSearchQuery.trim() ? findNoteSearchMatches(note, deferredSearchQuery) : [];
     const previewText = matches.length === 0 ? getNotePreviewText(note) : '';
     return (
@@ -206,6 +213,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <strong className="home-note-title note-list-title">
               {note.title.trim() || t('無題のノート')}
             </strong>
+            {otherRecording && !isLocalRecording && (
+              <span className="status-chip warn">
+                {t('他のデバイスで録音中（{0}）', [otherRecording.device_name])}
+              </span>
+            )}
           </div>
           {previewText && (
             <p className="note-list-excerpt">

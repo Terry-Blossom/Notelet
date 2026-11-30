@@ -65,6 +65,12 @@ export interface ActionItem {
   done: boolean;
 }
 
+export interface NotionRemoteRecordingInfo {
+  device_id: string;
+  device_name: string;
+  heartbeat_at: string;
+}
+
 export interface NotionSyncState {
   page_id: string | null;
   page_url: string | null;
@@ -109,6 +115,7 @@ export interface Note {
   storage_mode?: 'local' | 'notion_only';
   pinned?: boolean;
   summary_history?: SummaryRevision[];
+  notion_remote_recording?: NotionRemoteRecordingInfo | null;
 }
 
 export interface Folder {
@@ -205,6 +212,7 @@ export interface AppSettings {
   preferred_mic_device_id?: string | null;
   /** Android: 録音中の常時通知にロック画面でも文字起こし内容を表示する（既定 OFF）。 */
   show_transcript_on_lock_screen?: boolean;
+  device_id?: string | null;
 }
 
 export interface RecordingOverlayConfig {

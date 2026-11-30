@@ -78,6 +78,7 @@ import {
   apiSendWebhook,
   apiSetSecret,
   apiShareToSlack,
+  apiGetDeviceIdentity,
   apiStartRecording,
   apiStopRecording,
   apiSummarizeNote,
@@ -546,12 +547,16 @@ export function mergePulledNotionSnapshot(
       (next.notion_sync.status !== note.notion_sync.status ||
         next.notion_sync.page_id !== note.notion_sync.page_id ||
         next.notion_sync.last_synced_at !== note.notion_sync.last_synced_at);
+    const remoteRecordingChanged =
+      JSON.stringify(note.notion_remote_recording ?? null) !==
+      JSON.stringify(next.notion_remote_recording ?? null);
     if (
       incomingUpdatedMs !== localUpdatedMs ||
       next.title !== note.title ||
       next.summary !== note.summary ||
       next.manual_notes !== note.manual_notes ||
-      syncChanged
+      syncChanged ||
+      remoteRecordingChanged
     ) {
       changed = true;
       return next;
@@ -778,6 +783,7 @@ const MainApp: React.FC = () => {
   const [openNoteSeq, setOpenNoteSeq] = useState(0);
   const [pendingSearchQuery, setPendingSearchQuery] = useState<string>('');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
+  const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
   const voiceTypingRef = useRef(false);
   const recStateRef = useRef(recStatus.state);
   recStateRef.current = recStatus.state;
@@ -1187,6 +1193,13 @@ const MainApp: React.FC = () => {
     }
   }, [uiLanguage]);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void apiGetDeviceIdentity()
+      .then((identity) => setLocalDeviceId(identity.device_id))
+      .catch(() => {});
+  }, []);
+
   const ensureRecordingAsrReady = () => {
     if (!isTauriRuntime()) return true;
 
@@ -1237,7 +1250,7 @@ const MainApp: React.FC = () => {
         setActiveNoteId(note.id);
         setView('editor');
       }
-      const st = await apiStartRecording(sourceMode, selectedDeviceId || null);
+      const st = await apiStartRecording(sourceMode, selectedDeviceId || null, note.id);
       setRecStatus(st);
     } catch (e) {
       voiceTypingRef.current = false;
@@ -1253,7 +1266,11 @@ const MainApp: React.FC = () => {
     setRecordingNoteId(activeNote?.id || activeNoteId);
     if (!isTauriRuntime()) return;
     try {
-      const st = await apiStartRecording(sourceMode, selectedDeviceId || null);
+      const st = await apiStartRecording(
+        sourceMode,
+        selectedDeviceId || null,
+        activeNote?.id || activeNoteId
+      );
       setRecStatus(st);
     } catch (e) {
       setBannerMessage(String(e));
@@ -2278,6 +2295,8 @@ const MainApp: React.FC = () => {
             settings={snapshot.settings}
             notes={snapshot.notes}
             folders={snapshot.folders}
+            localDeviceId={localDeviceId}
+            recordingNoteId={isRecordingActive ? recordingNoteId : null}
             onOpenNote={(id, query) => {
               setPendingSearchQuery(query || '');
               setActiveNoteId(id);
@@ -2524,6 +2543,7 @@ const MainApp: React.FC = () => {
             allNotes={snapshot.notes}
             folders={snapshot.folders}
             recordingNoteId={isRecordingActive ? recordingNoteId : null}
+            localDeviceId={localDeviceId}
             settings={snapshot.settings}
             recipes={snapshot.recipes}
             secretStatus={secretStatus}
