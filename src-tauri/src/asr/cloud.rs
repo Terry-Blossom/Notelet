@@ -71,7 +71,7 @@ pub async fn test_cloud_asr_connection(provider: &AsrProviderKind) -> Result<Str
                     .bearer_auth(api_key.trim())
                     .send()
                     .await
-                    .map_err(|e| format!("StepFun 接続エラー: {e}"))?;
+                    .map_err(|e| super::stepfun::format_reqwest_error("StepFun 接続エラー", &e))?;
                 if resp.status().is_success() {
                     STEPFUN_USE_CN_ENDPOINT.store(is_cn, Ordering::Relaxed);
                     return Ok(format!(

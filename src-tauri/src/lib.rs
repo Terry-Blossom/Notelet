@@ -790,10 +790,13 @@ async fn start_recording(
 
         let latest_job: std::sync::Arc<std::sync::Mutex<Option<LiveChunkJob>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stepfun_pending: std::sync::Arc<std::sync::Mutex<asr::LiveChunkQueue>> =
+            std::sync::Arc::new(std::sync::Mutex::new(asr::LiveChunkQueue::default()));
         let notify = std::sync::Arc::new(tokio::sync::Notify::new());
         let stop_worker = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let worker_job = std::sync::Arc::clone(&latest_job);
+        let worker_stepfun = std::sync::Arc::clone(&stepfun_pending);
         let worker_notify = std::sync::Arc::clone(&notify);
         let worker_stop = std::sync::Arc::clone(&stop_worker);
         let worker_app = app_handle.clone();
@@ -807,22 +810,63 @@ async fn start_recording(
                     break;
                 }
                 loop {
-                    let job = {
-                        let mut guard = worker_job.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.take()
+                    let stepfun_mode = {
+                        let st = worker_app.state::<AppState>();
+                        let data = st.data.lock().unwrap_or_else(|e| e.into_inner());
+                        data.settings.active_asr_provider == models::AsrProviderKind::CloudStepFun
                     };
+
+                    let job = if stepfun_mode {
+                        if let Some(j) = worker_job.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            worker_stepfun
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push_bounded(asr::PendingLiveChunk {
+                                    chunk_path: j.chunk_path,
+                                    elapsed_ms: j.elapsed_ms,
+                                    chunk_span_ms: j.chunk_span_ms,
+                                });
+                        }
+                        worker_stepfun
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front()
+                            .map(|pending| {
+                                let st = worker_app.state::<AppState>();
+                                let (settings, dictionary) = {
+                                    let data = st.data.lock().unwrap_or_else(|e| e.into_inner());
+                                    (data.settings.clone(), data.dictionary.clone())
+                                };
+                                LiveChunkJob {
+                                    chunk_path: pending.chunk_path,
+                                    elapsed_ms: pending.elapsed_ms,
+                                    chunk_span_ms: pending.chunk_span_ms,
+                                    settings,
+                                    dictionary,
+                                }
+                            })
+                    } else {
+                        worker_job.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    };
+
                     let Some(job) = job else {
                         break;
                     };
+
+                    let is_stepfun = job.settings.active_asr_provider
+                        == models::AsrProviderKind::CloudStepFun;
+
                     let res = asr::transcribe_chunk_async(
                         &job.chunk_path,
                         &job.settings,
                         &job.dictionary,
                     )
                     .await;
-                    let _ = std::fs::remove_file(&job.chunk_path);
+
                     match res {
                         Ok(text) => {
+                            let _ = std::fs::remove_file(&job.chunk_path);
                             if error_reported {
                                 error_reported = false;
                                 backoff_secs = 0;
@@ -843,17 +887,34 @@ async fn start_recording(
                             }
                         }
                         Err(err) => {
-                            let is_transient = err.contains("429")
-                                || err.contains("500")
-                                || err.contains("502")
-                                || err.contains("503")
-                                || err.contains("504")
-                                || err.contains("timeout")
-                                || err.contains("レート");
+                            let (is_transient, _permanent) =
+                                asr::classify_live_transcribe_error(&err);
                             if !error_reported {
                                 error_reported = true;
-                                let _ = worker_app.emit("live-transcript-error", err);
+                                let _ = worker_app.emit("live-transcript-error", err.clone());
                             }
+                            if is_stepfun && is_transient {
+                                worker_stepfun
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .requeue_front(asr::PendingLiveChunk {
+                                        chunk_path: job.chunk_path,
+                                        elapsed_ms: job.elapsed_ms,
+                                        chunk_span_ms: job.chunk_span_ms,
+                                    });
+                                backoff_secs = if backoff_secs == 0 {
+                                    2
+                                } else {
+                                    (backoff_secs * 2).min(30)
+                                };
+                                let jitter = rand::random::<u64>() % (backoff_secs / 2 + 1);
+                                tokio::time::sleep(std::time::Duration::from_secs(
+                                    backoff_secs + jitter,
+                                ))
+                                .await;
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(&job.chunk_path);
                             if is_transient {
                                 backoff_secs = if backoff_secs == 0 {
                                     2
@@ -873,6 +934,10 @@ async fn start_recording(
             if let Some(leftover) = worker_job.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = std::fs::remove_file(&leftover.chunk_path);
             }
+            worker_stepfun
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_remove_files();
         });
 
         loop {
@@ -922,20 +987,32 @@ async fn start_recording(
                 audio.take_live_chunk(min_samples)
             };
             if let Some((chunk_path, elapsed_ms, _dominant_source)) = chunk_opt {
-                let replaced = {
-                    let mut guard = latest_job.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.replace(LiveChunkJob {
-                        chunk_path,
-                        elapsed_ms,
-                        chunk_span_ms,
-                        settings,
-                        dictionary,
-                    })
-                };
-                if let Some(old) = replaced {
-                    let _ = std::fs::remove_file(&old.chunk_path);
+                if is_stepfun {
+                    stepfun_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_bounded(asr::PendingLiveChunk {
+                            chunk_path,
+                            elapsed_ms,
+                            chunk_span_ms,
+                        });
+                    notify.notify_one();
+                } else {
+                    let replaced = {
+                        let mut guard = latest_job.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.replace(LiveChunkJob {
+                            chunk_path,
+                            elapsed_ms,
+                            chunk_span_ms,
+                            settings,
+                            dictionary,
+                        })
+                    };
+                    if let Some(old) = replaced {
+                        let _ = std::fs::remove_file(&old.chunk_path);
+                    }
+                    notify.notify_one();
                 }
-                notify.notify_one();
             }
         }
         stop_worker.store(true, std::sync::atomic::Ordering::Relaxed);
