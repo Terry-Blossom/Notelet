@@ -173,6 +173,9 @@ export interface AppSettings {
   active_template_id: string;
   recording_overlay_x?: number | null;
   recording_overlay_y?: number | null;
+  recording_overlay_width?: number | null;
+  recording_overlay_height?: number | null;
+  recording_overlay_scale?: number | null;
   llm_custom_prompt?: string;
   main_window_x?: number | null;
   main_window_y?: number | null;
@@ -197,6 +200,26 @@ export interface AppSettings {
   auto_share_slack_folder_ids?: string[];
   calendar_reminder_enabled?: boolean;
   preferred_mic_device_id?: string | null;
+}
+
+export interface RecordingOverlayConfig {
+  default_width: number;
+  default_height: number;
+  min_width: number;
+  max_width: number;
+  min_height: number;
+  max_height: number;
+  edge_margin: number;
+}
+
+export interface ResolvedOverlayPlacement {
+  physical_x: number;
+  physical_y: number;
+  logical_x: number;
+  logical_y: number;
+  logical_width: number;
+  logical_height: number;
+  scale_factor: number;
 }
 
 export interface GpuCapabilities {
