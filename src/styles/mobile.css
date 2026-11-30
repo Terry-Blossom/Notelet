@@ -354,11 +354,17 @@ html.android-runtime .main-area {
 
 /* Note Editor & Space view — 縦画面向けに余白・ツールバー・ポップオーバー・チャットを調整 */
 .app-shell.mobile .note-main {
-  padding: var(--sp-2) var(--sp-3) var(--sp-2);
+  /* #114 follow-up: 上は最小限、下は 0。チャットバーをタブバーへ密着させる。 */
+  padding: var(--sp-1) var(--sp-3) 0;
 }
 
 .app-shell.mobile .note-mobile-bar {
-  margin-bottom: var(--sp-1);
+  display: none;
+}
+
+.note-drawer-btn,
+.note-more-btn {
+  display: none;
 }
 
 .app-shell.mobile .note-sidebar {
@@ -373,10 +379,10 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-toolbar {
-  margin-top: var(--sp-1);
+  margin-top: 2px;
   flex-direction: column;
   align-items: stretch;
-  gap: var(--sp-1);
+  gap: 2px;
   height: auto;
 }
 
@@ -384,6 +390,8 @@ html.android-runtime .main-area {
   display: flex;
   width: 100%;
   max-width: 100%;
+  min-height: 48px;
+  padding: 2px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
@@ -448,6 +456,58 @@ html.android-runtime .main-area {
   flex-shrink: 0;
 }
 
+/* #114 follow-up: タイトル・タブ・録音ピルだけを常時表示し、二次的な要素は「…」で展開する。 */
+.app-shell.mobile .note-main .note-meta-pills,
+.app-shell.mobile .note-main .note-meta-details-bar,
+.app-shell.mobile .note-main .note-notion-badge,
+.app-shell.mobile .note-main .note-share-wrap,
+.app-shell.mobile .note-main .note-export-wrap,
+.app-shell.mobile .note-main .note-summary-prompt-bar {
+  display: none;
+}
+
+.app-shell.mobile .note-main.mobile-tools-open .note-meta-pills,
+.app-shell.mobile .note-main.mobile-tools-open .note-meta-details-bar,
+.app-shell.mobile .note-main.mobile-tools-open .note-notion-badge,
+.app-shell.mobile .note-main.mobile-tools-open .note-share-wrap,
+.app-shell.mobile .note-main.mobile-tools-open .note-export-wrap,
+.app-shell.mobile .note-main.mobile-tools-open .note-summary-prompt-bar {
+  display: flex;
+}
+
+.app-shell.mobile .note-main.mobile-tools-open .note-notion-badge {
+  display: contents;
+}
+
+.app-shell.mobile .note-main.mobile-tools-open .note-meta-pills {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  padding: var(--sp-2) 0 var(--sp-1);
+}
+
+.app-shell.mobile .note-drawer-btn,
+.app-shell.mobile .note-more-btn {
+  width: var(--control-md);
+  height: var(--control-md);
+  min-width: var(--control-md);
+  min-height: var(--control-md);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--ns-border-pill);
+  border-radius: 50%;
+  background-color: var(--ns-bg-elevated);
+  color: var(--ns-text-secondary);
+}
+
+.app-shell.mobile .note-more-btn.active {
+  border-color: var(--accent-border);
+  background-color: var(--accent-tint);
+  color: var(--accent);
+}
+
 /* #116: keep compact visuals but give touch controls a >=40px hit area. */
 .app-shell.mobile .note-tag-remove,
 .app-shell.mobile .note-category-dismiss {
@@ -484,10 +544,15 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-body-area {
-  margin-top: var(--sp-1);
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 0;
 }
 
 .app-shell.mobile .note-body-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   padding: var(--sp-1) var(--sp-2) var(--sp-3);
 }
 
@@ -497,7 +562,7 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-composer-wrap {
-  padding-top: var(--sp-1);
+  padding-top: 2px;
 }
 
 .app-shell.mobile .note-chat-popup {
@@ -505,7 +570,9 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-consent-note {
-  margin-top: 2px;
+  order: -1;
+  margin-top: 0;
+  margin-bottom: 2px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

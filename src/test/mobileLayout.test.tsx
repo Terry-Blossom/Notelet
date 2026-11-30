@@ -608,3 +608,110 @@ describe('#116: touch targets and non-hover note actions', () => {
     expect(baseCss).toMatch(/\.flat-row\s+\.note-row-more\s*\{[\s\S]*display:\s*none/);
   });
 });
+
+describe('#114 follow-up: portrait note header collapse and reading space', () => {
+  const folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }];
+
+  const renderMobileNoteEditor = () => {
+    setMobileViewport(true);
+    const note: Note = {
+      ...createEmptyNote('personal'),
+      id: 'n-read-114b',
+      title: '縦画面のノート',
+      participants: ['佐藤'],
+      tags: ['企画'],
+      segments: [
+        { id: 's1', start_ms: 0, end_ms: 4000, text: '本文の表示領域を広くします。', speaker: '' },
+        { id: 's2', start_ms: 4000, end_ms: 8000, text: '二件目の文字起こしです。', speaker: '' },
+      ],
+    };
+    return render(
+      <div className="app-shell mobile">
+        <NoteEditorView
+          note={note}
+          folders={folders}
+          settings={TEST_SETTINGS}
+          recipes={[]}
+          secretStatus={null}
+          transcribing={false}
+          transcribeError={null}
+          onUpdateNote={vi.fn()}
+          onCopyText={vi.fn().mockResolvedValue(undefined)}
+          onPastePrepare={vi.fn().mockResolvedValue(undefined)}
+          onSaveToNotion={vi.fn().mockResolvedValue(undefined)}
+          onSummarize={vi.fn().mockResolvedValue(undefined)}
+          onDraftFollowup={vi.fn().mockResolvedValue('')}
+          onRunRecipe={vi.fn().mockResolvedValue('')}
+          onSaveRecipe={vi.fn().mockResolvedValue(undefined)}
+          onChatNote={vi.fn().mockResolvedValue({ answer: '', citations: [] })}
+          onShareSlack={vi.fn().mockResolvedValue(undefined)}
+          onSendWebhook={vi.fn().mockResolvedValue(undefined)}
+          onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
+          onGoSettings={vi.fn()}
+        />
+      </div>
+    );
+  };
+
+  it('collapses secondary header, share, Notion and export controls behind the "…" toggle', () => {
+    const { container } = renderMobileNoteEditor();
+    const main = container.querySelector('.note-main') as HTMLElement;
+    const moreBtn = screen.getByRole('button', { name: 'ノートの詳細と共有' });
+
+    expect(main).not.toHaveClass('mobile-tools-open');
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(moreBtn);
+    expect(main).toHaveClass('mobile-tools-open');
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'true');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(main).not.toHaveClass('mobile-tools-open');
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('opens the spaces drawer from the mobile toolbar', () => {
+    const { container } = renderMobileNoteEditor();
+    const drawerBtn = container.querySelector('.note-drawer-btn') as HTMLButtonElement;
+    expect(drawerBtn).not.toBeNull();
+    fireEvent.click(drawerBtn);
+    expect(container.querySelector('.note-sidebar')).toHaveClass('drawer-open');
+  });
+
+  it('keeps only title, tabs and recording pill visible and gives the body the remaining height', () => {
+    const mobileMainBlock =
+      mobileCss.match(/\.app-shell\.mobile\s+\.note-main\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(mobileMainBlock).toMatch(/padding:\s*var\(--sp-1\) var\(--sp-3\) 0/);
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-mobile-bar\s*\{[\s\S]*display:\s*none/
+    );
+
+    // 二次要素は既定で非表示、… で展開
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-main\s+\.note-meta-pills,[\s\S]*?\.note-summary-prompt-bar\s*\{[\s\S]*display:\s*none/
+    );
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-main\.mobile-tools-open\s+\.note-meta-pills,[\s\S]*?display:\s*flex/
+    );
+
+    // 本文領域は残り高さいっぱい
+    expect(noteScreenCss).toMatch(
+      /\.note-body-area\s*\{[\s\S]*flex:\s*1;[\s\S]*min-height:\s*0;[\s\S]*display:\s*flex/
+    );
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-body-area\s*\{[\s\S]*flex:\s*1 1 auto;[\s\S]*min-height:\s*0;/
+    );
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-body-scroll\s*\{[\s\S]*min-height:\s*0;[\s\S]*overflow-y:\s*auto;/
+    );
+
+    // チャットバー下の余白: 下パディング 0 ＋ 同意文を上へ移動してタブバーに密着
+    expect(mobileMainBlock).not.toMatch(/padding:\s*var\(--sp-2\)/);
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-consent-note\s*\{[\s\S]*order:\s*-1;[\s\S]*margin-top:\s*0;/
+    );
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-composer-wrap\s*\{[\s\S]*padding-top:\s*2px/
+    );
+  });
+});

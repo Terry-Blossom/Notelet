@@ -111,6 +111,7 @@ export const dict: Record<string, string> = {
   'ノート表示切り替え': 'Note view tabs',
   '未読の文字起こし': 'Unread transcript',
   '共有': 'Share',
+  'ノートの詳細と共有': 'Note details & sharing',
   '共有オプション': 'Share options',
   'Slack投稿形式でコピー': 'Copy for Slack',
   'LINE・メール用でコピー': 'Copy for LINE/email',

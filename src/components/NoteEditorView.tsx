@@ -19,6 +19,7 @@ import {
   Loader2,
   Menu,
   Mic,
+  MoreHorizontal,
   Pencil,
   Pin,
   Plus,
@@ -284,6 +285,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   // Popovers & dialogs
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [notionPreviewOpen, setNotionPreviewOpen] = useState(false);
   const folderMenuWrapRef = useRef<HTMLDivElement>(null);
@@ -364,6 +366,21 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       document.removeEventListener('touchstart', onOutsidePointer);
     };
   }, [anyPopoverOpen]);
+
+  // ノートを切り替えたらモバイルの詳細メニューは閉じる。
+  useEffect(() => {
+    setMobileToolsOpen(false);
+  }, [note.id]);
+
+  // モバイルの詳細メニューは、ポップオーバーが開いていないときだけ Escape で閉じる。
+  useEffect(() => {
+    if (!mobileToolsOpen || anyPopoverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileToolsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileToolsOpen, anyPopoverOpen]);
   const [streamingChatText, setStreamingChatText] = useState<string>('');
   const [viewerNote, setViewerNote] = useState<Note | null>(null);
   const [viewerLoading, setViewerLoading] = useState<boolean>(false);
@@ -1591,7 +1608,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       </aside>
 
       {/* Main Content */}
-      <div className="note-main">
+      <div className={`note-main ${mobileToolsOpen ? 'mobile-tools-open' : ''}`}>
         {/* Mobile Drawer Trigger */}
         <div className="note-mobile-bar">
           <button
@@ -2770,7 +2787,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               onCyclePlaybackRate={cyclePlaybackRate}
             />
 
-            <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
+            <div className="note-notion-badge">
+              <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
+            </div>
 
             {/* Share Pill */}
             <div ref={shareWrapRef} className="note-share-wrap">
@@ -2939,6 +2958,31 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 </div>
               )}
             </div>
+
+            {/* モバイル: スペース一覧（ドロワー）と詳細・共有メニュー */}
+            <button
+              type="button"
+              className="note-drawer-btn"
+              aria-label={t('スペース一覧')}
+              title={t('スペースとノート')}
+              onClick={() => setDrawerOpen(true)}
+            >
+              <Menu size={17} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className={`note-more-btn ${mobileToolsOpen ? 'active' : ''}`}
+              aria-label={t('ノートの詳細と共有')}
+              title={t('ノートの詳細と共有')}
+              aria-expanded={mobileToolsOpen}
+              onClick={() => {
+                const next = !mobileToolsOpen;
+                setMobileToolsOpen(next);
+                if (!next) closeAllPopovers();
+              }}
+            >
+              <MoreHorizontal size={18} strokeWidth={1.75} aria-hidden="true" />
+            </button>
           </div>
         </div>
 
