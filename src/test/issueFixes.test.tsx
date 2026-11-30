@@ -879,4 +879,64 @@ describe('Regression fixes for #25-#31', () => {
       expect.objectContaining({ title: '2026年Q4 プロダクト定例ミーティング' })
     );
   });
+
+  it('#122: note sidebar drawer closes on space selection, space creation, and close button', async () => {
+    const note = makeNote({ title: 'テストノート' });
+    const onSaveFolder = vi.fn().mockResolvedValue(undefined);
+
+    const { container } = render(
+      <NoteEditorView
+        note={note}
+        allNotes={[note]}
+        folders={[{ id: 'personal', name: '個人', is_shared: false, permission: 'owner' }]}
+        settings={baseSettings}
+        recipes={[]}
+        secretStatus={null}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={vi.fn()}
+        onSaveFolder={onSaveFolder}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSaveToNotion={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    const sidebar = container.querySelector('.note-sidebar') as HTMLElement;
+    expect(sidebar).not.toHaveClass('drawer-open');
+
+    // ドロワーを開いてスペースを選択すると閉じること
+    fireEvent.click(screen.getByRole('button', { name: 'サイドバーを開く' }));
+    expect(sidebar).toHaveClass('drawer-open');
+    fireEvent.click(screen.getByTitle('個人（スペースを開く）'));
+    expect(sidebar).not.toHaveClass('drawer-open');
+
+    // ドロワーを開いて新規スペースを作成すると閉じること
+    fireEvent.click(screen.getByRole('button', { name: 'サイドバーを開く' }));
+    expect(sidebar).toHaveClass('drawer-open');
+    const newSpaceInput = screen.getByPlaceholderText('スペースを追加');
+    fireEvent.change(newSpaceInput, { target: { value: 'プロダクト' } });
+    fireEvent.submit(newSpaceInput.closest('form')!);
+    await waitFor(() => {
+      expect(onSaveFolder).toHaveBeenCalledWith(expect.objectContaining({ name: 'プロダクト' }));
+    });
+    await waitFor(() => {
+      expect(sidebar).not.toHaveClass('drawer-open');
+    });
+
+    // ドロワー内の閉じるボタンでも閉じること
+    fireEvent.click(screen.getByRole('button', { name: 'サイドバーを開く' }));
+    expect(sidebar).toHaveClass('drawer-open');
+    fireEvent.click(screen.getByRole('button', { name: 'サイドバーを閉じる' }));
+    expect(sidebar).not.toHaveClass('drawer-open');
+  });
 });

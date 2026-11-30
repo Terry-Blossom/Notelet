@@ -14,6 +14,7 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile {
+  --mobile-tabbar-height: calc(56px + env(safe-area-inset-bottom, 0px));
   flex-direction: column;
   padding-top: env(safe-area-inset-top, 0px);
   overflow-x: hidden;
@@ -85,7 +86,7 @@ html.android-runtime .main-area {
   flex-shrink: 0;
   display: flex;
   align-items: stretch;
-  height: calc(56px + env(safe-area-inset-bottom, 0px));
+  height: var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px)));
   padding-bottom: env(safe-area-inset-bottom, 0px);
   background-color: var(--bg-canvas);
   border-top: 1px solid var(--border-subtle);

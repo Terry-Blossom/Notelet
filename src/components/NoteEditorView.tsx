@@ -1376,6 +1376,16 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         <div className="note-sidebar-heading">
           <FolderIcon size={16} strokeWidth={1.75} aria-hidden="true" />
           <span className="note-sidebar-heading-text">{t('スペースとノート')}</span>
+          {drawerOpen && (
+            <button
+              type="button"
+              className="note-sidebar-close"
+              aria-label={t('サイドバーを閉じる')}
+              onClick={() => setDrawerOpen(false)}
+            >
+              <X size={16} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         <nav className="note-sidebar-list" aria-label={t('スペース一覧')}>
@@ -1397,6 +1407,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                         [f.id]: viewingFolderId === f.id ? !(prev[f.id] ?? true) : true,
                       }));
                       setViewingFolderId(f.id);
+                      setDrawerOpen(false);
                     }}
                     style={{
                       display: 'flex',
@@ -1515,6 +1526,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               setExpandedFolders((prev) => ({ ...prev, [newFolder.id]: true }));
               setViewingFolderId(newFolder.id);
               setNewSpaceName('');
+              setDrawerOpen(false);
             }}
             style={{ display: 'flex', gap: '8px', padding: '8px 4px' }}
           >
