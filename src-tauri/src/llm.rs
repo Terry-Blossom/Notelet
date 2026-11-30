@@ -1515,7 +1515,7 @@ pub async fn test_llm_connection(settings: &AppSettings) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AsrProviderKind, NotionSyncState};
+    use crate::models::{AsrProviderKind, SyncState};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1606,13 +1606,14 @@ mod tests {
             asr_provider_label: "OpenAI Whisper API".to_string(),
             language: "ja".to_string(),
             diarization_supported: false,
-            notion_sync: NotionSyncState::default(),
+            sync: SyncState::default(),
             audio_path: None,
             audio_encrypted: false,
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
-            notion_remote_recording: None,
+            remote_recording: None,
+            imported_notion_page_id: None,
         }
     }
 

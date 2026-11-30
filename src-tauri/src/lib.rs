@@ -15,6 +15,7 @@ pub mod overlay;
 pub mod recording_notification;
 mod secrets;
 pub mod storage;
+pub mod sync;
 pub mod updater;
 pub mod whisper_server;
 
@@ -24,8 +25,15 @@ use models::{
     AudioSourceMode, CalendarEventMock, ChatAnswer, ChatHistoryItem, DictionaryEntry, Folder,
     IntegrationAdapterInfo, LiveAssistResult, Note, Recipe, RecordingStatus, StorageStats,
 };
-use notion::NotionTarget;
-use std::sync::Mutex;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use crate::sync::engine::{
+    clear_sync_retry, fetch_cloud_note, hydrate_cloud_only_note, mark_sync_pending,
+    merge_note_chat_sessions, run_sync_and_emit, sync_configured, synced_content_changed,
+    SyncEngine, RECORDING_HEARTBEAT_INTERVAL_SECS,
+};
+use crate::sync::ProviderInfo;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(desktop)]
@@ -33,13 +41,16 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 struct AppState {
     audio: Mutex<AudioManager>,
-    data: Mutex<AppDataSnapshot>,
+    data: Arc<Mutex<AppDataSnapshot>>,
     recording_epoch: std::sync::atomic::AtomicU64,
     recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
     active_recording_note_id: Mutex<Option<String>>,
+    sync_engine: Arc<SyncEngine>,
 }
 
-const RECORDING_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+fn lock_data(state: &AppState) -> std::sync::MutexGuard<'_, AppDataSnapshot> {
+    state.data.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn local_device_name() -> String {
     std::env::var("HOSTNAME")
@@ -59,68 +70,36 @@ fn ensure_settings_device_id(settings: &mut models::AppSettings) -> String {
     settings.device_id.clone().unwrap_or_default()
 }
 
-fn resolve_peer_remote_recording(
-    status: Option<&notion::NotionRecordingStatus>,
-    local_device_id: &str,
-) -> Option<models::NotionRemoteRecordingInfo> {
-    let raw = status?;
-    if !notion::recording_status_visible_to_peer(raw, local_device_id, chrono::Utc::now()) {
-        return None;
-    }
-    Some(models::NotionRemoteRecordingInfo {
-        device_id: raw.device_id.clone(),
-        device_name: raw.device_name.clone(),
-        heartbeat_at: raw.heartbeat_at.clone(),
-    })
-}
-
 async fn write_recording_heartbeat_for_note(
     state: &AppState,
     note_id: &str,
 ) -> Result<(), String> {
-    let (page_id, device_id, device_name) = {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let (settings, device_id, device_name) = {
+        let mut data = lock_data(state);
         let device_id = ensure_settings_device_id(&mut data.settings);
-        let note = data
+        let _note = data
             .notes
             .iter()
             .find(|n| n.id == note_id)
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
-        let page_id = note
-            .notion_sync
-            .page_id
-            .clone()
-            .ok_or_else(|| "Notion ページ ID がありません".to_string())?;
-        (page_id, device_id, local_device_name())
+        (data.settings.clone(), device_id, local_device_name())
     };
-    let status = notion::NotionRecordingStatus {
-        device_id,
-        device_name,
-        heartbeat_at: chrono::Utc::now().to_rfc3339(),
-    };
-    notion::patch_notion_recording_status(&page_id, Some(&status)).await
+    crate::sync::engine::upsert_recording_presence(&settings, note_id, &device_id, &device_name).await
 }
 
 async fn clear_recording_heartbeat_for_note(
     state: &AppState,
     note_id: &str,
 ) -> Result<(), String> {
-    let page_id = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let note = data
-            .notes
-            .iter()
-            .find(|n| n.id == note_id)
-            .ok_or_else(|| "ノートが見つかりません".to_string())?;
-        note.notion_sync.page_id.clone()
+    let (settings, device_id) = {
+        let mut data = lock_data(state);
+        let device_id = ensure_settings_device_id(&mut data.settings);
+        (data.settings.clone(), device_id)
     };
-    let Some(page_id) = page_id else {
-        return Ok(());
-    };
-    notion::patch_notion_recording_status(&page_id, None).await
+    crate::sync::engine::clear_recording_presence(&settings, note_id, &device_id).await
 }
 
-fn spawn_recording_notion_heartbeat(app: tauri::AppHandle, note_id: String, epoch: u64) {
+fn spawn_recording_sync_heartbeat(app: tauri::AppHandle, note_id: String, epoch: u64) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         if let Err(err) = write_recording_heartbeat_for_note(state.inner(), &note_id).await {
@@ -150,8 +129,27 @@ fn spawn_recording_notion_heartbeat(app: tauri::AppHandle, note_id: String, epoc
     });
 }
 
-fn enforce_always_on_notion_viewer(settings: &mut AppSettings) {
-    settings.notion_viewer_mode = true;
+fn schedule_sync_after_change(app: &tauri::AppHandle) {
+    let app = app.clone();
+    let (data, sync_engine) = {
+        let state = app.state::<AppState>();
+        (Arc::clone(&state.data), Arc::clone(&state.sync_engine))
+    };
+    sync_engine.schedule_debounced(move || {
+        let app = app.clone();
+        let data = Arc::clone(&data);
+        Box::pin(async move {
+            let (device_id, device_name) = {
+                let st = app.state::<AppState>();
+                let mut guard = lock_data(st.inner());
+                (
+                    ensure_settings_device_id(&mut guard.settings),
+                    local_device_name(),
+                )
+            };
+            let _ = run_sync_and_emit(app, data, device_id, device_name).await;
+        })
+    });
 }
 
 #[derive(serde::Serialize)]
@@ -162,7 +160,7 @@ struct DeviceIdentity {
 
 #[tauri::command]
 fn get_device_identity(state: State<AppState>) -> Result<DeviceIdentity, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     let device_id = ensure_settings_device_id(&mut data.settings);
     storage::save_snapshot(&data)?;
     Ok(DeviceIdentity {
@@ -173,8 +171,7 @@ fn get_device_identity(state: State<AppState>) -> Result<DeviceIdentity, String>
 
 #[tauri::command]
 fn get_snapshot(state: State<AppState>) -> AppDataSnapshot {
-    let mut snapshot = state.data.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    enforce_always_on_notion_viewer(&mut snapshot.settings);
+    let snapshot = lock_data(state.inner()).clone();
     snapshot
 }
 
@@ -183,10 +180,9 @@ fn get_snapshot(state: State<AppState>) -> AppDataSnapshot {
 fn save_settings(
     app: tauri::AppHandle,
     state: State<AppState>,
-    mut settings: AppSettings,
+    settings: AppSettings,
 ) -> Result<AppDataSnapshot, String> {
-    enforce_always_on_notion_viewer(&mut settings);
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     data.settings = settings.clone();
     storage::append_audit(&mut data, "settings_updated", "アプリ設定を更新");
     storage::save_snapshot(&data)?;
@@ -211,17 +207,11 @@ fn save_settings(
                 .register(settings.voice_typing_shortcut.trim());
         }
     }
-    if settings.notion_target_type == "database" && !settings.notion_target_id.trim().is_empty() {
-        let db_id = settings.notion_target_id.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = notion::ensure_database_schema(&db_id).await;
-        });
-    }
-    Ok(state.data.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    Ok(lock_data(state.inner()).clone())
 }
 
-fn persist_note(state: &State<AppState>, mut note: Note) -> Result<Note, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note) -> Result<Note, String> {
+    let mut data = lock_data(state.inner());
     let id = note.id.clone();
     let encrypt = data.settings.encrypt_retained_audio;
 
@@ -249,56 +239,68 @@ fn persist_note(state: &State<AppState>, mut note: Note) -> Result<Note, String>
         }
     }
 
+    let settings_for_sync = data.settings.clone();
     if let Some(existing) = data.notes.iter().find(|n| n.id == id) {
-        if notion_synced_content_changed(existing, &note) {
-            if note.notion_sync.status == "synced" {
-                mark_notion_pending(&mut note);
+        if synced_content_changed(existing, &note) {
+            if sync_configured(&settings_for_sync) {
+                if note.sync.status == "synced" || note.sync.status == "local" {
+                    mark_sync_pending(&mut note);
+                } else {
+                    clear_sync_retry(&mut note);
+                }
+            } else if note.sync.status == "synced" {
+                note.sync.status = "local".to_string();
+                clear_sync_retry(&mut note);
             } else {
-                clear_notion_retry(&mut note);
+                clear_sync_retry(&mut note);
             }
         }
+    } else if sync_configured(&settings_for_sync) && note.sync.status == "local" {
+        mark_sync_pending(&mut note);
     }
 
     storage::upsert_note(&mut data, note);
     storage::append_audit(&mut data, "note_saved", &format!("note_id={id}"));
     storage::save_snapshot(&data)?;
-    data.notes
+    let saved = data
+        .notes
         .iter()
         .find(|n| n.id == id)
         .cloned()
-        .ok_or_else(|| "保存したノートが見つかりません".to_string())
+        .ok_or_else(|| "保存したノートが見つかりません".to_string())?;
+  drop(data);
+    if sync_configured(&settings_for_sync) {
+        schedule_sync_after_change(app);
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
-fn save_note(state: State<AppState>, note: Note) -> Result<AppDataSnapshot, String> {
-    persist_note(&state, note)?;
-    Ok(state.data.lock().unwrap_or_else(|e| e.into_inner()).clone())
+fn save_note(app: tauri::AppHandle, state: State<AppState>, note: Note) -> Result<AppDataSnapshot, String> {
+    persist_note(&app, &state, note)?;
+    Ok(lock_data(state.inner()).clone())
 }
 
 /// タイトル・メモ等の高頻度保存用。全スナップショットを返さず更新ノートのみ返す。
 #[tauri::command]
-fn save_note_fast(state: State<AppState>, note: Note) -> Result<Note, String> {
-    persist_note(&state, note)
+fn save_note_fast(app: tauri::AppHandle, state: State<AppState>, note: Note) -> Result<Note, String> {
+    persist_note(&app, &state, note)
 }
 
 #[tauri::command]
-fn delete_note(state: State<AppState>, note_id: String) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-    let page_id_to_archive = data
-        .notes
-        .iter()
-        .find(|n| n.id == note_id)
-        .and_then(|n| n.notion_sync.page_id.clone());
+fn delete_note(app: tauri::AppHandle, state: State<AppState>, note_id: String) -> Result<AppDataSnapshot, String> {
+    let mut data = lock_data(state.inner());
+    let settings_for_sync = data.settings.clone();
     if storage::delete_note(&mut data, &note_id) {
         storage::append_audit(&mut data, "note_deleted", &format!("note_id={note_id}"));
         storage::save_snapshot(&data)?;
-        if let Some(pid) = page_id_to_archive {
-            tauri::async_runtime::spawn(async move {
-                let _ = notion::archive_notion_page(&pid).await;
-            });
-        }
     }
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if sync_configured(&settings_for_sync) {
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -306,7 +308,7 @@ fn save_dictionary_entry(
     state: State<AppState>,
     entry: DictionaryEntry,
 ) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     storage::upsert_dictionary(&mut data, entry);
     storage::save_snapshot(&data)?;
     Ok(data.clone())
@@ -317,7 +319,7 @@ fn delete_dictionary_entry(
     state: State<AppState>,
     entry_id: String,
 ) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     data.dictionary.retain(|d| d.id != entry_id);
     storage::save_snapshot(&data)?;
     Ok(data.clone())
@@ -325,7 +327,7 @@ fn delete_dictionary_entry(
 
 #[tauri::command]
 fn save_recipe(state: State<AppState>, recipe: Recipe) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     if let Some(existing) = data.recipes.iter_mut().find(|r| r.id == recipe.id) {
         *existing = recipe;
     } else {
@@ -337,7 +339,7 @@ fn save_recipe(state: State<AppState>, recipe: Recipe) -> Result<AppDataSnapshot
 
 #[tauri::command]
 fn save_folder(state: State<AppState>, folder: Folder) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     let clean = Folder {
         is_shared: false,
         ..folder
@@ -353,7 +355,7 @@ fn save_folder(state: State<AppState>, folder: Folder) -> Result<AppDataSnapshot
 
 #[tauri::command]
 fn delete_folder(state: State<AppState>, folder_id: String) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     if folder_id == "personal" {
         return Err("既定のスペースは削除できません。".to_string());
     }
@@ -369,7 +371,7 @@ fn delete_folder(state: State<AppState>, folder_id: String) -> Result<AppDataSna
 
 #[tauri::command]
 fn clear_chat_history(state: State<AppState>) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     data.chat_history.clear();
     storage::save_snapshot(&data)?;
     Ok(data.clone())
@@ -380,7 +382,7 @@ fn delete_chat_history_items(
     state: State<AppState>,
     item_ids: Vec<String>,
 ) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     data.chat_history.retain(|item| !item_ids.contains(&item.id));
     storage::save_snapshot(&data)?;
     Ok(data.clone())
@@ -396,111 +398,6 @@ fn note_chat_sessions_for(
         .filter(|s| s.scope_key == scope_key && !s.messages.is_empty())
         .cloned()
         .collect()
-}
-
-fn merge_note_chat_sessions(
-    existing: &mut Vec<models::PopupChatSession>,
-    note_id: &str,
-    incoming: Vec<models::PopupChatSession>,
-) -> bool {
-    if incoming.is_empty() {
-        return false;
-    }
-    let scope_key = format!("note:{note_id}");
-    let mut changed = false;
-    for mut sess in incoming {
-        if sess.messages.is_empty() {
-            continue;
-        }
-        sess.scope_key = scope_key.clone();
-        if let Some(pos) = existing.iter().position(|s| s.id == sess.id) {
-            let cur = &existing[pos];
-            let incoming_newer = sess.updated_at > cur.updated_at
-                || (sess.updated_at == cur.updated_at && sess.messages.len() > cur.messages.len())
-                || cur.messages.is_empty();
-            if incoming_newer {
-                existing[pos] = sess;
-                changed = true;
-            }
-        } else {
-            existing.push(sess);
-            changed = true;
-        }
-    }
-    if changed {
-        existing.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-        if existing.len() > 100 {
-            existing.truncate(100);
-        }
-    }
-    changed
-}
-
-const NOTION_RETRY_BASE_MS: i64 = 5_000;
-const NOTION_RETRY_MAX_MS: i64 = 300_000;
-
-fn notion_retry_delay_ms(retry_count: u32) -> i64 {
-    let exponent = retry_count.saturating_sub(1).min(6);
-    NOTION_RETRY_BASE_MS
-        .saturating_mul(1i64 << exponent)
-        .min(NOTION_RETRY_MAX_MS)
-}
-
-fn clear_notion_retry(note: &mut Note) {
-    note.notion_sync.retry_count = 0;
-    note.notion_sync.next_retry_at = None;
-}
-
-fn mark_notion_pending(note: &mut Note) {
-    note.notion_sync.status = "not_synced".to_string();
-    clear_notion_retry(note);
-}
-
-fn mark_notion_sync_failed(note: &mut Note, error: String) {
-    let attempts = note.notion_sync.retry_count.saturating_add(1);
-    let next_at = chrono::Utc::now()
-        + chrono::Duration::milliseconds(notion_retry_delay_ms(attempts));
-    note.notion_sync.status = "failed".to_string();
-    note.notion_sync.last_error = Some(error);
-    note.notion_sync.retry_count = attempts;
-    note.notion_sync.next_retry_at = Some(next_at.to_rfc3339());
-}
-
-fn notion_retry_is_due(note: &Note) -> bool {
-    let Some(ref next_at) = note.notion_sync.next_retry_at else {
-        return true;
-    };
-    chrono::DateTime::parse_from_rfc3339(next_at)
-        .map(|dt| dt <= chrono::Utc::now())
-        .unwrap_or(true)
-}
-
-fn notion_synced_content_changed(existing: &Note, incoming: &Note) -> bool {
-    // Notion に実際に書き出される内容だけを比較する。
-    // タグ・参加者・ピン留めなどのメタデータ変更で不要な再同期を起こさない。
-    existing.title != incoming.title
-        || existing.created_at != incoming.created_at
-        || existing.folder_id != incoming.folder_id
-        || existing.manual_notes != incoming.manual_notes
-        || existing.segments != incoming.segments
-        || existing.summary != incoming.summary
-}
-
-fn notion_pull_reference_timestamp(note: &Note) -> String {
-    if note.notion_sync.status == "synced" {
-        if let Some(ref synced_at) = note.notion_sync.last_synced_at {
-            let synced_ms = parse_rfc3339_millis(synced_at);
-            if synced_ms > 0 && synced_ms >= parse_rfc3339_millis(&note.updated_at) {
-                return synced_at.clone();
-            }
-        }
-    }
-    note.updated_at.clone()
-}
-
-fn notion_push_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    &LOCK
 }
 
 type NormalizedChatSession = (String, String, Vec<(String, String, String)>);
@@ -554,11 +451,11 @@ fn apply_popup_chat_sessions_update(
     let now = chrono::Utc::now().to_rfc3339();
     for nid in &dirty_note_ids {
         if let Some(note) = data.notes.iter_mut().find(|n| n.id == *nid) {
-            if note.notion_sync.status == "synced" {
-                mark_notion_pending(note);
+            if note.sync.status == "synced" {
+                mark_sync_pending(note);
             } else {
                 // 新しいチャット内容はバックオフ待ちを解除してよい。
-                clear_notion_retry(note);
+                clear_sync_retry(note);
             }
             note.updated_at = now.clone();
         }
@@ -572,7 +469,7 @@ fn save_popup_chat_sessions(
     state: State<AppState>,
     sessions: Vec<models::PopupChatSession>,
 ) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     apply_popup_chat_sessions_update(&mut data, sessions);
     storage::save_snapshot(&data)?;
     Ok(data.clone())
@@ -709,7 +606,7 @@ async fn start_recording(
     note_id: Option<String>,
 ) -> Result<RecordingStatus, String> {
     let settings = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         data.settings.clone()
     };
     validate_recording_asr(&settings, &asr::list_models(&settings))?;
@@ -812,7 +709,7 @@ async fn start_recording(
     }
 
     if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = lock_data(state.inner());
         let _ = overlay::show_overlay_window(&app, &win, &mut data.settings);
     }
 
@@ -824,7 +721,7 @@ async fn start_recording(
                 .unwrap_or_else(|e| e.into_inner());
             *active = Some(note_id.clone());
         }
-        spawn_recording_notion_heartbeat(app.clone(), note_id, epoch);
+        spawn_recording_sync_heartbeat(app.clone(), note_id, epoch);
     }
 
     let app_handle = app.clone();
@@ -834,7 +731,7 @@ async fn start_recording(
         {
             let st_ref = app_handle.state::<AppState>();
             let initial_settings = {
-                let data = st_ref.data.lock().unwrap_or_else(|e| e.into_inner());
+                let data = lock_data(st_ref.inner());
                 data.settings.clone()
             };
             asr::prewarm_whisper_server(&initial_settings).await;
@@ -872,7 +769,7 @@ async fn start_recording(
                 loop {
                     let stepfun_mode = {
                         let st = worker_app.state::<AppState>();
-                        let data = st.data.lock().unwrap_or_else(|e| e.into_inner());
+                        let data = lock_data(&st);
                         data.settings.active_asr_provider == models::AsrProviderKind::CloudStepFun
                     };
 
@@ -895,7 +792,7 @@ async fn start_recording(
                             .map(|pending| {
                                 let st = worker_app.state::<AppState>();
                                 let (settings, dictionary) = {
-                                    let data = st.data.lock().unwrap_or_else(|e| e.into_inner());
+                                    let data = lock_data(&st);
                                     (data.settings.clone(), data.dictionary.clone())
                                 };
                                 LiveChunkJob {
@@ -1014,7 +911,7 @@ async fn start_recording(
                 continue;
             }
             let (settings, dictionary) = {
-                let data = st_ref.data.lock().unwrap_or_else(|e| e.into_inner());
+                let data = lock_data(st_ref.inner());
                 (data.settings.clone(), data.dictionary.clone())
             };
             let is_cloud_provider = matches!(
@@ -1099,7 +996,7 @@ async fn resume_recording(state: State<'_, AppState>) -> Result<RecordingStatus,
         };
         if let Some(sys_mode) = paused_sys_mode {
             let (ui_language, show_on_lock_screen) = {
-                let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                let data = lock_data(state.inner());
                 (
                     data.settings.ui_language.clone(),
                     data.settings.show_transcript_on_lock_screen,
@@ -1135,7 +1032,7 @@ async fn resume_recording(state: State<'_, AppState>) -> Result<RecordingStatus,
 #[tauri::command]
 fn get_recording_overlay_config(state: State<AppState>) -> overlay::RecordingOverlayConfig {
     let (theme, locale) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         (data.settings.theme.clone(), data.settings.ui_language.clone())
     };
     overlay::overlay_config(&theme, &locale)
@@ -1149,7 +1046,7 @@ fn resize_recording_overlay(
     height: f64,
 ) -> Option<overlay::ResolvedOverlayPlacement> {
     let win = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL)?;
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     overlay::resize_overlay_window(&app, &win, &mut data.settings, width, height)
 }
 
@@ -1170,7 +1067,7 @@ fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingSta
         });
     }
     if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = lock_data(state.inner());
         if overlay::save_overlay_position_from_window(&app, &win, &mut data.settings) {
             let _ = storage::save_snapshot(&data);
         }
@@ -1183,7 +1080,7 @@ fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingSta
 #[tauri::command]
 fn read_note_audio(state: State<AppState>, note_id: String) -> Result<String, String> {
     let (audio_path, encrypted) = {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = lock_data(state.inner());
         let encrypt_pref = data.settings.encrypt_retained_audio;
         let note = data
             .notes
@@ -1282,7 +1179,7 @@ fn get_recording_status(state: State<AppState>) -> RecordingStatus {
 
 #[tauri::command]
 fn list_asr_models(state: State<AppState>) -> Vec<AsrModelInfo> {
-    let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let data = lock_data(state.inner());
     asr::list_models(&data.settings)
 }
 
@@ -1295,7 +1192,7 @@ async fn download_asr_model(
     if cfg!(target_os = "android") {
         return Err("ローカルモデルのダウンロードはデスクトップ版の機能です。Android ではクラウド ASR を利用してください。".to_string());
     }
-    let settings = state.data.lock().unwrap_or_else(|e| e.into_inner()).settings.clone();
+    let settings = lock_data(state.inner()).settings.clone();
     asr::download_whisper_model(&app, &model_id, &settings).await
 }
 
@@ -1309,7 +1206,7 @@ async fn install_asr_runtime(
         return Err("ローカル実行エンジンの導入はデスクトップ版の機能です。Android ではクラウド ASR を利用してください。".to_string());
     }
     let installed_path = asr::install_runtime_binary(&app, &kind).await?;
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     if kind == "whisper" {
         data.settings.whisper_cli_path = installed_path.clone();
     } else if kind == "parakeet" {
@@ -1378,52 +1275,22 @@ fn apply_follow_up_draft(note: &mut Note, snapshot: &Note, draft: String) {
     }
 }
 
-fn note_changed_since_snapshot(latest: &Note, snapshot: &Note) -> bool {
-    latest.updated_at != snapshot.updated_at
-        || latest.title != snapshot.title
-        || latest.folder_id != snapshot.folder_id
-        || latest.audio_path != snapshot.audio_path
-        || latest.audio_encrypted != snapshot.audio_encrypted
-        || latest.segments != snapshot.segments
-        || latest.summary != snapshot.summary
-        || latest.manual_notes != snapshot.manual_notes
-        || latest.decisions != snapshot.decisions
-        || latest.action_items != snapshot.action_items
-        || latest.follow_up_draft != snapshot.follow_up_draft
-}
-
-fn apply_notion_content(
-    latest: &mut Note,
-    snapshot: &Note,
-    content: notion::FetchedNotionPage,
-) {
-    let notion::FetchedNotionPage {
-        title,
-        summary,
-        manual_notes,
-        segments,
-        updated_at,
-        ..
-    } = content;
-    let content_unchanged = latest.title == snapshot.title
-        && latest.summary == snapshot.summary
-        && latest.manual_notes == snapshot.manual_notes
-        && latest.segments == snapshot.segments;
-    if latest.title == snapshot.title {
-        latest.title = title;
+async fn hydrate_cloud_only_if_needed(
+    state: &State<'_, AppState>,
+    note: &mut Note,
+) -> Result<(), String> {
+    if note.storage_mode != "cloud_only" {
+        return Ok(());
     }
-    if latest.summary == snapshot.summary {
-        latest.summary = summary;
-    }
-    if latest.manual_notes == snapshot.manual_notes {
-        latest.manual_notes = manual_notes;
-    }
-    if latest.segments == snapshot.segments {
-        latest.segments = segments;
-    }
-    if content_unchanged && latest.updated_at == snapshot.updated_at {
-        latest.updated_at = updated_at;
-    }
+    let (settings, mut sessions) = {
+        let data = lock_data(state.inner());
+        (data.settings.clone(), data.popup_chat_sessions.clone())
+    };
+    hydrate_cloud_only_note(note, &settings, &mut sessions).await?;
+    let mut data = lock_data(state.inner());
+    data.popup_chat_sessions = sessions;
+    storage::save_snapshot(&data)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1435,7 +1302,7 @@ async fn transcribe_recording(
     append: Option<bool>,
 ) -> Result<Note, String> {
     let (settings, dictionary, existing_note) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let note = data.notes.iter().find(|n| n.id == note_id).cloned();
         (data.settings.clone(), data.dictionary.clone(), note)
     };
@@ -1559,7 +1426,7 @@ async fn transcribe_recording(
                     note.audio_path = Some(retained_path);
                     note.audio_encrypted = encrypted;
                     note.updated_at = chrono::Utc::now().to_rfc3339();
-                    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut data = lock_data(state.inner());
                     storage::upsert_note(&mut data, note);
                     let _ = storage::save_snapshot(&data);
                 }
@@ -1648,7 +1515,7 @@ async fn transcribe_recording(
         }),
     );
 
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     let final_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
         latest.segments = note.segments;
         latest.audio_path = note.audio_path;
@@ -1721,7 +1588,7 @@ async fn summarize_note_cmd(
     template_id: Option<String>,
 ) -> Result<Note, String> {
     let (settings, mut note) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let n = data
             .notes
             .iter()
@@ -1730,10 +1597,10 @@ async fn summarize_note_cmd(
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
         (data.settings.clone(), n)
     };
-    if note.storage_mode == "notion_only" && note.notion_sync.page_id.is_some() {
-        hydrate_notion_only_body_before_push(&mut note)
+    if note.storage_mode == "cloud_only" {
+        hydrate_cloud_only_if_needed(&state, &mut note)
             .await
-            .map_err(|e| format!("Notion からノート本文を読み込めませんでした: {e}"))?;
+            .map_err(|e| format!("クラウドからノート本文を読み込めませんでした: {e}"))?;
     }
     let (summary, decisions, action_items) =
         llm::summarize_note(&settings, &note, template_id.as_deref()).await?;
@@ -1759,7 +1626,7 @@ async fn summarize_note_cmd(
     };
 
     let note = {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = lock_data(state.inner());
         let note = {
             let latest = data
                 .notes
@@ -1775,10 +1642,10 @@ async fn summarize_note_cmd(
                 generated_title,
                 &format!("{}:{}", settings.llm_provider, settings.llm_model),
             );
-            if latest.notion_sync.status == "synced" {
-                mark_notion_pending(latest);
+            if latest.sync.status == "synced" {
+                mark_sync_pending(latest);
             } else {
-                clear_notion_retry(latest);
+                clear_sync_retry(latest);
             }
             latest.clone()
         };
@@ -1812,7 +1679,7 @@ async fn live_assist_cmd(
     live_segments: Option<Vec<models::TranscriptSegment>>,
 ) -> Result<LiveAssistResult, String> {
     let (settings, note) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let n = data
             .notes
             .iter()
@@ -1827,7 +1694,7 @@ async fn live_assist_cmd(
 #[tauri::command]
 async fn draft_followup_cmd(state: State<'_, AppState>, note_id: String) -> Result<Note, String> {
     let (settings, note) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let n = data
             .notes
             .iter()
@@ -1837,7 +1704,7 @@ async fn draft_followup_cmd(state: State<'_, AppState>, note_id: String) -> Resu
         (data.settings.clone(), n)
     };
     let draft = llm::draft_followup_email(&settings, &note).await?;
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     let latest = data
         .notes
         .iter_mut()
@@ -1856,7 +1723,7 @@ async fn run_recipe_cmd(
     recipe_prompt: String,
 ) -> Result<String, String> {
     let (settings, note) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let n = data
             .notes
             .iter()
@@ -1877,7 +1744,7 @@ async fn chat_notes_cmd(
     space_id: Option<String>,
 ) -> Result<ChatAnswer, String> {
     let (settings, mut notes, folders) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let filtered: Vec<Note> = if !note_ids.is_empty() {
             data.notes
                 .iter()
@@ -1895,26 +1762,24 @@ async fn chat_notes_cmd(
         };
         (data.settings.clone(), filtered, data.folders.clone())
     };
-    // クラウド保存のみ（notion_only）のノートはローカル本文が空のため、チャット前に Notion から本文を補完する。
     if notes.len() == 1 {
-        if notes[0].storage_mode == "notion_only" && notes[0].notion_sync.page_id.is_some() {
-            hydrate_notion_only_body_before_push(&mut notes[0])
+        if notes[0].storage_mode == "cloud_only" {
+            hydrate_cloud_only_if_needed(&state, &mut notes[0])
                 .await
-                .map_err(|e| format!("Notion からノート本文を読み込めませんでした: {e}"))?;
+                .map_err(|e| format!("クラウドからノート本文を読み込めませんでした: {e}"))?;
         }
-    } else if notion::is_connected() {
+    } else if sync_configured(&settings) {
         let mut hydrated_count = 0usize;
         for note in notes.iter_mut() {
             if hydrated_count >= 5 {
                 break;
             }
-            if note.storage_mode == "notion_only"
-                && note.notion_sync.page_id.is_some()
+            if note.storage_mode == "cloud_only"
                 && note.summary.is_empty()
                 && note.manual_notes.is_empty()
                 && note.segments.is_empty()
             {
-                let _ = hydrate_notion_only_body_before_push(note).await;
+                let _ = hydrate_cloud_only_note(note, &settings, &mut Vec::new()).await;
                 hydrated_count += 1;
             }
         }
@@ -1931,7 +1796,7 @@ async fn chat_notes_cmd(
         let _ = app.emit("chat-stream-chunk", &partial);
         tokio::time::sleep(std::time::Duration::from_millis(12)).await;
     }
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     if !specs.is_empty() {
         // 破壊的・上書き操作は自動実行せず、承認待ちの提案として返す。
         ans.proposed_actions =
@@ -1972,7 +1837,7 @@ fn apply_chat_action_proposals_cmd(
             .map_err(|_| "不正な操作データです。".to_string())?;
         specs.push(spec);
     }
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     let results = chat_actions::apply_chat_actions(&mut data, &specs, None);
     storage::save_snapshot(&data)?;
     Ok(serde_json::json!({
@@ -1988,6 +1853,7 @@ fn set_secret_cmd(key: String, value: String) -> Result<(), String> {
 
 #[tauri::command]
 fn get_secret_status_cmd() -> serde_json::Value {
+    let settings = storage::load_snapshot().settings;
     serde_json::json!({
         "openai_api_key": secrets::has_secret("openai_api_key") || secrets::has_secret("llm_openai_api_key"),
         "deepgram_api_key": secrets::has_secret("deepgram_api_key"),
@@ -1998,7 +1864,7 @@ fn get_secret_status_cmd() -> serde_json::Value {
         "llm_openai_compatible_api_key": secrets::has_secret("llm_openai_compatible_api_key"),
         "llm_anthropic_api_key": secrets::has_secret("llm_anthropic_api_key"),
         "llm_gemini_api_key": secrets::has_secret("llm_gemini_api_key"),
-        "notion_access_token": notion::is_connected(),
+        "sync_configured": sync_configured(&settings),
         "slack_webhook_url": secrets::has_secret("slack_webhook_url"),
         "github_update_token": secrets::has_secret("github_update_token"),
         "granola_api_key": secrets::has_secret("granola_api_key"),
@@ -2019,543 +1885,154 @@ async fn install_app_update(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn notion_oauth_url(client_id: String, redirect_uri: String) -> String {
-    notion::build_oauth_authorize_url(&client_id, &redirect_uri)
+fn sync_list_providers() -> Vec<ProviderInfo> {
+    crate::sync::providers()
 }
 
 #[tauri::command]
-async fn notion_exchange_code(
-    client_id: String,
-    client_secret: String,
-    code: String,
-    redirect_uri: String,
-) -> Result<String, String> {
-    notion::exchange_oauth_code(&client_id, &client_secret, &code, &redirect_uri).await
+fn sync_get_config(state: State<AppState>) -> Result<crate::sync::engine::SyncConfigResponse, String> {
+    let data = lock_data(state.inner());
+    crate::sync::engine::read_sync_config(&data.settings)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncSetConfigArgs {
+    provider: String,
+    values: BTreeMap<String, String>,
+    secrets: BTreeMap<String, String>,
+    cloud_only_mode: bool,
 }
 
 #[tauri::command]
-async fn notion_search_targets(query: String) -> Result<Vec<NotionTarget>, String> {
-    notion::search_targets(&query).await
-}
-
-fn strip_local_note_body(note: &mut Note) {
-    if let Some(ref p) = note.audio_path {
-        let _ = std::fs::remove_file(p);
+fn sync_set_config(state: State<AppState>, args: SyncSetConfigArgs) -> Result<(), String> {
+    let mut data = lock_data(state.inner());
+    let provider_id = crate::sync::normalize_provider_id(&args.provider);
+    data.settings.sync_provider = provider_id.clone();
+    data.settings.sync_values = args.values;
+    data.settings.cloud_only_mode = args.cloud_only_mode;
+    if let Some(info) = crate::sync::find_provider_info(&provider_id) {
+        for field in info.fields {
+            if field.kind != "secret" {
+                continue;
+            }
+            let key = crate::sync::secret_key(&info.id, &field.key);
+            if let Some(value) = args.secrets.get(&field.key) {
+                if !value.trim().is_empty() {
+                    secrets::set_secret(&key, value.trim())?;
+                }
+            }
+        }
     }
-    note.audio_path = None;
-    note.audio_encrypted = false;
-    note.segments.clear();
-    note.summary.clear();
-    note.manual_notes.clear();
-    note.decisions.clear();
-    note.action_items.clear();
-    note.follow_up_draft.clear();
-    note.storage_mode = "notion_only".to_string();
-}
-
-async fn hydrate_notion_only_body_before_push(note: &mut Note) -> Result<(), String> {
-    if note.storage_mode != "notion_only" {
-        return Ok(());
-    }
-    if !note.summary.is_empty() || !note.manual_notes.is_empty() || !note.segments.is_empty() {
-        return Ok(());
-    }
-    let Some(ref page_id) = note.notion_sync.page_id else {
-        return Ok(());
-    };
-    // 本文の取得に失敗したまま空の本文を書き込むと、Notion 側の内容を消してしまう。
-    let page = notion::fetch_notion_page_for_viewer(page_id).await?;
-    if note.title.trim().is_empty() && !page.title.trim().is_empty() {
-        note.title = page.title;
-    }
-    note.summary = page.summary;
-    note.manual_notes = page.manual_notes;
-    note.segments = page.segments;
+    storage::save_snapshot(&data)?;
     Ok(())
 }
 
-async fn push_note_to_notion_locked(state: &AppState, note_id: &str) -> Result<Note, String> {
-    let (settings, mut note, folder_name, chat_sessions) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let n = data
-            .notes
-            .iter()
-            .find(|x| x.id == note_id)
-            .cloned()
-            .ok_or_else(|| "ノートが見つかりません".to_string())?;
-        let fname = data
-            .folders
-            .iter()
-            .find(|f| f.id == n.folder_id)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "一般".to_string());
-        let chats = note_chat_sessions_for(&data.popup_chat_sessions, &n.id);
-        (data.settings.clone(), n, fname, chats)
+#[tauri::command]
+async fn sync_test_connection(state: State<'_, AppState>) -> Result<(), String> {
+    let settings = {
+        let data = lock_data(state.inner());
+        data.settings.clone()
     };
-
-    // 前回成功時から変更が無ければ、Notion への通信を一切行わない。
-    if note.notion_sync.status == "synced"
-        && note.notion_sync.page_id.is_some()
-        && note.notion_sync.last_synced_fingerprint.is_some()
-    {
-        return Ok(note);
-    }
-
-    if let Err(err) = hydrate_notion_only_body_before_push(&mut note).await {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
-            mark_notion_sync_failed(latest, err.clone());
-        }
-        let _ = storage::save_snapshot(&data);
-        return Err(err);
-    }
-
-    let fingerprint = notion::note_sync_fingerprint(&note, &folder_name, &chat_sessions);
-    if notion::note_content_matches_last_sync(&note, &folder_name, &chat_sessions) {
-        // 状態だけが not_synced / failed に戻っている場合は、再送せず状態を揃える。
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let result_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
-            latest.notion_sync.status = "synced".to_string();
-            latest.notion_sync.last_error = None;
-            clear_notion_retry(latest);
-            latest.clone()
-        } else {
-            note.notion_sync.status = "synced".to_string();
-            note.notion_sync.last_error = None;
-            clear_notion_retry(&mut note);
-            storage::upsert_note(&mut data, note.clone());
-            note
-        };
-        storage::save_snapshot(&data)?;
-        return Ok(result_note);
-    }
-
-    match notion::save_note_to_notion(&note, &folder_name, &chat_sessions, &settings).await {
-        Ok((page_id, page_url, synced_at)) => {
-            let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-            let result_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
-                let locally_edited_during_sync = latest.updated_at != note.updated_at
-                    || latest.title != note.title
-                    || latest.folder_id != note.folder_id;
-                latest.notion_sync.page_id = Some(page_id);
-                latest.notion_sync.page_url = Some(page_url);
-                latest.notion_sync.database_id = Some(settings.notion_target_id.clone());
-                latest.notion_sync.last_synced_at = Some(synced_at);
-                latest.notion_sync.last_error = None;
-                latest.notion_sync.last_synced_fingerprint = Some(fingerprint);
-                if locally_edited_during_sync {
-                    // 同期中にローカル編集された内容は未同期のまま残す。
-                    mark_notion_pending(latest);
-                } else {
-                    latest.notion_sync.status = "synced".to_string();
-                    clear_notion_retry(latest);
-                    strip_local_note_body(latest);
-                }
-                latest.clone()
-            } else {
-                note.notion_sync.page_id = Some(page_id);
-                note.notion_sync.page_url = Some(page_url);
-                note.notion_sync.database_id = Some(settings.notion_target_id.clone());
-                note.notion_sync.last_synced_at = Some(synced_at);
-                note.notion_sync.status = "synced".to_string();
-                note.notion_sync.last_error = None;
-                note.notion_sync.last_synced_fingerprint = Some(fingerprint);
-                clear_notion_retry(&mut note);
-                strip_local_note_body(&mut note);
-                storage::upsert_note(&mut data, note.clone());
-                note
-            };
-            storage::append_audit(&mut data, "notion_synced", &format!("note_id={}", result_note.id));
-            storage::save_snapshot(&data)?;
-            Ok(result_note)
-        }
-        Err(err) => {
-            let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
-                mark_notion_sync_failed(latest, err.clone());
-            } else {
-                mark_notion_sync_failed(&mut note, err.clone());
-                storage::upsert_note(&mut data, note);
-            }
-            let _ = storage::save_snapshot(&data);
-            Err(err)
-        }
-    }
-}
-
-async fn push_note_to_notion(state: &AppState, note_id: &str) -> Result<Note, String> {
-    // 同じノート（および他のノート）への Notion 書き込みを直列化し、
-    // 新規ページの二重作成やブロック更新の競合を防ぐ。
-    let _guard = notion_push_lock().lock().await;
-    push_note_to_notion_locked(state, note_id).await
+    let provider = crate::sync::engine::build_provider(&settings)?
+        .ok_or_else(|| "同期プロバイダが未設定です。".to_string())?;
+    provider.test_connection().await
 }
 
 #[tauri::command]
-async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result<Note, String> {
-    push_note_to_notion(state.inner(), &note_id).await
+async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
+    let data = Arc::clone(&state.data);
+    let (device_id, device_name) = {
+        let mut guard = lock_data(state.inner());
+        (
+            ensure_settings_device_id(&mut guard.settings),
+            local_device_name(),
+        )
+    };
+    run_sync_and_emit(app, data, device_id, device_name).await
 }
 
 #[tauri::command]
-async fn fetch_notion_note_content(
+async fn fetch_cloud_note_content(
     state: State<'_, AppState>,
     note_id: String,
 ) -> Result<Note, String> {
-    let mut note = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.notes
+    let (settings, existing) = {
+        let data = lock_data(state.inner());
+        let existing = data
+            .notes
             .iter()
             .find(|n| n.id == note_id)
             .cloned()
-            .ok_or_else(|| "ノートが見つかりません".to_string())?
-    };
-    let page_id = note
-        .notion_sync
-        .page_id
-        .clone()
-        .ok_or_else(|| "このノートはまだ Notion に保存されていません".to_string())?;
-    let page = notion::fetch_notion_page_for_viewer(&page_id).await?;
-    if !page.chat_sessions.is_empty() {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        if merge_note_chat_sessions(&mut data.popup_chat_sessions, &note.id, page.chat_sessions) {
-            let _ = storage::save_snapshot(&data);
-        }
-    }
-    note.title = page.title;
-    note.summary = page.summary;
-    note.manual_notes = page.manual_notes;
-    note.segments = page.segments;
-    note.updated_at = page.updated_at;
-    Ok(note)
-}
-
-#[tauri::command]
-async fn set_note_storage_mode(
-    state: State<'_, AppState>,
-    note_id: String,
-    notion_only: bool,
-) -> Result<Note, String> {
-    let (settings, note, folder_name, chat_sessions) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let n = data
-            .notes
-            .iter()
-            .find(|x| x.id == note_id)
-            .cloned()
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
-        let fname = data
-            .folders
-            .iter()
-            .find(|f| f.id == n.folder_id)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "一般".to_string());
-        let chats = note_chat_sessions_for(&data.popup_chat_sessions, &n.id);
-        (data.settings.clone(), n, fname, chats)
+        (data.settings.clone(), existing)
     };
-
-    let _notion_guard = notion_push_lock().lock().await;
-    let notion_fingerprint = notion::note_sync_fingerprint(&note, &folder_name, &chat_sessions);
-    let notion_sync_update = if notion_only {
-        if note.notion_sync.page_id.is_none() || note.notion_sync.status != "synced" {
-            let (page_id, page_url, synced_at) =
-                notion::save_note_to_notion(&note, &folder_name, &chat_sessions, &settings).await?;
-            Some((page_id, page_url, synced_at))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let notion_content = if !notion_only {
-        if let Some(ref page_id) = note.notion_sync.page_id {
-            Some(notion::fetch_notion_page_for_viewer(page_id).await?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-    let latest = data
-        .notes
-        .iter_mut()
-        .find(|n| n.id == note_id)
-        .ok_or_else(|| "ノートが見つかりません".to_string())?;
-    let locally_edited = note_changed_since_snapshot(latest, &note);
-    if let Some((page_id, page_url, synced_at)) = notion_sync_update {
-        latest.notion_sync.page_id = Some(page_id);
-        latest.notion_sync.page_url = Some(page_url);
-        latest.notion_sync.database_id = Some(settings.notion_target_id.clone());
-        latest.notion_sync.last_synced_at = Some(synced_at);
-        latest.notion_sync.status = if locally_edited {
-            "not_synced".to_string()
-        } else {
-            "synced".to_string()
-        };
-        latest.notion_sync.last_error = None;
-        latest.notion_sync.last_synced_fingerprint = Some(notion_fingerprint);
-        clear_notion_retry(latest);
+    let (mut note, chats) = fetch_cloud_note(&note_id, &settings).await?;
+    if note.title.trim().is_empty() && !existing.title.trim().is_empty() {
+        note.title = existing.title;
     }
-    if notion_only {
-        if locally_edited {
-            latest.notion_sync.status = "not_synced".to_string();
-            storage::save_snapshot(&data)?;
-            return Err(
-                "ノートが処理中に変更されました。変更内容を保持するため、もう一度お試しください。"
-                    .to_string(),
-            );
-        }
-        strip_local_note_body(latest);
-    } else {
-        if let Some(content) = notion_content {
-            apply_notion_content(latest, &note, content);
-        }
-        latest.storage_mode = "local".to_string();
-    }
-    let note = latest.clone();
-    storage::save_snapshot(&data)?;
-    Ok(note)
-}
-
-#[tauri::command]
-async fn purge_synced_local_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-    for n in &mut data.notes {
-        if n.notion_sync.status == "synced" && n.notion_sync.page_id.is_some() {
-            strip_local_note_body(n);
-        }
-    }
-    storage::append_audit(&mut data, "purge_synced_local_notes", "converted synced notes to notion_only");
-    storage::save_snapshot(&data)?;
-    Ok(data.clone())
-}
-
-fn parse_rfc3339_millis(s: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(0)
-}
-
-#[tauri::command]
-async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
-    let (settings, known_timestamps, known_fingerprints, local_device_id) = {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let local_device_id = ensure_settings_device_id(&mut data.settings);
-        let mut timestamps = std::collections::HashMap::new();
-        let mut fingerprints = std::collections::HashMap::new();
-        for n in &data.notes {
-            if let Some(ref pid) = n.notion_sync.page_id {
-                timestamps.insert(pid.clone(), notion_pull_reference_timestamp(n));
-                if let Some(ref fp) = n.notion_sync.last_synced_fingerprint {
-                    fingerprints.insert(pid.clone(), fp.clone());
-                }
-            }
-        }
-        (data.settings.clone(), timestamps, fingerprints, local_device_id)
-    };
-    let pulled = notion::pull_notes_from_notion(&settings, &known_timestamps, &known_fingerprints).await?;
-
-    let mut pulled_page_ids = std::collections::HashSet::new();
-    for item in &pulled {
-        if let Some(pid) = &item.note.notion_sync.page_id {
-            pulled_page_ids.insert(pid.clone());
-        }
-    }
-
-    // Check if any locally synced notes missing from query results were archived/deleted in Notion
-    let missing_synced: Vec<(String, String, String)> = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.notes
-            .iter()
-            .filter_map(|n| {
-                let pid = n.notion_sync.page_id.as_ref()?;
-                let db_matches = n.notion_sync.database_id.as_deref() == Some(settings.notion_target_id.as_str());
-                if db_matches && n.notion_sync.status == "synced" && !pulled_page_ids.contains(pid) {
-                    Some((n.id.clone(), pid.clone(), notion_pull_reference_timestamp(n)))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
-
-    let mut notion_deleted_note_ids = Vec::new();
-    for (nid, pid, local_updated) in missing_synced {
-        if let Ok(Some((archived, notion_edited))) = notion::fetch_page_archive_status(&pid).await {
-            if archived && parse_rfc3339_millis(&notion_edited) > parse_rfc3339_millis(&local_updated) {
-                notion_deleted_note_ids.push(nid);
-            }
-        }
-    }
-
-    let mut pages_to_archive_in_notion: Vec<String> = Vec::new();
-    let mut notes_to_push_to_notion: Vec<String> = Vec::new();
-
-    {
-        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-
-        for nid in notion_deleted_note_ids {
-            storage::delete_note(&mut data, &nid);
-        }
-
-        for item in pulled {
-            let mut note = item.note;
-            let space_name = item.space_name;
-            let blocks_loaded = item.blocks_loaded;
-            let pulled_chats = item.chat_sessions;
-            let remote_recording =
-                resolve_peer_remote_recording(item.remote_recording.as_ref(), &local_device_id);
-            let notion_ts = parse_rfc3339_millis(&note.updated_at);
-            let page_id_opt = note.notion_sync.page_id.clone();
-            note.notion_remote_recording = remote_recording.clone();
-
-            // Check local deletion tombstone first (Last-Write-Wins)
-            if let Some(ref pid) = page_id_opt {
-                if let Some(del_rec) = data
-                    .deleted_notes
-                    .iter()
-                    .find(|d| d.notion_page_id.as_deref() == Some(pid.as_str()))
-                    .cloned()
-                {
-                    let del_ts = parse_rfc3339_millis(&del_rec.deleted_at);
-                    if del_ts >= notion_ts {
-                        // Local deletion is newer -> keep deleted and archive on Notion
-                        pages_to_archive_in_notion.push(pid.clone());
-                        continue;
-                    } else {
-                        // Notion was re-edited after local deletion -> restore
-                        data.deleted_notes
-                            .retain(|d| d.notion_page_id.as_deref() != Some(pid.as_str()));
-                    }
-                }
-            }
-
-            if let Some(ref page_id) = page_id_opt {
-                if let Some(idx) = data
-                    .notes
-                    .iter()
-                    .position(|n| n.notion_sync.page_id.as_ref() == Some(page_id))
-                {
-                    data.notes[idx].notion_remote_recording = remote_recording.clone();
-                    if blocks_loaded {
-                        if let (Some(local_fp), Some(pulled_fp)) = (
-                            data.notes[idx].notion_sync.last_synced_fingerprint.as_deref(),
-                            note.notion_sync.last_synced_fingerprint.as_deref(),
-                        ) {
-                            if local_fp == pulled_fp {
-                                continue;
-                            }
-                        }
-                    }
-                    let local_ts = parse_rfc3339_millis(&data.notes[idx].updated_at);
-                    let has_pending_local_edits = data.notes[idx].notion_sync.status != "synced";
-                    if !blocks_loaded || has_pending_local_edits || local_ts >= notion_ts {
-                        // Local is up-to-date, newer, or has pending unpushed edits -> preserve local title & folder_id
-                        if has_pending_local_edits
-                            || (data.notes[idx].storage_mode != "notion_only" && local_ts > notion_ts)
-                        {
-                            let existing_clone = data.notes[idx].clone();
-                            let folder_name = data
-                                .folders
-                                .iter()
-                                .find(|f| f.id == existing_clone.folder_id)
-                                .map(|f| f.name.clone())
-                                .unwrap_or_else(|| "一般".to_string());
-                            let chats = note_chat_sessions_for(&data.popup_chat_sessions, &existing_clone.id);
-                            if notion::note_content_matches_last_sync(
-                                &existing_clone,
-                                &folder_name,
-                                &chats,
-                            ) {
-                                let n = &mut data.notes[idx];
-                                n.notion_sync.status = "synced".to_string();
-                                n.notion_sync.last_error = None;
-                                clear_notion_retry(n);
-                            } else if notion_retry_is_due(&existing_clone) {
-                                notes_to_push_to_notion.push(existing_clone.id);
-                            }
-                        }
-                        continue;
-                    }
-                    // Notion is strictly newer and local has no pending edits -> update local note
-                    let resolved_folder_id = if let Some(existing_f) = data.folders.iter().find(|f| f.name == space_name) {
-                        existing_f.id.clone()
-                    } else {
-                        let new_f = Folder {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            name: space_name.clone(),
-                            is_shared: false,
-                            permission: "owner".to_string(),
-                        };
-                        let id = new_f.id.clone();
-                        data.folders.push(new_f);
-                        id
-                    };
-                    let existing_note_id = data.notes[idx].id.clone();
-                    let fingerprint =
-                        notion::note_sync_fingerprint(&note, &space_name, &pulled_chats);
-                    let existing_n = &mut data.notes[idx];
-                    existing_n.title = note.title;
-                    existing_n.folder_id = resolved_folder_id;
-                    existing_n.updated_at = note.updated_at;
-                    strip_local_note_body(existing_n);
-                    existing_n.notion_sync.status = "synced".to_string();
-                    existing_n.notion_sync.last_error = None;
-                    existing_n.notion_sync.last_synced_at = Some(existing_n.updated_at.clone());
-                    existing_n.notion_sync.last_synced_fingerprint = Some(fingerprint);
-                    clear_notion_retry(existing_n);
-                    merge_note_chat_sessions(&mut data.popup_chat_sessions, &existing_note_id, pulled_chats);
-                    continue;
-                }
-            }
-            if blocks_loaded {
-                let resolved_folder_id = if let Some(existing_f) = data.folders.iter().find(|f| f.name == space_name) {
-                    existing_f.id.clone()
-                } else {
-                    let new_f = Folder {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: space_name.clone(),
-                        is_shared: false,
-                        permission: "owner".to_string(),
-                    };
-                    let id = new_f.id.clone();
-                    data.folders.push(new_f);
-                    id
-                };
-                note.folder_id = resolved_folder_id;
-            }
-            let new_note_id = note.id.clone();
-            strip_local_note_body(&mut note);
-            data.notes.push(note);
-            merge_note_chat_sessions(&mut data.popup_chat_sessions, &new_note_id, pulled_chats);
-        }
-        data.notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    note.folder_id = existing.folder_id;
+    note.pinned = existing.pinned;
+    note.imported_notion_page_id = existing.imported_notion_page_id;
+    note.sync = existing.sync.clone();
+    let mut data = lock_data(state.inner());
+    if merge_note_chat_sessions(&mut data.popup_chat_sessions, &note_id, chats) {
         storage::save_snapshot(&data)?;
     }
+    Ok(note)
+}
 
-    for pid in pages_to_archive_in_notion {
-        let _ = notion::archive_notion_page(&pid).await;
-    }
-    for note_id in notes_to_push_to_notion {
-        // 既に UI 側の同期が完了している場合も含め、push_note_to_notion が
-        // 最新状態を読み直して「変更なし」なら通信せずに終了する。
-        let _ = push_note_to_notion(&state, &note_id).await;
-    }
+#[tauri::command]
+async fn notion_import_search(token: String, query: String) -> Result<Vec<notion::NotionTarget>, String> {
+    notion::import_search(&token, &query).await
+}
 
-    let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(data.clone())
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotionImportResult {
+    pub imported: u32,
+    pub updated: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+async fn notion_import_run(
+    state: State<'_, AppState>,
+    token: String,
+    target_id: String,
+    target_kind: String,
+) -> Result<NotionImportResult, String> {
+    let mut snapshot = {
+        let data = lock_data(state.inner());
+        data.clone()
+    };
+    let outcome = notion::import_run(&token, &target_id, &target_kind, &mut snapshot).await?;
+    {
+        let mut data = lock_data(state.inner());
+        *data = snapshot;
+        storage::save_snapshot(&data)?;
+    }
+    Ok(NotionImportResult {
+        imported: outcome.imported,
+        updated: outcome.updated,
+        skipped: outcome.skipped,
+        failed: outcome.failed,
+        errors: outcome.errors,
+    })
 }
 
 #[tauri::command]
 fn list_integration_adapters(state: State<AppState>) -> Vec<IntegrationAdapterInfo> {
-    let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let data = lock_data(state.inner());
     integrations::list_adapters(&data.settings)
 }
 
 #[tauri::command]
 async fn share_to_slack_cmd(state: State<'_, AppState>, note_id: String) -> Result<(), String> {
     let note = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         data.notes
             .iter()
             .find(|x| x.id == note_id)
@@ -2568,7 +2045,7 @@ async fn share_to_slack_cmd(state: State<'_, AppState>, note_id: String) -> Resu
 #[tauri::command]
 async fn send_webhook_cmd(state: State<'_, AppState>, note_id: String) -> Result<(), String> {
     let (note, url) = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         let n = data
             .notes
             .iter()
@@ -2582,7 +2059,7 @@ async fn send_webhook_cmd(state: State<'_, AppState>, note_id: String) -> Result
 
 #[tauri::command]
 fn get_mcp_config_preview(state: State<AppState>) -> String {
-    let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let data = lock_data(state.inner());
     integrations::build_mcp_config_preview(&data.settings)
 }
 
@@ -2602,7 +2079,7 @@ fn copy_and_prepare_paste(app: tauri::AppHandle, text: String) -> Result<String,
 
 #[tauri::command]
 fn export_all_data(state: State<AppState>) -> Result<String, String> {
-    let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let data = lock_data(state.inner());
     storage::export_all_json(&data)
 }
 
@@ -2725,7 +2202,7 @@ fn share_android_export(export_path: &std::path::Path, mime_type: &str) -> Resul
 
 #[tauri::command]
 fn purge_all_data(state: State<AppState>) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     for n in &data.notes {
         if let Some(ref p) = n.audio_path {
             storage::remove_file_if_exists(p);
@@ -2777,7 +2254,7 @@ fn open_storage_folder_cmd() -> Result<(), String> {
 
 #[tauri::command]
 fn compress_retained_audio_cmd(state: State<AppState>) -> Result<serde_json::Value, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     let (count, saved_bytes) = storage::compress_all_retained_audio(&mut data)?;
     storage::save_snapshot(&data)?;
     let stats = storage::compute_storage_stats();
@@ -2792,7 +2269,7 @@ fn compress_retained_audio_cmd(state: State<AppState>) -> Result<serde_json::Val
 async fn get_upcoming_calendar_events_cmd(state: State<'_, AppState>) -> Result<Vec<CalendarEventMock>, String> {
     use chrono::{Local, Timelike};
     let ics_url = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         data.settings.calendar_ics_url.clone()
     };
 
@@ -2860,11 +2337,11 @@ async fn create_issue_from_action_cmd(
     body: String,
 ) -> Result<models::IssueCreateResult, String> {
     let settings = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         data.settings.clone()
     };
     let result = integrations::create_issue_from_action(&provider, &settings, &title, &body).await?;
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     storage::append_audit(&mut data, "issue_created", &format!("{}:{}", result.provider, result.key));
     storage::save_snapshot(&data)?;
     Ok(result)
@@ -2875,7 +2352,7 @@ fn restore_backup_snapshot(
     state: State<'_, AppState>,
     snapshot: AppDataSnapshot,
 ) -> Result<AppDataSnapshot, String> {
-    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock_data(state.inner());
     apply_backup_snapshot(&mut data, snapshot);
     let notes_count = data.notes.len();
     storage::append_audit(
@@ -2973,7 +2450,7 @@ async fn test_cloud_asr_connection_cmd(provider: models::AsrProviderKind) -> Res
 #[tauri::command]
 async fn test_llm_connection_cmd(state: State<'_, AppState>) -> Result<String, String> {
     let settings = {
-        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let data = lock_data(state.inner());
         data.settings.clone()
     };
     llm::test_llm_connection(&settings).await
@@ -3004,17 +2481,19 @@ fn stop_mic_test_cmd() {
 pub fn run() {
     storage::migrate_legacy_app_data();
     let mut snapshot = storage::load_snapshot();
-    enforce_always_on_notion_viewer(&mut snapshot.settings);
     ensure_settings_device_id(&mut snapshot.settings);
     let _ = storage::save_snapshot(&snapshot);
+    let data = Arc::new(Mutex::new(snapshot));
+    let sync_engine = Arc::new(SyncEngine::new());
     let app_state = AppState {
         audio: Mutex::new(AudioManager::new()),
-        data: Mutex::new(snapshot),
+        data: Arc::clone(&data),
         recording_epoch: std::sync::atomic::AtomicU64::new(0),
         recording_notification: std::sync::Arc::new(
             recording_notification::RecordingNotificationController::new(),
         ),
         active_recording_note_id: Mutex::new(None),
+        sync_engine: Arc::clone(&sync_engine),
     };
 
     let builder = tauri::Builder::default()
@@ -3028,7 +2507,7 @@ pub fn run() {
                     let role = {
                         let state = app.state::<AppState>();
                         let (record, voice) = {
-                            let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                            let data = lock_data(state.inner());
                             (
                                 data.settings.record_shortcut.clone(),
                                 data.settings.voice_typing_shortcut.clone(),
@@ -3061,6 +2540,44 @@ pub fn run() {
     );
     builder
         .setup(|app| {
+            let app_handle = app.handle().clone();
+            let sync_data = app.state::<AppState>().data.clone();
+            let sync_eng = app.state::<AppState>().sync_engine.clone();
+            sync_eng.spawn_interval_loop({
+                let app_handle = app_handle.clone();
+                let sync_data = Arc::clone(&sync_data);
+                move || {
+                    let app_handle = app_handle.clone();
+                    let sync_data = Arc::clone(&sync_data);
+                    Box::pin(async move {
+                        let st = app_handle.state::<AppState>();
+                        let (device_id, device_name) = {
+                            let mut guard = lock_data(st.inner());
+                            (
+                                ensure_settings_device_id(&mut guard.settings),
+                                local_device_name(),
+                            )
+                        };
+                        let _ =
+                            run_sync_and_emit(app_handle, sync_data, device_id, device_name).await;
+                    })
+                }
+            });
+            tauri::async_runtime::spawn({
+                let app_handle = app_handle.clone();
+                let sync_data = Arc::clone(&sync_data);
+                async move {
+                    let st = app_handle.state::<AppState>();
+                    let (device_id, device_name) = {
+                        let mut guard = lock_data(st.inner());
+                        (
+                            ensure_settings_device_id(&mut guard.settings),
+                            local_device_name(),
+                        )
+                    };
+                    let _ = run_sync_and_emit(app_handle, sync_data, device_id, device_name).await;
+                }
+            });
             #[cfg(not(desktop))]
             let _ = &app;
             #[cfg(desktop)]
@@ -3069,7 +2586,7 @@ pub fn run() {
             {
                 let (shortcut_str, voice_typing_str, mw_x, mw_y, mw_w, mw_h) = {
                     let state = app.state::<AppState>();
-                    let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let data = lock_data(state.inner());
                     (
                         data.settings.record_shortcut.clone(),
                         data.settings.voice_typing_shortcut.clone(),
@@ -3163,10 +2680,9 @@ pub fn run() {
                             let logical = pos.to_logical::<f64>(scale);
                             if logical.x > -10000.0 && logical.y > -10000.0 {
                                 let st = window.app_handle().state::<AppState>();
-                                if let Ok(mut data) = st.data.lock() {
-                                    data.settings.main_window_x = Some(logical.x);
-                                    data.settings.main_window_y = Some(logical.y);
-                                };
+                                let mut data = lock_data(st.inner());
+                                data.settings.main_window_x = Some(logical.x);
+                                data.settings.main_window_y = Some(logical.y);
                             }
                         }
                     }
@@ -3175,18 +2691,16 @@ pub fn run() {
                             let logical = size.to_logical::<f64>(scale);
                             if logical.width >= 760.0 && logical.height >= 480.0 {
                                 let st = window.app_handle().state::<AppState>();
-                                if let Ok(mut data) = st.data.lock() {
-                                    data.settings.main_window_width = Some(logical.width);
-                                    data.settings.main_window_height = Some(logical.height);
-                                };
+                                let mut data = lock_data(st.inner());
+                                data.settings.main_window_width = Some(logical.width);
+                                data.settings.main_window_height = Some(logical.height);
                             }
                         }
                     }
                     tauri::WindowEvent::CloseRequested { .. } => {
                         let st = window.app_handle().state::<AppState>();
-                        if let Ok(data) = st.data.lock() {
-                            let _ = storage::save_snapshot(&data);
-                        };
+                        let data = lock_data(st.inner());
+                        let _ = storage::save_snapshot(&data);
                         window.app_handle().exit(0);
                     }
                     _ => {}
@@ -3197,25 +2711,23 @@ pub fn run() {
                     match event {
                         tauri::WindowEvent::Moved(pos) => {
                             let st = app_handle.state::<AppState>();
-                            if let Ok(mut data) = st.data.lock() {
-                                overlay::record_overlay_moved(
-                                    app_handle,
-                                    &win,
-                                    *pos,
-                                    &mut data.settings,
-                                );
-                            };
+                            let mut data = lock_data(st.inner());
+                            overlay::record_overlay_moved(
+                                app_handle,
+                                &win,
+                                *pos,
+                                &mut data.settings,
+                            );
                         }
                         tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                             let st = app_handle.state::<AppState>();
-                            if let Ok(mut data) = st.data.lock() {
-                                overlay::handle_overlay_scale_factor_changed(
-                                    app_handle,
-                                    &win,
-                                    *scale_factor,
-                                    &mut data.settings,
-                                );
-                            };
+                            let mut data = lock_data(st.inner());
+                            overlay::handle_overlay_scale_factor_changed(
+                                app_handle,
+                                &win,
+                                *scale_factor,
+                                &mut data.settings,
+                            );
                         }
                         _ => {}
                     }
@@ -3262,14 +2774,14 @@ pub fn run() {
             chat_notes_cmd,
             set_secret_cmd,
             get_secret_status_cmd,
-            notion_oauth_url,
-            notion_exchange_code,
-            notion_search_targets,
-            notion_save_note,
-            notion_pull_notes,
-            fetch_notion_note_content,
-            set_note_storage_mode,
-            purge_synced_local_notes,
+            sync_list_providers,
+            sync_get_config,
+            sync_set_config,
+            sync_test_connection,
+            sync_now,
+            fetch_cloud_note_content,
+            notion_import_search,
+            notion_import_run,
             list_integration_adapters,
             share_to_slack_cmd,
             send_webhook_cmd,
@@ -3315,6 +2827,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::engine::{mark_sync_failed, sync_retry_delay_ms, sync_retry_is_due, SYNC_RETRY_MAX_MS};
 
     fn test_note() -> Note {
         Note {
@@ -3336,13 +2849,14 @@ mod tests {
             asr_provider_label: String::new(),
             language: "ja".to_string(),
             diarization_supported: false,
-            notion_sync: models::NotionSyncState::default(),
+            sync: models::SyncState::default(),
             audio_path: None,
             audio_encrypted: false,
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
-            notion_remote_recording: None,
+            remote_recording: None,
+            imported_notion_page_id: None,
         }
     }
 
@@ -3385,9 +2899,9 @@ mod tests {
     }
 
     #[test]
-    fn summary_update_marks_synced_note_pending_for_notion() {
+    fn summary_update_marks_synced_note_pending_for_sync() {
         let mut note = test_note();
-        note.notion_sync.status = "synced".to_string();
+        note.sync.status = "synced".to_string();
         let snapshot = note.clone();
 
         apply_summary_result(
@@ -3399,12 +2913,12 @@ mod tests {
             None,
             "openai:gpt-4o-mini",
         );
-        if note.notion_sync.status == "synced" {
-            mark_notion_pending(&mut note);
+        if note.sync.status == "synced" {
+            mark_sync_pending(&mut note);
         }
 
         assert_eq!(note.summary, "## 概要\nクラウド要約");
-        assert_eq!(note.notion_sync.status, "not_synced");
+        assert_eq!(note.sync.status, "pending");
     }
 
     #[test]
@@ -3457,33 +2971,6 @@ mod tests {
     }
 
     #[test]
-    fn notion_content_preserves_fields_edited_during_fetch() {
-        let snapshot = test_note();
-        let mut latest = snapshot.clone();
-        latest.title = "Concurrent title".to_string();
-        latest.summary = "concurrent summary".to_string();
-        latest.updated_at = "concurrent update".to_string();
-
-        apply_notion_content(
-            &mut latest,
-            &snapshot,
-            notion::FetchedNotionPage {
-                title: "Notion title".to_string(),
-                summary: "Notion summary".to_string(),
-                manual_notes: "Notion notes".to_string(),
-                segments: Vec::new(),
-                chat_sessions: Vec::new(),
-                updated_at: "Notion timestamp".to_string(),
-            },
-        );
-
-        assert_eq!(latest.title, "Concurrent title");
-        assert_eq!(latest.summary, "concurrent summary");
-        assert_eq!(latest.manual_notes, "Notion notes");
-        assert_eq!(latest.updated_at, "concurrent update");
-    }
-
-    #[test]
     fn restores_popup_chat_sessions_from_backup() {
         let mut current = empty_snapshot();
         let mut backup = empty_snapshot();
@@ -3499,23 +2986,6 @@ mod tests {
 
         assert_eq!(current.popup_chat_sessions.len(), 1);
         assert_eq!(current.popup_chat_sessions[0].id, "backup-session");
-    }
-
-    #[test]
-    fn always_on_notion_viewer_enforces_true_without_deleting_local_notes() {
-        let mut snapshot = empty_snapshot();
-        snapshot.settings.notion_viewer_mode = false;
-        let mut local_note = test_note();
-        local_note.storage_mode = "local".to_string();
-        local_note.summary = "ローカルに保持された要約".to_string();
-        snapshot.notes.push(local_note);
-
-        enforce_always_on_notion_viewer(&mut snapshot.settings);
-
-        assert!(snapshot.settings.notion_viewer_mode);
-        assert_eq!(snapshot.notes.len(), 1);
-        assert_eq!(snapshot.notes[0].summary, "ローカルに保持された要約");
-        assert_eq!(snapshot.notes[0].storage_mode, "local");
     }
 
     #[test]
@@ -3567,34 +3037,34 @@ mod tests {
     }
 
     #[test]
-    fn notion_retry_backoff_is_exponential_and_capped() {
-        assert_eq!(notion_retry_delay_ms(1), 5_000);
-        assert_eq!(notion_retry_delay_ms(2), 10_000);
-        assert_eq!(notion_retry_delay_ms(3), 20_000);
-        assert_eq!(notion_retry_delay_ms(4), 40_000);
-        assert_eq!(notion_retry_delay_ms(20), NOTION_RETRY_MAX_MS);
+    fn sync_retry_backoff_is_exponential_and_capped() {
+        assert_eq!(sync_retry_delay_ms(1), 5_000);
+        assert_eq!(sync_retry_delay_ms(2), 10_000);
+        assert_eq!(sync_retry_delay_ms(3), 20_000);
+        assert_eq!(sync_retry_delay_ms(4), 40_000);
+        assert_eq!(sync_retry_delay_ms(20), SYNC_RETRY_MAX_MS);
     }
 
     #[test]
-    fn notion_failure_waits_for_backoff_and_new_content_clears_it() {
+    fn sync_failure_waits_for_backoff_and_new_content_clears_it() {
         let mut note = test_note();
-        mark_notion_sync_failed(&mut note, "temporary failure".to_string());
+        mark_sync_failed(&mut note, "temporary failure".to_string());
 
-        assert_eq!(note.notion_sync.status, "failed");
-        assert_eq!(note.notion_sync.retry_count, 1);
-        assert!(note.notion_sync.next_retry_at.is_some());
-        assert!(!notion_retry_is_due(&note));
+        assert_eq!(note.sync.status, "failed");
+        assert_eq!(note.sync.retry_count, 1);
+        assert!(note.sync.next_retry_at.is_some());
+        assert!(!sync_retry_is_due(&note));
 
-        note.notion_sync.next_retry_at = Some("2000-01-01T00:00:00Z".to_string());
-        assert!(notion_retry_is_due(&note));
+        note.sync.next_retry_at = Some("2000-01-01T00:00:00Z".to_string());
+        assert!(sync_retry_is_due(&note));
 
-        clear_notion_retry(&mut note);
-        assert_eq!(note.notion_sync.retry_count, 0);
-        assert!(note.notion_sync.next_retry_at.is_none());
+        clear_sync_retry(&mut note);
+        assert_eq!(note.sync.retry_count, 0);
+        assert!(note.sync.next_retry_at.is_none());
     }
 
     #[test]
-    fn notion_content_change_ignores_metadata_only_edits() {
+    fn sync_content_change_ignores_metadata_only_edits() {
         let previous = test_note();
         let mut next = previous.clone();
         next.tags.push("new-tag".to_string());
@@ -3602,42 +3072,17 @@ mod tests {
         next.pinned = true;
         next.follow_up_draft = "changed draft".to_string();
         next.updated_at = "later".to_string();
-        assert!(!notion_synced_content_changed(&previous, &next));
+        assert!(!synced_content_changed(&previous, &next));
 
         next.summary = "new summary".to_string();
-        assert!(notion_synced_content_changed(&previous, &next));
+        assert!(synced_content_changed(&previous, &next));
     }
 
     #[test]
-    fn pull_reference_uses_last_synced_time_for_synced_notes() {
-        let mut note = test_note();
-        note.updated_at = "2026-01-01T00:00:00Z".to_string();
-        note.notion_sync.status = "synced".to_string();
-        note.notion_sync.last_synced_at = Some("2026-01-01T00:10:00Z".to_string());
-        assert_eq!(
-            notion_pull_reference_timestamp(&note),
-            "2026-01-01T00:10:00Z"
-        );
-
-        note.updated_at = "2026-01-01T00:20:00Z".to_string();
-        assert_eq!(
-            notion_pull_reference_timestamp(&note),
-            "2026-01-01T00:20:00Z"
-        );
-
-        note.notion_sync.status = "not_synced".to_string();
-        assert_eq!(
-            notion_pull_reference_timestamp(&note),
-            "2026-01-01T00:20:00Z"
-        );
-    }
-
-    #[test]
-    fn popup_chat_update_marks_synced_note_not_synced() {
+    fn popup_chat_update_marks_synced_note_pending() {
         let mut snap = empty_snapshot();
         let mut note = test_note();
-        note.notion_sync.status = "synced".to_string();
-        note.notion_sync.page_id = Some("page-1".to_string());
+        note.sync.status = "synced".to_string();
         let note_id = note.id.clone();
         snap.notes.push(note);
 
@@ -3660,7 +3105,7 @@ mod tests {
         );
 
         assert_eq!(dirty, vec![note_id.clone()]);
-        assert_eq!(snap.notes[0].notion_sync.status, "not_synced");
+        assert_eq!(snap.notes[0].sync.status, "pending");
         assert_eq!(snap.popup_chat_sessions.len(), 1);
     }
 }

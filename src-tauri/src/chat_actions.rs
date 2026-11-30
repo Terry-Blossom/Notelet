@@ -444,13 +444,14 @@ pub(super) fn apply_chat_actions(
                     asr_provider_label: "AIチャット作成".to_string(),
                     language: "ja".to_string(),
                     diarization_supported: false,
-                    notion_sync: models::NotionSyncState::default(),
+                    sync: models::SyncState::default(),
                     audio_path: None,
                     audio_encrypted: false,
                     storage_mode: "local".to_string(),
                     pinned: false,
                     summary_history: Vec::new(),
-                    notion_remote_recording: None,
+                    remote_recording: None,
+                    imported_notion_page_id: None,
                 };
                 storage::upsert_note(data, note);
                 results.push(models::ChatActionResult {
