@@ -347,27 +347,34 @@ pub async fn transcribe_stepfun_wav_with_key(
                 match post_stepfun_sse_once(client, endpoint, &api_key, &payload).await {
                     Ok((status, body)) => {
                         if status.is_success() {
-                            if endpoints_override.is_none() {
-                                STEPFUN_USE_CN_ENDPOINT.store(*is_cn, Ordering::Relaxed);
-                            }
+                            STEPFUN_USE_CN_ENDPOINT.store(*is_cn, Ordering::Relaxed);
                             success_body = Some(body);
                             break 'model_loop;
                         }
                         last_status = status;
                         last_body = body;
-                        if is_permanent_http_status(status) {
-                            break 'model_loop;
+                        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                            // グローバル版と中国版で認証結果が変わることがあるため、
+                            // 次のエンドポイントを試す。
+                            continue;
                         }
                         if status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND {
+                            // モデルが有効でない場合は次のモデルへ。
                             continue 'model_loop;
                         }
+                        // 429/5xx などは外側のバックオフ再試行に任せる。
                         break 'model_loop;
                     }
                     Err(e) => {
+                        // 接続エラー等は次のエンドポイントを試し、全滅した場合は
+                        // last_transient_err を残して外側のバックオフへ回す。
                         last_transient_err = Some(e);
-                        break 'model_loop;
                     }
                 }
+            }
+
+            if last_transient_err.is_some() {
+                break 'model_loop;
             }
         }
 
@@ -594,6 +601,38 @@ mod tests {
         }
     }
 
+    /// Serializes tests that update the global CN-endpoint flag so their
+    /// assertions cannot race with each other.
+    fn test_serial_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// Accepts connections and immediately closes them to simulate a transport
+    /// failure without waiting for timeouts.
+    async fn spawn_drop_mock() -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accept = listener.accept() => {
+                        let Ok((stream, _)) = accept else { continue };
+                        drop(stream);
+                    }
+                }
+            }
+        });
+
+        MockServer {
+            addr,
+            shutdown: tx,
+        }
+    }
+
     fn test_stepfun_model() -> AsrModelInfo {
         AsrModelInfo {
             id: "stepfun-stepaudio-3-asr-max".to_string(),
@@ -747,6 +786,7 @@ mod tests {
 
     #[tokio::test]
     async fn mock_rejects_then_succeeds_with_backoff() {
+        let _serial = test_serial_lock().lock().await;
         let successes = Arc::new(AtomicUsize::new(0));
         let succ_c = Arc::clone(&successes);
         let mock = spawn_mock(Arc::new(move |n| {
@@ -826,7 +866,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mock_401_falls_back_to_second_endpoint_and_updates_cn_flag() {
+        let _serial = test_serial_lock().lock().await;
+        let first = spawn_mock(Arc::new(|_| (401, "bad key".to_string()))).await;
+        let success_hits = Arc::new(AtomicUsize::new(0));
+        let success_hits_c = Arc::clone(&success_hits);
+        let second = spawn_mock(Arc::new(move |_| {
+            success_hits_c.fetch_add(1, AOrdering::SeqCst);
+            (200, sse_done("fallback ok"))
+        }))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("stepfun_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("t.wav");
+        fs::write(&wav, minimal_wav()).unwrap();
+
+        let client = test_http_client();
+        let first_endpoint = format!("http://{}/v1/audio/asr/sse", first.addr);
+        let second_endpoint = format!("http://{}/v1/audio/asr/sse", second.addr);
+        let endpoints = [
+            (first_endpoint.as_str(), false),
+            (second_endpoint.as_str(), true),
+        ];
+        let settings = AppSettings::default();
+        let model = test_stepfun_model();
+
+        let res = transcribe_stepfun_wav_with_key(
+            &client,
+            &wav,
+            &settings,
+            &model,
+            Some(&endpoints),
+            Some("test-key-mock"),
+        )
+        .await;
+
+        let _ = fs::remove_dir_all(&dir);
+        first.stop().await;
+        second.stop().await;
+
+        assert!(
+            res.is_ok(),
+            "expected success on second endpoint: {:?}",
+            res.err()
+        );
+        let (segs, _, _) = res.unwrap();
+        assert_eq!(segs.first().map(|s| s.text.as_str()), Some("fallback ok"));
+        assert_eq!(success_hits.load(AOrdering::SeqCst), 1);
+        assert!(STEPFUN_USE_CN_ENDPOINT.load(AOrdering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn mock_connect_error_falls_back_to_second_endpoint() {
+        let _serial = test_serial_lock().lock().await;
+        let first = spawn_drop_mock().await;
+        let success_hits = Arc::new(AtomicUsize::new(0));
+        let success_hits_c = Arc::clone(&success_hits);
+        let second = spawn_mock(Arc::new(move |_| {
+            success_hits_c.fetch_add(1, AOrdering::SeqCst);
+            (200, sse_done("connected fallback"))
+        }))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("stepfun_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("t.wav");
+        fs::write(&wav, minimal_wav()).unwrap();
+
+        let client = test_http_client();
+        let first_endpoint = format!("http://{}/v1/audio/asr/sse", first.addr);
+        let second_endpoint = format!("http://{}/v1/audio/asr/sse", second.addr);
+        let endpoints = [
+            (first_endpoint.as_str(), false),
+            (second_endpoint.as_str(), true),
+        ];
+        let settings = AppSettings::default();
+        let model = test_stepfun_model();
+
+        let res = transcribe_stepfun_wav_with_key(
+            &client,
+            &wav,
+            &settings,
+            &model,
+            Some(&endpoints),
+            Some("test-key-mock"),
+        )
+        .await;
+
+        let _ = fs::remove_dir_all(&dir);
+        first.stop().await;
+        second.stop().await;
+
+        assert!(
+            res.is_ok(),
+            "expected success on second endpoint: {:?}",
+            res.err()
+        );
+        let (segs, _, _) = res.unwrap();
+        assert_eq!(
+            segs.first().map(|s| s.text.as_str()),
+            Some("connected fallback")
+        );
+        assert_eq!(success_hits.load(AOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn mock_disconnect_then_resends_chunk() {
+        let _serial = test_serial_lock().lock().await;
         let completed = Arc::new(AtomicUsize::new(0));
         let done_c = Arc::clone(&completed);
         let mock = spawn_mock(Arc::new(move |n| {
