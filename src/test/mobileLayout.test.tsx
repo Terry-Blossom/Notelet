@@ -7,7 +7,10 @@ import {
   BREAKPOINT_DESKTOP,
   BREAKPOINT_MOBILE,
   BREAKPOINT_NARROW,
+  COARSE_POINTER_QUERY,
   MOBILE_LAYOUT_QUERY,
+  MOBILE_NARROW_QUERY,
+  detectMobileLayout,
 } from '../lib/platform';
 import { setLocale } from '../i18n';
 import { AppSettings, DEFAULT_SUMMARY_PRESETS, Folder, Note } from '../types';
@@ -218,5 +221,123 @@ describe('#111: responsive breakpoints & .note-tablist selector alignment', () =
 
       unmount();
     }
+  });
+});
+
+describe('#113: keep mobile portrait layout when soft keyboard shrinks viewport', () => {
+  const originalInnerWidth = window.innerWidth;
+  const originalInnerHeight = window.innerHeight;
+  const originalVisualViewport = window.visualViewport;
+  const originalScreen = window.screen;
+
+  const mockViewport = (opts: {
+    width: number;
+    height: number;
+    coarse?: boolean;
+    screenWidth?: number;
+    screenHeight?: number;
+    orientationType?: string;
+    visualViewport?: { width: number; height: number } | null;
+  }) => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: opts.width });
+    Object.defineProperty(window, 'innerHeight', { writable: true, configurable: true, value: opts.height });
+    Object.defineProperty(window, 'visualViewport', {
+      writable: true,
+      configurable: true,
+      value: opts.visualViewport
+        ? {
+            width: opts.visualViewport.width,
+            height: opts.visualViewport.height,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+          }
+        : undefined,
+    });
+    Object.defineProperty(window, 'screen', {
+      writable: true,
+      configurable: true,
+      value: {
+        width: opts.screenWidth ?? opts.width,
+        height: opts.screenHeight ?? opts.height,
+        orientation: opts.orientationType
+          ? {
+              type: opts.orientationType,
+              addEventListener: vi.fn(),
+              removeEventListener: vi.fn(),
+            }
+          : undefined,
+      },
+    });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: (query: string) => {
+        let matches = false;
+        if (query === MOBILE_LAYOUT_QUERY) {
+          matches = opts.height >= opts.width && opts.width <= BREAKPOINT_NARROW;
+        } else if (query === MOBILE_NARROW_QUERY) {
+          matches = opts.width < BREAKPOINT_MOBILE;
+        } else if (query === `(max-width: ${BREAKPOINT_NARROW}px)`) {
+          matches = opts.width <= BREAKPOINT_NARROW;
+        } else if (query === COARSE_POINTER_QUERY) {
+          matches = Boolean(opts.coarse);
+        }
+        return {
+          matches,
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        };
+      },
+    });
+  };
+
+  afterEach(() => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: originalInnerWidth });
+    Object.defineProperty(window, 'innerHeight', { writable: true, configurable: true, value: originalInnerHeight });
+    Object.defineProperty(window, 'visualViewport', { writable: true, configurable: true, value: originalVisualViewport });
+    Object.defineProperty(window, 'screen', { writable: true, configurable: true, value: originalScreen });
+  });
+
+  it('keeps mobile layout at 360x340 when soft keyboard shrinks height below width', () => {
+    mockViewport({ width: 360, height: 340, coarse: true, screenWidth: 360, screenHeight: 800, orientationType: 'portrait-primary' });
+    expect(detectMobileLayout(true)).toBe(true);
+    const { container } = render(<App />);
+    expect(container.querySelector('.app-shell.mobile')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'その他' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'アップロード' })).not.toBeInTheDocument();
+  });
+
+  it('keeps mobile layout on coarse-pointer portrait tablets (720x480) when keyboard opens via orientation or visualViewport', () => {
+    mockViewport({ width: 720, height: 480, coarse: true, screenWidth: 720, screenHeight: 1024, orientationType: 'portrait-primary' });
+    expect(detectMobileLayout(false)).toBe(true);
+
+    // Without screen.orientation or screen portrait dims, visualViewport shrink preserves prior portrait state
+    mockViewport({
+      width: 720,
+      height: 800,
+      coarse: true,
+      screenWidth: 0,
+      screenHeight: 0,
+      visualViewport: { width: 720, height: 420 },
+    });
+    expect(detectMobileLayout(true)).toBe(true);
+  });
+
+  it('switches to desktop layout on landscape phones (844x390) and standard desktop windows (1280x800)', () => {
+    mockViewport({ width: 844, height: 390, coarse: true, screenWidth: 844, screenHeight: 390, orientationType: 'landscape-primary' });
+    expect(detectMobileLayout(true)).toBe(false);
+
+    mockViewport({ width: 1280, height: 800, coarse: false, screenWidth: 1920, screenHeight: 1080, orientationType: 'landscape-primary' });
+    expect(detectMobileLayout(false)).toBe(false);
+  });
+
+  it('sets android:windowSoftInputMode="adjustResize" in AndroidManifest.xml', () => {
+    const manifest = readSrc('../../src-tauri/gen/android/app/src/main/AndroidManifest.xml');
+    expect(manifest).toContain('android:windowSoftInputMode="adjustResize"');
   });
 });
