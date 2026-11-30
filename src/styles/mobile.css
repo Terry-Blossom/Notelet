@@ -505,7 +505,7 @@ html.android-runtime .main-area {
 /* #114 follow-up: タイトル・タブ・録音ピルだけを常時表示し、二次的な要素は「…」で展開する。 */
 .app-shell.mobile .note-main .note-meta-pills,
 .app-shell.mobile .note-main .note-meta-details-bar,
-.app-shell.mobile .note-main .note-notion-badge,
+.app-shell.mobile .note-main .note-sync-badge,
 .app-shell.mobile .note-main .note-share-wrap,
 .app-shell.mobile .note-main .note-export-wrap,
 .app-shell.mobile .note-main .note-summary-prompt-bar {
@@ -514,14 +514,14 @@ html.android-runtime .main-area {
 
 .app-shell.mobile .note-main.mobile-tools-open .note-meta-pills,
 .app-shell.mobile .note-main.mobile-tools-open .note-meta-details-bar,
-.app-shell.mobile .note-main.mobile-tools-open .note-notion-badge,
+.app-shell.mobile .note-main.mobile-tools-open .note-sync-badge,
 .app-shell.mobile .note-main.mobile-tools-open .note-share-wrap,
 .app-shell.mobile .note-main.mobile-tools-open .note-export-wrap,
 .app-shell.mobile .note-main.mobile-tools-open .note-summary-prompt-bar {
   display: flex;
 }
 
-.app-shell.mobile .note-main.mobile-tools-open .note-notion-badge {
+.app-shell.mobile .note-main.mobile-tools-open .note-sync-badge {
   display: contents;
 }
 

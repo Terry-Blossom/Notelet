@@ -73,22 +73,56 @@ export interface ActionItem {
   done: boolean;
 }
 
-export interface NotionRemoteRecordingInfo {
+export interface RemoteRecordingInfo {
   device_id: string;
   device_name: string;
+  note_id: string;
   heartbeat_at: string;
 }
 
-export interface NotionSyncState {
-  page_id: string | null;
-  page_url: string | null;
-  database_id: string | null;
+export type SyncStatus = 'local' | 'pending' | 'synced' | 'failed';
+
+export interface SyncState {
+  status: SyncStatus;
   last_synced_at: string | null;
-  status: 'not_synced' | 'syncing' | 'synced' | 'failed';
-  last_error: string | null;
-  last_synced_fingerprint?: string | null;
+  error: string | null;
   retry_count?: number;
   next_retry_at?: string | null;
+}
+
+export interface ProviderField {
+  key: string;
+  label_key: string;
+  kind: 'text' | 'secret';
+  required: boolean;
+}
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  fields: ProviderField[];
+}
+
+export interface SyncConfig {
+  provider: string;
+  values: Record<string, string>;
+  secrets_set: Record<string, boolean>;
+  cloud_only_mode: boolean;
+  last_sync_at: string | null;
+  last_error: string | null;
+}
+
+export interface SyncStatusEvent {
+  last_sync_at: string | null;
+  last_error: string | null;
+}
+
+export interface NotionImportResult {
+  imported: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
 }
 
 export interface SummaryRevision {
@@ -117,13 +151,14 @@ export interface Note {
   asr_provider_label: string;
   language: string;
   diarization_supported: boolean;
-  notion_sync: NotionSyncState;
+  sync: SyncState;
   audio_path: string | null;
   audio_encrypted: boolean;
-  storage_mode?: 'local' | 'notion_only';
+  storage_mode?: 'local' | 'cloud_only';
   pinned?: boolean;
   summary_history?: SummaryRevision[];
-  notion_remote_recording?: NotionRemoteRecordingInfo | null;
+  remote_recording?: RemoteRecordingInfo | null;
+  imported_notion_page_id?: string | null;
 }
 
 export interface Folder {
@@ -149,14 +184,6 @@ export interface Recipe {
   is_builtin: boolean;
 }
 
-export interface NotionPropertyMapping {
-  title_prop: string;
-  date_prop: string;
-  participants_prop: string;
-  summary_prop: string;
-  actions_prop: string;
-}
-
 export interface AppSettings {
   plan_tier: PlanTier;
   active_asr_model_id: string;
@@ -178,10 +205,9 @@ export interface AppSettings {
   opt_out_model_training: boolean;
   org_opt_out_model_training: boolean;
   copy_format: 'markdown' | 'plain';
-  notion_target_id: string;
-  notion_target_type: 'database' | 'page';
-  notion_target_name: string;
-  notion_mapping: NotionPropertyMapping;
+  sync_provider: string;
+  sync_values: Record<string, string>;
+  cloud_only_mode: boolean;
   whisper_cli_path: string;
   parakeet_cli_path: string;
   slack_webhook_configured: boolean;
@@ -209,7 +235,6 @@ export interface AppSettings {
   jira_project_key?: string;
   enable_local_diarization?: boolean;
   silence_skip_enabled?: boolean;
-  notion_viewer_mode?: boolean;
   enable_gpu_asr?: boolean;
   summary_presets?: SummaryPreset[];
   theme?: 'light' | 'dark' | 'system';
@@ -399,8 +424,7 @@ export interface AppDataSnapshot {
 export interface NotionTarget {
   id: string;
   title: string;
-  object_type: 'database' | 'page';
-  url: string;
+  kind: 'database' | 'page';
 }
 
 export interface SecretStatus {
@@ -413,7 +437,7 @@ export interface SecretStatus {
   llm_openai_compatible_api_key: boolean;
   llm_anthropic_api_key: boolean;
   llm_gemini_api_key: boolean;
-  notion_access_token: boolean;
+  sync_configured: boolean;
   slack_webhook_url: boolean;
   github_update_token?: boolean;
   granola_api_key?: boolean;

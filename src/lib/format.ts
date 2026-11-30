@@ -183,14 +183,14 @@ export function createEmptyNote(folderId = 'personal'): Note {
     asr_provider_label: t('未文字起こし'),
     language: 'ja',
     diarization_supported: false,
-    notion_sync: {
-      page_id: null,
-      page_url: null,
-      database_id: null,
+    sync: {
+      status: 'local',
       last_synced_at: null,
-      status: 'not_synced',
-      last_error: null,
+      error: null,
+      retry_count: 0,
+      next_retry_at: null,
     },
+    storage_mode: 'local',
     audio_path: null,
     audio_encrypted: false,
   };

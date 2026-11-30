@@ -15,17 +15,33 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { AppSettings, AsrModelInfo, AudioCaptureCapabilities, AudioDeviceInfo, AudioSourceMode, DEFAULT_SUMMARY_PRESETS, Folder, GpuCapabilities, Note, SecretStatus, StorageStats, SummaryPreset, UpdateCheckResult } from '../types';
+import {
+  AppDataSnapshot,
+  AppSettings,
+  AsrModelInfo,
+  AudioCaptureCapabilities,
+  AudioDeviceInfo,
+  AudioSourceMode,
+  DEFAULT_SUMMARY_PRESETS,
+  Folder,
+  GpuCapabilities,
+  Note,
+  SecretStatus,
+  StorageStats,
+  SummaryPreset,
+  SyncStatusEvent,
+  UpdateCheckResult,
+} from '../types';
 import { GranolaImportCard } from './GranolaImportCard';
-import { confirmActionDialog } from './ConfirmDialog';
 import { UpdateSettingsPanel } from './settings/UpdateSettingsPanel';
+import { SyncSettingsPanel } from './settings/SyncSettingsPanel';
+import { NotionImportPanel } from './settings/NotionImportPanel';
 import {
   apiCompressRetainedAudio,
   apiDetectGpuCapabilities,
   apiGetStorageStats,
   apiListAudioDevices,
   apiOpenStorageFolder,
-  apiPurgeSyncedLocalNotes,
   apiStartMicTest,
   apiStopMicTest,
   apiTestCloudAsrConnection,
@@ -58,9 +74,12 @@ interface SettingsViewProps {
   onRestoreBackup?: (jsonText: string) => Promise<void>;
   onExportObsidianZip?: () => Promise<string | void> | string | void;
   audioCaptureCapabilities?: AudioCaptureCapabilities;
+  syncStatus?: SyncStatusEvent | null;
+  onSyncSnapshot?: (snapshot: AppDataSnapshot) => void;
+  onRefreshAll?: () => Promise<void> | void;
 }
 
-type SettingsTab = 'asr' | 'llm' | 'shortcuts' | 'storage' | 'import' | 'update';
+type SettingsTab = 'asr' | 'llm' | 'shortcuts' | 'sync' | 'storage' | 'import' | 'update';
 type AsrCategory = 'whisper' | 'parakeet' | 'qwen' | 'cloud';
 
 const OpenAILogo: React.FC = () => (
@@ -103,6 +122,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onRestoreBackup,
   onExportObsidianZip,
   audioCaptureCapabilities,
+  syncStatus,
+  onSyncSnapshot,
+  onRefreshAll,
 }) => {
   const mobile = useMobileLayout();
   const android = isAndroidRuntime();
@@ -526,6 +548,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     {
       heading: t('データ管理'),
       items: [
+        { id: 'sync', label: t('同期'), icon: Cloud },
         { id: 'storage', label: t('ストレージ'), icon: HardDrive },
         { id: 'import', label: t('インポート'), icon: Download },
       ],
@@ -1629,7 +1652,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        {/* 4. Data Management: Storage */}
+        {/* 4. Data Management: Sync */}
+        {tab === 'sync' && (
+          <SyncSettingsPanel
+            settings={settings}
+            syncStatus={syncStatus}
+            onSyncSnapshot={onSyncSnapshot}
+            onConfigSaved={onRefreshAll}
+            onNotice={flash}
+          />
+        )}
+
+        {/* 5. Data Management: Storage */}
         {tab === 'storage' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             <div>
@@ -1700,40 +1734,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="status-chip mono-num">
                   {t('ローカルモデル: {0}', [storageStats ? formatBytes(storageStats.models_bytes) : '0 B'])}
                 </span>
-              </div>
-            </div>
-
-            <div className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: '13px' }}>{t('Notion オンラインビュワーモード')}</strong>
-                    <span className="status-chip ok">{t('常時有効')}</span>
-                  </div>
-                  <p className="text-muted" style={{ margin: '2px 0 0', fontSize: '12px' }}>
-                    {t('Google Keep のように、同期済みノートの本体や録音音声をローカルから削除し、Notion 上のデータを直接閲覧します。')}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={async () => {
-                    const ok = await confirmActionDialog(
-                      t('同期済みノートのローカルデータを削除して「Notionのみ」にしますか？'),
-                      t('Notion 上のデータは保持され、Notelet からオンライン閲覧できます。'),
-                      t('整理する')
-                    );
-                    if (!ok) return;
-                    if (isTauriRuntime()) {
-                      await apiPurgeSyncedLocalNotes();
-                      const stats = await apiGetStorageStats();
-                      setStorageStats(stats);
-                    }
-                    flash(t('同期済みノートを Notion オンラインのみに整理しました'));
-                  }}
-                >
-                  {t('同期済みノートのローカルデータを整理')}
-                </button>
               </div>
             </div>
 
@@ -1865,15 +1865,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        {/* 5. Data Management: Import */}
+        {/* 6. Data Management: Import */}
         {tab === 'import' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             <div>
               <h2 className="section-title">{t('データインポート')}</h2>
               <p className="text-muted" style={{ margin: '4px 0 0' }}>
-                {t('外部ノートアプリ（Granola 等）からのデータ移行を行います。')}
+                {t('Notion や Granola などの外部ノートアプリからのデータ取り込みを行います。')}
               </p>
             </div>
+            <NotionImportPanel
+              onAfterImport={onRefreshAll}
+              onNotice={flash}
+            />
             {onImportNotes && (
               <GranolaImportCard
                 folders={folders}

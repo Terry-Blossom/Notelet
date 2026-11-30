@@ -17,14 +17,17 @@ import {
   IssueCreateResult,
   LiveAssistResult,
   Note,
+  NotionImportResult,
   NotionTarget,
   PopupChatSession,
+  ProviderInfo,
   Recipe,
   RecordingOverlayConfig,
   RecordingStatus,
   ResolvedOverlayPlacement,
   SecretStatus,
   StorageStats,
+  SyncConfig,
   TranscriptSegment,
   UpdateCheckResult,
 } from '../types';
@@ -218,41 +221,48 @@ export async function apiGetSecretStatus(): Promise<SecretStatus> {
   return invoke<SecretStatus>('get_secret_status_cmd');
 }
 
-export async function apiNotionOAuthUrl(clientId: string, redirectUri: string): Promise<string> {
-  return invoke<string>('notion_oauth_url', { clientId, redirectUri });
+export async function apiSyncListProviders(): Promise<ProviderInfo[]> {
+  return invoke<ProviderInfo[]>('sync_list_providers');
 }
 
-export async function apiNotionExchangeCode(
-  clientId: string,
-  clientSecret: string,
-  code: string,
-  redirectUri: string
-): Promise<string> {
-  return invoke<string>('notion_exchange_code', { clientId, clientSecret, code, redirectUri });
+export async function apiSyncGetConfig(): Promise<SyncConfig> {
+  return invoke<SyncConfig>('sync_get_config');
 }
 
-export async function apiNotionSearchTargets(query: string): Promise<NotionTarget[]> {
-  return invoke<NotionTarget[]>('notion_search_targets', { query });
+export async function apiSyncSetConfig(params: {
+  provider: string;
+  values: Record<string, string>;
+  secrets: Record<string, string>;
+  cloudOnlyMode: boolean;
+}): Promise<void> {
+  return invoke<void>('sync_set_config', params);
 }
 
-export async function apiNotionSaveNote(noteId: string): Promise<Note> {
-  return invoke<Note>('notion_save_note', { noteId });
+export async function apiSyncTestConnection(): Promise<void> {
+  return invoke<void>('sync_test_connection');
 }
 
-export async function apiNotionPullNotes(): Promise<AppDataSnapshot> {
-  return invoke<AppDataSnapshot>('notion_pull_notes');
+export async function apiSyncNow(): Promise<AppDataSnapshot> {
+  return invoke<AppDataSnapshot>('sync_now');
 }
 
-export async function apiFetchNotionNoteContent(noteId: string): Promise<Note> {
-  return invoke<Note>('fetch_notion_note_content', { noteId });
+export async function apiFetchCloudNoteContent(noteId: string): Promise<Note> {
+  return invoke<Note>('fetch_cloud_note_content', { noteId });
 }
 
-export async function apiSetNoteStorageMode(noteId: string, notionOnly: boolean): Promise<Note> {
-  return invoke<Note>('set_note_storage_mode', { noteId, notionOnly });
+export async function apiNotionImportSearch(
+  token: string,
+  query: string
+): Promise<NotionTarget[]> {
+  return invoke<NotionTarget[]>('notion_import_search', { token, query });
 }
 
-export async function apiPurgeSyncedLocalNotes(): Promise<AppDataSnapshot> {
-  return invoke<AppDataSnapshot>('purge_synced_local_notes');
+export async function apiNotionImportRun(
+  token: string,
+  targetId: string,
+  targetKind: 'database' | 'page'
+): Promise<NotionImportResult> {
+  return invoke<NotionImportResult>('notion_import_run', { token, targetId, targetKind });
 }
 
 export async function apiListIntegrationAdapters(): Promise<IntegrationAdapterInfo[]> {

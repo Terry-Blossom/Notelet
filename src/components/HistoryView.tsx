@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { FileText, Loader2, Pin, Search, Trash2 } from 'lucide-react';
 import { Folder, Note } from '../types';
 import { formatDateTime, formatMs, getNotePreviewText } from '../lib/format';
-import { NotionSyncBadge } from './NotionSyncBadge';
+import { SyncBadge } from './SyncBadge';
 import { t } from '../i18n';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 
@@ -179,7 +179,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       <Trash2 size={14} strokeWidth={1.5} />
                     </button>
                   )}
-                  <NotionSyncBadge status={note.notion_sync.status} />
+                  <SyncBadge sync={note.sync} storageMode={note.storage_mode} />
                 </div>
               </div>
             );
