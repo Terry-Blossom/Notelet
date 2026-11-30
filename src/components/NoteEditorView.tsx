@@ -58,6 +58,7 @@ import {
 import { sanitizeMemoHtml } from '../lib/sanitizeHtml';
 import { exportTextFile, formatExportSavedMessage } from '../lib/exportFile';
 import { BACK_LAYER, useBackNavigation } from '../lib/backNavigation';
+import { useMobileLayout } from '../lib/platform';
 import { t } from '../i18n';
 import { useTauriEvent } from '../lib/tauriEvents';
 import { NoteChatPopup } from './note-editor/NoteChatPopup';
@@ -144,6 +145,8 @@ interface NoteEditorViewProps {
   onUploadFile?: (file: File) => Promise<void>;
   onGoSettings: () => void;
   onGoHome?: () => void;
+  drawerOpen?: boolean;
+  onDrawerOpenChange?: (open: boolean) => void;
 }
 
 export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
@@ -185,9 +188,20 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   onSendWebhook,
   onAddDictionaryTerm,
   onGoSettings,
+  drawerOpen: controlledDrawerOpen,
+  onDrawerOpenChange,
 }) => {
   // Sidebar & responsive drawer
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const mobileLayout = useMobileLayout();
+  const [drawerOpenState, setDrawerOpenState] = useState(false);
+  const drawerOpen = controlledDrawerOpen ?? drawerOpenState;
+  const setDrawerOpen = useCallback(
+    (open: boolean) => {
+      setDrawerOpenState(open);
+      onDrawerOpenChange?.(open);
+    },
+    [onDrawerOpenChange]
+  );
   const [newSpaceName, setNewSpaceName] = useState('');
   const [dropdownNewSpaceName, setDropdownNewSpaceName] = useState('');
   const [chatScope, setChatScope] = useState<'note' | 'space' | 'all'>('note');
@@ -1494,6 +1508,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
       {/* Sidebar (272px): Parent Folder (Space) -> Child File (Note) Tree */}
       <aside
+        id="note-list-drawer"
         className={`note-sidebar ${drawerOpen ? 'drawer-open' : ''}`}
         aria-label={t('スペース')}
       >
@@ -1670,17 +1685,19 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
       {/* Main Content */}
       <div className={`note-main ${mobileToolsOpen ? 'mobile-tools-open' : ''} ${viewingFolderId ? 'note-space-mode' : ''}`}>
-        {/* Mobile Drawer Trigger */}
-        <div className="note-mobile-bar">
-          <button
-            type="button"
-            className="note-meta-pill"
-            aria-label={t('サイドバーを開く')}
-            onClick={() => setDrawerOpen(true)}
-          >
-            <Menu size={16} strokeWidth={1.75} />
-          </button>
-        </div>
+        {/* Drawer trigger for narrow landscape / split-screen (portrait uses the topbar title). */}
+        {!mobileLayout && (
+          <div className="note-mobile-bar">
+            <button
+              type="button"
+              className="note-meta-pill"
+              aria-label={t('サイドバーを開く')}
+              onClick={() => setDrawerOpen(true)}
+            >
+              <Menu size={16} strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
 
         {/* Polite status announcer */}
         <div className="sr-only" aria-live="polite">
@@ -3025,16 +3042,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               )}
             </div>
 
-            {/* モバイル: スペース一覧（ドロワー）と詳細・共有メニュー */}
-            <button
-              type="button"
-              className="note-drawer-btn"
-              aria-label={t('スペース一覧')}
-              title={t('スペースとノート')}
-              onClick={() => setDrawerOpen(true)}
-            >
-              <Menu size={17} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            {/* モバイル: 詳細・共有メニュー（スペース一覧は左上の見出しから開く） */}
             <button
               type="button"
               className={`note-more-btn ${mobileToolsOpen ? 'active' : ''}`}

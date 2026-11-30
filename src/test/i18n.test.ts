@@ -13,6 +13,7 @@ describe('i18n', () => {
     setLocale('en');
     expect(t('設定')).toBe('Settings');
     expect(t('ホーム')).toBe('Home');
+    expect(t('ノート一覧を開く')).toBe('Open note list');
   });
 
   it('falls back to the source and interpolates placeholders', () => {
