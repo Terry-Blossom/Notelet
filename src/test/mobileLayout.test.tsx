@@ -563,3 +563,48 @@ describe('#115: narrow portrait home search and integration secret rows', () => 
   });
 });
 
+describe('#116: touch targets and non-hover note actions', () => {
+  const folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }];
+
+  it('opens the note context menu from the mobile "..." button and opens the note', () => {
+    setMobileViewport(true);
+    const note: Note = { ...createEmptyNote('personal'), id: 'n-more-1', title: 'タッチ操作テスト' };
+    const onOpenNote = vi.fn();
+    const { container } = render(
+      <div className="app-shell mobile">
+        <HomeView
+          settings={TEST_SETTINGS}
+          notes={[note]}
+          folders={folders}
+          onOpenNote={onOpenNote}
+          onCreateManualNote={vi.fn()}
+          onSaveFolder={vi.fn().mockResolvedValue(undefined)}
+          onDeleteFolder={vi.fn().mockResolvedValue(undefined)}
+          onChatSpace={vi.fn().mockResolvedValue({ answer: '', citations: [] })}
+          onGoSettings={vi.fn()}
+        />
+      </div>
+    );
+
+    const moreBtn = screen.getByRole('button', { name: 'ノートの操作' });
+    expect(container.querySelector('.flat-row .note-row-more')).not.toBeNull();
+    fireEvent.click(moreBtn);
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: '開く' }));
+    expect(onOpenNote).toHaveBeenCalledWith('n-more-1');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
+  it('expands small in-pill and dictionary controls to touch-sized hit areas on mobile only', () => {
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-tag-remove,\s*\.app-shell\.mobile\s+\.note-category-dismiss\s*\{[\s\S]*min-width:\s*40px[\s\S]*min-height:\s*40px/
+    );
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.btn\.note-space-edit-btn,\s*\.app-shell\.mobile\s+\.btn\.dictionary-delete-btn\s*\{[\s\S]*min-width:\s*44px[\s\S]*min-height:\s*44px/
+    );
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.flat-row\s+\.note-row-more\s*\{[\s\S]*display:\s*inline-flex/);
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.context-menu-item\s*\{[\s\S]*min-height:\s*44px/);
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.calendar-day\s*\{[\s\S]*height:\s*44px/);
+    expect(baseCss).toMatch(/\.flat-row\s+\.note-row-more\s*\{[\s\S]*display:\s*none/);
+  });
+});

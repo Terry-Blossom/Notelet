@@ -9,6 +9,7 @@ export const dict: Record<string, string> = {
   '最近のノート ({0})': 'Recent notes ({0})',
   '該当するノートはありません。': 'No matching notes.',
   '未完了アクションアイテム ({0})': 'Open action items ({0})',
+  'ノートの操作': 'Note actions',
   '前月': 'Previous month',
   '翌月': 'Next month',
   '日': 'Sun',

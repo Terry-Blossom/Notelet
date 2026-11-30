@@ -822,6 +822,25 @@ button:disabled {
   background-color: var(--bg-hover);
 }
 
+.home-note-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+/* タッチ環境では「…」メニューを表示する（デスクトップは右クリック従来どおり） */
+.flat-row .note-row-more {
+  display: none;
+}
+
+.btn.dictionary-delete-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
 .home-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 296px;

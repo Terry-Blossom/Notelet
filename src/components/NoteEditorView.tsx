@@ -1740,8 +1740,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                               type="button"
                               aria-label={t('スペース名を変更')}
                               title={t('スペース名を変更')}
-                              className="btn btn-ghost"
-                              style={{ width: '28px', height: '28px', padding: 0 }}
+                              className="btn btn-ghost note-space-edit-btn"
                               onClick={() => {
                                 setSpaceNameDraft(targetFolder.name);
                                 setEditingSpaceName(true);
@@ -2399,8 +2398,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 <span>#{tag}</span>
                 <button
                   type="button"
+                  className="note-tag-remove"
                   aria-label={t('タグ {0} を削除', [tag])}
-                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', display: 'inline-flex', color: 'inherit' }}
                   onClick={() =>
                     onUpdateNote({
                       ...note,
@@ -2432,13 +2431,13 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               >
                 <input
                   type="text"
-                  className="input"
+                  className="input note-tag-input"
                   autoFocus
                   placeholder={t('タグ名...')}
                   value={tagDraft}
                   onChange={(e) => setTagDraft(e.target.value)}
                   onBlur={() => setTagInputOpen(false)}
-                  style={{ width: '100px', height: '28px', fontSize: '12px', padding: '0 8px' }}
+                  style={{ width: '100px', fontSize: '12px', padding: '0 8px' }}
                 />
               </form>
             ) : (
@@ -2492,10 +2491,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 <button
                   type="button"
                   aria-label={t('カテゴリ提案を閉じる')}
+                  className="note-category-dismiss"
                   onClick={() =>
                     setDismissedSuggestByNote((prev) => ({ ...prev, [note.id]: true }))
                   }
-                  style={{ display: 'inline-flex', padding: 0, color: 'var(--text-muted)' }}
                 >
                   <X size={12} />
                 </button>
@@ -2644,8 +2643,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               <input
                 ref={inNoteSearchInputRef}
                 type="text"
-                className="input"
-                style={{ height: '28px', fontSize: '13px', flex: 1, backgroundColor: 'var(--bg-canvas)' }}
+                className="input note-inline-search-input"
+                style={{ fontSize: '13px', flex: 1, backgroundColor: 'var(--bg-canvas)' }}
                 placeholder={t('このノート内を検索 (Ctrl+F)...')}
                 value={inNoteSearchQuery}
                 onChange={(e) => {

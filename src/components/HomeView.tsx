@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Cpu,
   FileText,
+  MoreHorizontal,
   Pin,
   Plus,
   Search,
@@ -167,6 +168,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const showDateGroups = !searchQuery.trim() && !selectedDateKey;
 
+  const openContextMenuAt = (noteId: string, x: number, y: number) => {
+    const menuWidth = 180;
+    const menuHeight = 104;
+    const margin = 8;
+    const maxX = Math.max(margin, window.innerWidth - menuWidth - margin);
+    const maxY = Math.max(margin, window.innerHeight - menuHeight - margin);
+    setContextMenu({
+      noteId,
+      x: Math.min(Math.max(margin, x), maxX),
+      y: Math.min(Math.max(margin, y), maxY),
+    });
+  };
+
   const renderNoteRow = (note: Note) => {
     const spaceName = t(folders.find((f) => f.id === note.folder_id)?.name ?? '個人');
     const matches = deferredSearchQuery.trim() ? findNoteSearchMatches(note, deferredSearchQuery) : [];
@@ -177,7 +191,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         className="flat-row"
         onContextMenu={(e) => {
           e.preventDefault();
-          setContextMenu({ noteId: note.id, x: e.clientX, y: e.clientY });
+          openContextMenuAt(note.id, e.clientX, e.clientY);
         }}
       >
         <button
@@ -228,8 +242,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           )}
         </button>
-        <div className="shrink-0">
+        <div className="home-note-actions shrink-0">
           <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon note-row-more"
+            aria-label={t('ノートの操作')}
+            aria-haspopup="menu"
+            aria-expanded={contextMenu?.noteId === note.id}
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              openContextMenuAt(note.id, rect.right - 8, rect.bottom + 4);
+            }}
+          >
+            <MoreHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />
+          </button>
         </div>
       </div>
     );

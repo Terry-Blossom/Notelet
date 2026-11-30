@@ -245,6 +245,58 @@
   color: var(--accent);
 }
 
+/* Small in-pill controls keep their compact look on desktop but need tappable hit areas. */
+.note-tag-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: 0 -4px 0 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.note-tag-remove:hover {
+  background-color: var(--ns-surface-hover);
+}
+
+.note-category-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.note-category-dismiss:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.note-inline-search-input,
+.note-tag-input {
+  height: 28px;
+}
+
+.btn.note-space-edit-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
 .note-meta-details-bar {
   margin-top: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);

@@ -116,8 +116,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
               <button
                 type="button"
                 aria-label={t('{0}を削除', [d.term])}
-                className="btn btn-ghost"
-                style={{ width: '28px', height: '28px', padding: 0 }}
+                className="btn btn-ghost dictionary-delete-btn"
                 onClick={async () => {
                   const ok = await confirmDeleteDialog(
                     t('「{0}」を辞書から削除しますか？', [d.term]),

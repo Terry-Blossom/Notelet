@@ -448,6 +448,41 @@ html.android-runtime .main-area {
   flex-shrink: 0;
 }
 
+/* #116: keep compact visuals but give touch controls a >=40px hit area. */
+.app-shell.mobile .note-tag-remove,
+.app-shell.mobile .note-category-dismiss {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+}
+
+.app-shell.mobile .note-inline-search-input,
+.app-shell.mobile .note-tag-input {
+  height: 44px;
+  min-height: 44px;
+}
+
+.app-shell.mobile .btn.note-space-edit-btn,
+.app-shell.mobile .btn.dictionary-delete-btn {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.app-shell.mobile .flat-row .note-row-more {
+  display: inline-flex;
+}
+
+.app-shell.mobile .context-menu-item {
+  min-height: 44px;
+}
+
+.app-shell.mobile .calendar-day {
+  height: 44px;
+}
+
 .app-shell.mobile .note-body-area {
   margin-top: var(--sp-1);
 }
