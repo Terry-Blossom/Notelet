@@ -1,5 +1,6 @@
 use crate::models::{
-    AppDataSnapshot, AppSettings, AuditEvent, DictionaryEntry, Folder, Note, Recipe,
+    AppDataSnapshot, AppSettings, AuditEvent, ChatHistoryItem, DeletedNoteRecord, DictionaryEntry,
+    Folder, Note, PopupChatSession, Recipe,
 };
 use crate::secrets;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -7,6 +8,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -221,8 +223,87 @@ pub fn validate_note_audio_path(path: &str, note_id: &str) -> Option<PathBuf> {
     }
 }
 
-fn data_file_path() -> PathBuf {
-    app_data_dir().join("notelet_data.json")
+pub fn db_file_path() -> PathBuf {
+    app_data_dir().join("notelet.db")
+}
+
+fn legacy_data_file_path() -> PathBuf {
+    let primary = app_data_dir().join("notelet_data.json");
+    if primary.exists() {
+        primary
+    } else {
+        let alt = app_data_dir().join("data.json");
+        if alt.exists() {
+            alt
+        } else {
+            primary
+        }
+    }
+}
+
+fn legacy_journal_path() -> PathBuf {
+    app_data_dir().join("notelet_journal.ndjson")
+}
+
+static DB_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_db_at(path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(path).map_err(|e| format!("SQLite データベースを開けませんでした: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("SQLite busy_timeout 設定失敗: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS notes (
+             id TEXT PRIMARY KEY,
+             updated_at TEXT NOT NULL,
+             json TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_notes_updated_at ON notes (updated_at);
+         CREATE TABLE IF NOT EXISTS kv (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );",
+    )
+    .map_err(|e| format!("SQLite スキーマ初期化に失敗: {e}"))?;
+    Ok(conn)
+}
+
+fn open_db() -> Result<Connection, String> {
+    open_db_at(&db_file_path())
+}
+
+pub fn kv_get(key: &str) -> Result<Option<String>, String> {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_db()?;
+    conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(|e| format!("SQLite kv 読み込みに失敗 ({key}): {e}"))
+}
+
+pub fn kv_set(key: &str, value: &str) -> Result<(), String> {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_db()?;
+    conn.execute(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|e| format!("SQLite kv 書き込みに失敗 ({key}): {e}"))?;
+    Ok(())
+}
+
+pub fn kv_delete(key: &str) -> Result<(), String> {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_db()?;
+    conn.execute("DELETE FROM kv WHERE key = ?1", params![key])
+        .map_err(|e| format!("SQLite kv 削除に失敗 ({key}): {e}"))?;
+    Ok(())
 }
 
 fn default_folders() -> Vec<Folder> {
@@ -268,14 +349,239 @@ fn default_recipes() -> Vec<Recipe> {
     ]
 }
 
-pub fn load_snapshot() -> AppDataSnapshot {
-    let path = data_file_path();
-    let mut snap = fs::read_to_string(&path)
+fn write_meta_kv_in_tx(tx: &rusqlite::Transaction<'_>, snapshot: &AppDataSnapshot) -> Result<(), String> {
+    let pairs: [(&str, String); 9] = [
+        (
+            "settings",
+            serde_json::to_string(&snapshot.settings)
+                .map_err(|e| format!("settings シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "folders",
+            serde_json::to_string(&snapshot.folders)
+                .map_err(|e| format!("folders シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "dictionary",
+            serde_json::to_string(&snapshot.dictionary)
+                .map_err(|e| format!("dictionary シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "recipes",
+            serde_json::to_string(&snapshot.recipes)
+                .map_err(|e| format!("recipes シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "audit_logs",
+            serde_json::to_string(&snapshot.audit_logs)
+                .map_err(|e| format!("audit_logs シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "chat_history",
+            serde_json::to_string(&snapshot.chat_history)
+                .map_err(|e| format!("chat_history シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "popup_chat_sessions",
+            serde_json::to_string(&snapshot.popup_chat_sessions)
+                .map_err(|e| format!("popup_chat_sessions シリアライズ失敗: {e}"))?,
+        ),
+        (
+            "deleted_notes",
+            serde_json::to_string(&snapshot.deleted_notes)
+                .map_err(|e| format!("deleted_notes シリアライズ失敗: {e}"))?,
+        ),
+        ("schema_version", "1".to_string()),
+    ];
+    let mut stmt = tx
+        .prepare(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .map_err(|e| format!("kv 書き込み準備失敗: {e}"))?;
+    for (k, v) in &pairs {
+        stmt.execute(params![k, v])
+            .map_err(|e| format!("kv 書き込み失敗 ({k}): {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_snapshot_to_conn(conn: &mut Connection, snapshot: &AppDataSnapshot) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("SQLite トランザクション開始失敗: {e}"))?;
+
+    let existing_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM notes")
+            .map_err(|e| format!("notes ID 取得失敗: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("notes ID 走査失敗: {e}"))?;
+        rows.filter_map(Result::ok).collect()
+    };
+
+    let current_ids: std::collections::HashSet<&str> =
+        snapshot.notes.iter().map(|n| n.id.as_str()).collect();
+    {
+        let mut del_stmt = tx
+            .prepare("DELETE FROM notes WHERE id = ?1")
+            .map_err(|e| format!("note 削除準備失敗: {e}"))?;
+        for old_id in &existing_ids {
+            if !current_ids.contains(old_id.as_str()) {
+                del_stmt
+                    .execute(params![old_id])
+                    .map_err(|e| format!("note 削除失敗 ({old_id}): {e}"))?;
+            }
+        }
+    }
+
+    {
+        let mut upsert_stmt = tx
+            .prepare(
+                "INSERT INTO notes (id, updated_at, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                     updated_at = excluded.updated_at,
+                     json = excluded.json",
+            )
+            .map_err(|e| format!("note upsert 準備失敗: {e}"))?;
+        for note in &snapshot.notes {
+            let json = serde_json::to_string(note)
+                .map_err(|e| format!("note シリアライズ失敗 ({}): {e}", note.id))?;
+            upsert_stmt
+                .execute(params![note.id, note.updated_at, json])
+                .map_err(|e| format!("note 保存失敗 ({}): {e}", note.id))?;
+        }
+    }
+
+    write_meta_kv_in_tx(&tx, snapshot)?;
+    tx.commit()
+        .map_err(|e| format!("SQLite コミット失敗: {e}"))?;
+    Ok(())
+}
+
+fn rename_to_pre_sqlite_bak(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let Some(file_name) = path.file_name() else {
+        return;
+    };
+    let mut bak_name = file_name.to_os_string();
+    bak_name.push(".pre-sqlite.bak");
+    let bak_path = path.with_file_name(bak_name);
+    if !bak_path.exists() {
+        let _ = fs::rename(path, &bak_path);
+    }
+}
+
+fn migrate_legacy_json_to_sqlite_if_needed(conn: &mut Connection) {
+    let row_count: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM notes) + (SELECT COUNT(*) FROM kv)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if row_count > 0 {
+        return;
+    }
+
+    let json_path = legacy_data_file_path();
+    let journal = legacy_journal_path();
+    if !json_path.exists() && !journal.exists() {
+        return;
+    }
+
+    let mut snap = fs::read_to_string(&json_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<AppDataSnapshot>(&raw).ok())
         .unwrap_or_else(default_snapshot);
-    // WAL（追記ジャーナル）を再生して最新状態にする。
-    apply_journal(&mut snap);
+    apply_legacy_journal(&mut snap, &journal);
+    snap.folders.retain(|f| f.id != "team-shared" && !f.is_shared);
+    if snap.folders.is_empty() {
+        snap.folders = default_folders();
+    }
+    if snap.recipes.is_empty() {
+        snap.recipes = default_recipes();
+    }
+
+    if write_snapshot_to_conn(conn, &snap).is_ok() {
+        rename_to_pre_sqlite_bak(&json_path);
+        rename_to_pre_sqlite_bak(&journal);
+    }
+}
+
+fn read_kv_json<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Option<T> {
+    let raw: String = conn
+        .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+fn load_snapshot_from_conn(conn: &Connection) -> AppDataSnapshot {
+    let mut snap = default_snapshot();
+    if let Ok(mut stmt) = conn.prepare("SELECT json FROM notes ORDER BY updated_at DESC, id ASC") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            let mut notes: Vec<Note> = rows
+                .filter_map(Result::ok)
+                .filter_map(|raw| serde_json::from_str::<Note>(&raw).ok())
+                .collect();
+            notes.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            snap.notes = notes;
+        }
+    }
+    if let Some(settings) = read_kv_json::<AppSettings>(conn, "settings") {
+        snap.settings = settings;
+    }
+    if let Some(folders) = read_kv_json::<Vec<Folder>>(conn, "folders") {
+        snap.folders = folders;
+    }
+    if let Some(dictionary) = read_kv_json::<Vec<DictionaryEntry>>(conn, "dictionary") {
+        snap.dictionary = dictionary;
+    }
+    if let Some(recipes) = read_kv_json::<Vec<Recipe>>(conn, "recipes") {
+        snap.recipes = recipes;
+    }
+    if let Some(audit_logs) = read_kv_json::<Vec<AuditEvent>>(conn, "audit_logs") {
+        snap.audit_logs = audit_logs;
+    }
+    if let Some(chat_history) = read_kv_json::<Vec<ChatHistoryItem>>(conn, "chat_history") {
+        snap.chat_history = chat_history;
+    }
+    if let Some(popup_chat_sessions) =
+        read_kv_json::<Vec<PopupChatSession>>(conn, "popup_chat_sessions")
+    {
+        snap.popup_chat_sessions = popup_chat_sessions;
+    }
+    if let Some(deleted_notes) = read_kv_json::<Vec<DeletedNoteRecord>>(conn, "deleted_notes") {
+        snap.deleted_notes = deleted_notes;
+    }
+    snap
+}
+
+pub fn load_snapshot() -> AppDataSnapshot {
+    let mut snap = {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match open_db() {
+            Ok(mut conn) => {
+                migrate_legacy_json_to_sqlite_if_needed(&mut conn);
+                load_snapshot_from_conn(&conn)
+            }
+            Err(err) => {
+                eprintln!("[notelet] failed to open sqlite db: {err}");
+                default_snapshot()
+            }
+        }
+    };
     snap.folders.retain(|f| f.id != "team-shared" && !f.is_shared);
     if snap.folders.is_empty() {
         snap.folders = default_folders();
@@ -308,10 +614,6 @@ fn default_snapshot() -> AppDataSnapshot {
     }
 }
 
-fn journal_path() -> PathBuf {
-    data_file_path().with_file_name("notelet_journal.ndjson")
-}
-
 fn snapshot_meta(snapshot: &AppDataSnapshot) -> AppDataSnapshot {
     AppDataSnapshot {
         notes: Vec::new(),
@@ -326,8 +628,8 @@ fn snapshot_meta(snapshot: &AppDataSnapshot) -> AppDataSnapshot {
     }
 }
 
-fn apply_journal(snapshot: &mut AppDataSnapshot) {
-    let Ok(raw) = fs::read_to_string(journal_path()) else {
+fn apply_legacy_journal(snapshot: &mut AppDataSnapshot, journal: &Path) {
+    let Ok(raw) = fs::read_to_string(journal) else {
         return;
     };
     for line in raw.lines() {
@@ -369,35 +671,6 @@ fn apply_journal(snapshot: &mut AppDataSnapshot) {
     }
 }
 
-fn write_snapshot_to_path(path: &Path, snapshot: &AppDataSnapshot) -> Result<(), String> {
-    let json = serde_json::to_vec(snapshot)
-        .map_err(|e| format!("データのシリアライズに失敗: {e}"))?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, json).map_err(|e| format!("一時ファイルの書き込みに失敗: {e}"))?;
-    fs::rename(&tmp_path, path).map_err(|e| format!("データファイルの更新に失敗: {e}"))?;
-    Ok(())
-}
-
-const JOURNAL_COMPACT_BYTES: u64 = 2 * 1024 * 1024;
-static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
-
-fn compact_journal() -> Result<(), String> {
-    let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    compact_journal_locked()
-}
-
-fn compact_journal_locked() -> Result<(), String> {
-    let path = data_file_path();
-    let mut snapshot = fs::read(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<AppDataSnapshot>(&raw).ok())
-        .unwrap_or_else(default_snapshot);
-    apply_journal(&mut snapshot);
-    write_snapshot_to_path(&path, &snapshot)?;
-    let _ = fs::write(journal_path(), b"");
-    Ok(())
-}
-
 #[derive(Default)]
 struct PendingDelta {
     meta: Option<AppDataSnapshot>,
@@ -427,43 +700,43 @@ struct SnapshotWriter {
 static SNAPSHOT_WRITER: OnceLock<SnapshotWriter> = OnceLock::new();
 
 fn write_delta(delta: &PendingDelta) -> Result<(), String> {
-    use std::io::Write;
-    let journal_guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = journal_path();
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("ジャーナルを開けませんでした: {e}"))?;
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut conn = open_db()?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("SQLite トランザクション開始失敗: {e}"))?;
+    if !delta.removed.is_empty() {
+        let mut del_stmt = tx
+            .prepare("DELETE FROM notes WHERE id = ?1")
+            .map_err(|e| format!("note 削除準備失敗: {e}"))?;
+        for id in &delta.removed {
+            del_stmt
+                .execute(params![id])
+                .map_err(|e| format!("note 削除失敗 ({id}): {e}"))?;
+        }
+    }
+    if !delta.changed.is_empty() {
+        let mut upsert_stmt = tx
+            .prepare(
+                "INSERT INTO notes (id, updated_at, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                     updated_at = excluded.updated_at,
+                     json = excluded.json",
+            )
+            .map_err(|e| format!("note upsert 準備失敗: {e}"))?;
+        for note in delta.changed.values() {
+            let json = serde_json::to_string(note)
+                .map_err(|e| format!("note シリアライズ失敗 ({}): {e}", note.id))?;
+            upsert_stmt
+                .execute(params![note.id, note.updated_at, json])
+                .map_err(|e| format!("note 保存失敗 ({}): {e}", note.id))?;
+        }
+    }
     if let Some(meta) = delta.meta.as_ref() {
-        let line = serde_json::json!({ "op": "meta", "snapshot": meta });
-        serde_json::to_writer(&mut file, &line)
-            .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
-        file.write_all(b"\n")
-            .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
+        write_meta_kv_in_tx(&tx, meta)?;
     }
-    for id in &delta.removed {
-        let line = serde_json::json!({ "op": "delete", "id": id });
-        serde_json::to_writer(&mut file, &line)
-            .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
-        file.write_all(b"\n")
-            .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
-    }
-    for note in delta.changed.values() {
-        let line = serde_json::json!({ "op": "note", "note": note });
-        serde_json::to_writer(&mut file, &line)
-            .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
-        file.write_all(b"\n")
-            .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
-    }
-    file.flush()
-        .map_err(|e| format!("ジャーナル書き込みに失敗: {e}"))?;
-    drop(file);
-    drop(journal_guard);
-    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > JOURNAL_COMPACT_BYTES {
-        compact_journal()?;
-    }
+    tx.commit()
+        .map_err(|e| format!("SQLite コミット失敗: {e}"))?;
     Ok(())
 }
 
@@ -547,9 +820,7 @@ fn snapshot_writer() -> &'static SnapshotWriter {
 }
 
 fn note_persistence_version(note: &Note) -> String {
-    // WAL は updated_at をバージョンとして差分保存するが、Notion 同期状態や
-    // storage_mode は updated_at を変えずに更新される。それらも差分判定に含め、
-    // 同期成功（page_id / status / last_synced_at）が再起動後に失われないようにする。
+    // updated_at を変えずに更新される同期状態・storage_mode 等も差分判定に含める。
     serde_json::json!([
         note.updated_at,
         note.storage_mode,
@@ -603,16 +874,18 @@ fn queue_snapshot_delta(
 }
 
 pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
-    let path = data_file_path();
     if cfg!(test) {
-        return write_snapshot_to_path(&path, snapshot);
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = open_db()?;
+        return write_snapshot_to_conn(&mut conn, snapshot);
     }
     let w = snapshot_writer();
     let mut last = w.last_saved.lock().unwrap_or_else(|e| e.into_inner());
     let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
     let delta = guard.delta.get_or_insert_with(PendingDelta::default);
     queue_snapshot_delta(snapshot, &mut last, delta);
-    guard.seq = guard.seq.wrapping_add(1);    w.cv.notify_all();
+    guard.seq = guard.seq.wrapping_add(1);
+    w.cv.notify_all();
     Ok(())
 }
 
@@ -625,8 +898,10 @@ pub fn flush_snapshot_sync() {
         if let Some(delta) = delta {
             let _ = write_delta(&delta);
         }
-        // 終了時はジャーナルを本体へ畳み込む。
-        let _ = compact_journal();
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(conn) = open_db() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
         w.flushed_cv.notify_all();
     }
 }
@@ -1325,35 +1600,108 @@ mod migration_tests {
     }
 
     #[test]
-    fn journal_replay_and_compaction_keep_latest_notes() {
+    fn sqlite_migration_from_legacy_json_and_journal_is_idempotent_and_keeps_bak() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("notelet-journal-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("notelet-sqlite-mig-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         std::env::set_var("NOTELET_DATA_DIR", &dir);
 
         let mut base = default_snapshot();
-        base.notes = vec![sample_note("a", "A", "2026-01-01T00:00:00Z")];
-        write_snapshot_to_path(&data_file_path(), &base).unwrap();
-        let _ = fs::remove_file(journal_path());
+        base.notes = vec![
+            sample_note("a", "Old A", "2026-01-01T00:00:00Z"),
+            sample_note("keep", "Keep Me", "2026-01-01T01:00:00Z"),
+        ];
+        let legacy_json = dir.join("notelet_data.json");
+        fs::write(&legacy_json, serde_json::to_vec(&base).unwrap()).unwrap();
 
-        let mut delta = PendingDelta {
-            meta: Some(snapshot_meta(&base)),
-            ..Default::default()
-        };
-        delta
-            .changed
-            .insert("b".to_string(), sample_note("b", "B", "2026-01-02T00:00:00Z"));
-        delta.removed.insert("a".to_string());
-        write_delta(&delta).unwrap();
+        let legacy_journal = dir.join("notelet_journal.ndjson");
+        let note_b = sample_note("b", "Journal B", "2026-01-02T00:00:00Z");
+        let journal_lines = format!(
+            "{}\n{}\n",
+            serde_json::json!({ "op": "note", "note": note_b }),
+            serde_json::json!({ "op": "delete", "id": "a" }),
+        );
+        fs::write(&legacy_journal, journal_lines).unwrap();
 
         let loaded = load_snapshot();
-        assert!(loaded.notes.iter().any(|n| n.id == "b"));
+        assert!(loaded.notes.iter().any(|n| n.id == "b" && n.title == "Journal B"));
+        assert!(loaded.notes.iter().any(|n| n.id == "keep"));
         assert!(!loaded.notes.iter().any(|n| n.id == "a"));
 
-        compact_journal().unwrap();
-        let raw = fs::read_to_string(data_file_path()).unwrap();
-        assert!(raw.contains("\"id\":\"b\""));
-        assert!(!raw.contains("\"id\":\"a\""));
+        assert!(db_file_path().exists());
+        assert!(!legacy_json.exists());
+        assert!(!legacy_journal.exists());
+        assert!(dir.join("notelet_data.json.pre-sqlite.bak").exists());
+        assert!(dir.join("notelet_journal.ndjson.pre-sqlite.bak").exists());
+
+        // WAL mode check
+        {
+            let conn = open_db_at(&db_file_path()).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+
+        // Idempotency: even if another legacy json reappears, non-empty DB must not re-migrate.
+        fs::write(&legacy_json, b"{\"notes\":[]}").unwrap();
+        let loaded_again = load_snapshot();
+        assert_eq!(loaded_again.notes.len(), 2);
+        assert!(loaded_again.notes.iter().any(|n| n.id == "b"));
+        assert!(legacy_json.exists());
+
+        std::env::remove_var("NOTELET_DATA_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_save_load_roundtrip_and_row_level_delta() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("notelet-sqlite-rt-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("NOTELET_DATA_DIR", &dir);
+
+        let mut snap = default_snapshot();
+        snap.notes = vec![
+            sample_note("n1", "First", "2026-01-01T00:00:00Z"),
+            sample_note("n2", "Second", "2026-01-02T00:00:00Z"),
+        ];
+        save_snapshot(&snap).unwrap();
+
+        // Must not create legacy JSON files
+        assert!(!dir.join("notelet_data.json").exists());
+        assert!(!dir.join("notelet_journal.ndjson").exists());
+
+        let loaded = load_snapshot();
+        assert_eq!(loaded.notes.len(), 2);
+        assert_eq!(loaded.notes[0].id, "n2");
+        assert_eq!(loaded.notes[1].id, "n1");
+
+        // Row-level delta update and delete
+        let mut delta = PendingDelta {
+            meta: Some(snapshot_meta(&loaded)),
+            ..Default::default()
+        };
+        delta.changed.insert(
+            "n2".to_string(),
+            sample_note("n2", "Second Updated", "2026-01-03T00:00:00Z"),
+        );
+        delta.removed.insert("n1".to_string());
+        write_delta(&delta).unwrap();
+
+        let reloaded = load_snapshot();
+        assert_eq!(reloaded.notes.len(), 1);
+        assert_eq!(reloaded.notes[0].id, "n2");
+        assert_eq!(reloaded.notes[0].title, "Second Updated");
+
+        // KV helpers
+        kv_set("sync_cursor", "2026-01-03T00:00:00Z|n2").unwrap();
+        assert_eq!(
+            kv_get("sync_cursor").unwrap().as_deref(),
+            Some("2026-01-03T00:00:00Z|n2")
+        );
+        kv_delete("sync_cursor").unwrap();
+        assert_eq!(kv_get("sync_cursor").unwrap(), None);
 
         std::env::remove_var("NOTELET_DATA_DIR");
         let _ = fs::remove_dir_all(&dir);
