@@ -1,4 +1,7 @@
+#![allow(clippy::type_complexity)]
+
 pub mod d1;
+pub mod engine;
 
 use crate::secrets;
 use chrono::{DateTime, SecondsFormat, Utc};
