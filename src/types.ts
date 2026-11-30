@@ -210,6 +210,7 @@ export interface RecordingOverlayConfig {
   min_height: number;
   max_height: number;
   edge_margin: number;
+  supports_transparency: boolean;
 }
 
 export interface ResolvedOverlayPlacement {

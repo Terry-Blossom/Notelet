@@ -96,6 +96,70 @@ pub struct RecordingOverlayConfig {
     pub min_height: f64,
     pub max_height: f64,
     pub edge_margin: f64,
+    pub supports_transparency: bool,
+}
+
+pub fn detect_transparency_support(
+    is_linux: bool,
+    force_opaque: Option<&str>,
+    webkit_disable_compositing: Option<&str>,
+    wayland_display: Option<&str>,
+    session_type: Option<&str>,
+    current_desktop: Option<&str>,
+) -> bool {
+    if !is_linux {
+        return true;
+    }
+    let is_truthy = |v: Option<&str>| {
+        v.map(|s| {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+    };
+    if is_truthy(force_opaque) || is_truthy(webkit_disable_compositing) {
+        return false;
+    }
+    if wayland_display.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    if session_type
+        .map(|s| s.trim().eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(desktop) = current_desktop {
+        let lower = desktop.to_ascii_lowercase();
+        const COMPOSITED_DESKTOPS: &[&str] = &[
+            "gnome", "kde", "plasma", "xfce", "cinnamon", "mate", "budgie", "pantheon", "cosmic",
+            "hyprland", "sway", "unity", "deepin", "lxqt",
+        ];
+        if COMPOSITED_DESKTOPS.iter().any(|d| lower.contains(d)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn runtime_supports_transparency() -> bool {
+    let is_linux = cfg!(target_os = "linux");
+    if !is_linux {
+        return true;
+    }
+    let force_opaque = std::env::var("NOTELET_OVERLAY_OPAQUE").ok();
+    let webkit_disable = std::env::var("WEBKIT_DISABLE_COMPOSITING_MODE").ok();
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    detect_transparency_support(
+        true,
+        force_opaque.as_deref(),
+        webkit_disable.as_deref(),
+        wayland.as_deref(),
+        session.as_deref(),
+        desktop.as_deref(),
+    )
 }
 
 pub fn overlay_config() -> RecordingOverlayConfig {
@@ -107,6 +171,7 @@ pub fn overlay_config() -> RecordingOverlayConfig {
         min_height: OVERLAY_MIN_HEIGHT,
         max_height: OVERLAY_MAX_HEIGHT,
         edge_margin: OVERLAY_EDGE_MARGIN,
+        supports_transparency: runtime_supports_transparency(),
     }
 }
 
@@ -343,7 +408,20 @@ pub fn collect_monitor_areas(app: &tauri::AppHandle) -> Vec<MonitorArea> {
     areas
 }
 
+pub fn apply_window_constraints(win: &WebviewWindow) {
+    let _ = win.set_decorations(false);
+    let _ = win.set_min_size(Some(Size::Logical(LogicalSize::new(
+        OVERLAY_MIN_WIDTH,
+        OVERLAY_MIN_HEIGHT,
+    ))));
+    let _ = win.set_max_size(Some(Size::Logical(LogicalSize::new(
+        OVERLAY_MAX_WIDTH,
+        OVERLAY_MAX_HEIGHT,
+    ))));
+}
+
 pub fn apply_window_placement(win: &WebviewWindow, placement: &ResolvedOverlayPlacement) {
+    apply_window_constraints(win);
     let _ = win.set_size(Size::Logical(LogicalSize::new(
         placement.logical_width,
         placement.logical_height,
@@ -352,6 +430,22 @@ pub fn apply_window_placement(win: &WebviewWindow, placement: &ResolvedOverlayPl
         placement.physical_x,
         placement.physical_y,
     )));
+}
+
+pub fn show_overlay_window(
+    app: &tauri::AppHandle,
+    win: &WebviewWindow,
+    settings: &mut AppSettings,
+) -> Option<ResolvedOverlayPlacement> {
+    let placement = restore_and_apply_overlay_geometry(app, win, settings);
+    let _ = win.show();
+    // Linux GTK/WebKitGTK (X11 & Wayland) may ignore or inflate size/bounds while unmapped;
+    // re-applying logical size & constraints immediately after show keeps the exact height.
+    #[cfg(target_os = "linux")]
+    if let Some(ref p) = placement {
+        apply_window_placement(win, p);
+    }
+    placement
 }
 
 pub fn restore_and_apply_overlay_geometry(
@@ -513,6 +607,78 @@ mod tests {
 
         assert_eq!(overlay["width"].as_f64(), Some(OVERLAY_DEFAULT_WIDTH));
         assert_eq!(overlay["height"].as_f64(), Some(OVERLAY_DEFAULT_HEIGHT));
+        assert_eq!(overlay["minWidth"].as_f64(), Some(OVERLAY_MIN_WIDTH));
+        assert_eq!(overlay["minHeight"].as_f64(), Some(OVERLAY_MIN_HEIGHT));
+        assert_eq!(overlay["maxWidth"].as_f64(), Some(OVERLAY_MAX_WIDTH));
+        assert_eq!(overlay["maxHeight"].as_f64(), Some(OVERLAY_MAX_HEIGHT));
+        assert_eq!(overlay["decorations"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn transparency_support_detection_for_linux_and_other_platforms() {
+        // Windows / macOS always support overlay transparency
+        assert!(detect_transparency_support(
+            false,
+            Some("1"),
+            Some("1"),
+            None,
+            Some("x11"),
+            None
+        ));
+
+        // Linux Wayland supports transparency unless explicitly disabled
+        assert!(detect_transparency_support(
+            true,
+            None,
+            None,
+            Some("wayland-0"),
+            Some("wayland"),
+            Some("ubuntu:GNOME")
+        ));
+        assert!(!detect_transparency_support(
+            true,
+            None,
+            Some("1"),
+            Some("wayland-0"),
+            Some("wayland"),
+            Some("ubuntu:GNOME")
+        ));
+        assert!(!detect_transparency_support(
+            true,
+            Some("true"),
+            None,
+            Some("wayland-0"),
+            Some("wayland"),
+            Some("ubuntu:GNOME")
+        ));
+
+        // Linux X11 with composited DE (GNOME/KDE) supports transparency
+        assert!(detect_transparency_support(
+            true,
+            None,
+            None,
+            None,
+            Some("x11"),
+            Some("ubuntu:GNOME")
+        ));
+
+        // Linux bare X11 without known compositor falls back to opaque
+        assert!(!detect_transparency_support(
+            true,
+            None,
+            None,
+            None,
+            Some("x11"),
+            None
+        ));
+        assert!(!detect_transparency_support(
+            true,
+            None,
+            None,
+            None,
+            Some("x11"),
+            Some("i3")
+        ));
     }
 
     #[test]

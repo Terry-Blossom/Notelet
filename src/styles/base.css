@@ -20,10 +20,22 @@ body {
 }
 
 html.overlay-window,
-html.overlay-window body {
+html.overlay-window body,
+html.overlay-window #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
   background: transparent !important;
   background-color: transparent !important;
   overflow: hidden !important;
+}
+
+html.overlay-window.overlay-opaque,
+html.overlay-window.overlay-opaque body,
+html.overlay-window.overlay-opaque #root {
+  background: var(--overlay-bg) !important;
+  background-color: var(--overlay-bg) !important;
 }
 
 ::selection {
@@ -1615,8 +1627,11 @@ select.input.select-sm {
 
 /* Floating Overlay HUDs (RecordingOverlay, MeetingNotifyOverlay, Global Drag Overlay) */
 .recording-overlay-pill {
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1632,6 +1647,17 @@ select.input.select-sm {
   user-select: none;
   cursor: grab;
   box-sizing: border-box;
+}
+
+html.overlay-window.overlay-opaque .recording-overlay-pill {
+  box-shadow: none;
+  border-radius: var(--radius-md);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .recording-overlay-pill {
+    box-shadow: none;
+  }
 }
 
 .recording-overlay-grip {
@@ -1673,10 +1699,11 @@ select.input.select-sm {
 .recording-overlay-live {
   color: var(--overlay-icon-muted);
   font-size: 12px;
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 180px;
   margin-left: var(--sp-1);
 }
 
@@ -1699,8 +1726,11 @@ select.input.select-sm {
 }
 
 .meeting-notify-overlay {
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;

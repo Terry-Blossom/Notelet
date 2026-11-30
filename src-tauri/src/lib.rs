@@ -547,9 +547,7 @@ async fn start_recording(
 
     if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
         let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = overlay::restore_and_apply_overlay_geometry(&app, &win, &mut data.settings);
-        drop(data);
-        let _ = win.show();
+        let _ = overlay::show_overlay_window(&app, &win, &mut data.settings);
     }
 
     let app_handle = app.clone();
@@ -2456,6 +2454,10 @@ pub fn run() {
                             let _ = main_win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
                         }
                     }
+                }
+
+                if let Some(overlay_win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
+                    overlay::apply_window_constraints(&overlay_win);
                 }
 
                 let app_handle = app.handle().clone();

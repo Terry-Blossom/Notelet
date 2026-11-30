@@ -48,6 +48,7 @@ import {
   apiDraftFollowup,
   apiExportAllData,
   apiGetMcpConfigPreview,
+  apiGetRecordingOverlayConfig,
   apiGetRecordingStatus,
   apiGetSecretStatus,
   apiGetSnapshot,
@@ -233,6 +234,23 @@ const RecordingOverlay: React.FC = () => {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
+    void apiGetRecordingOverlayConfig()
+      .then((cfg) => {
+        if (!active) return;
+        document.documentElement.classList.toggle('overlay-opaque', !cfg.supports_transparency);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      active = false;
+      document.documentElement.classList.remove('overlay-opaque');
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
     const poll = async () => {
       try {
         const st = await apiGetRecordingStatus();
@@ -277,7 +295,10 @@ const RecordingOverlay: React.FC = () => {
       onMouseDown={startWindowDragIfNotInteractive}
       className="recording-overlay-pill"
     >
-      <div data-tauri-drag-region style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+      <div
+        data-tauri-drag-region
+        style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 auto', minWidth: 0, overflow: 'hidden' }}
+      >
         <GripVertical size={14} strokeWidth={1.75} className="recording-overlay-grip" />
         <span className={`recording-overlay-dot ${isPaused ? 'paused' : ''}`} />
         <div
