@@ -1543,7 +1543,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
                 <div>
-                  <strong style={{ fontSize: '13px' }}>{t('Notion オンラインビュワーモード')}</strong>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '13px' }}>{t('Notion オンラインビュワーモード')}</strong>
+                    <span className="status-chip ok">{t('常時有効')}</span>
+                  </div>
                   <p className="text-muted" style={{ margin: '2px 0 0', fontSize: '12px' }}>
                     {t('Google Keep のように、同期済みノートの本体や録音音声をローカルから削除し、Notion 上のデータを直接閲覧します。')}
                   </p>
@@ -1570,16 +1573,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {t('同期済みノートのローカルデータを整理')}
                 </button>
               </div>
-              <label style={{ display: 'flex', alignItems: 'center', fontSize: '13px', gap: '8px', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(settings.notion_viewer_mode)}
-                  onChange={(e) => {
-                    update({ notion_viewer_mode: e.target.checked });
-                  }}
-                />
-                <span>{t('Notion 同期後にローカルの本文・音声を自動削除する')}</span>
-              </label>
             </div>
 
             <div className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>

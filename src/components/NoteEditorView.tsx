@@ -9,7 +9,6 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardPaste,
-  Cloud,
   Copy,
   Download,
   FileText,
@@ -69,7 +68,6 @@ import {
   apiFetchNotionNoteContent,
   apiGetUpcomingCalendarEvents,
   apiReadNoteAudio,
-  apiSetNoteStorageMode,
   isTauriRuntime,
 } from '../lib/tauri';
 
@@ -2733,46 +2731,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     type="button"
                     className="note-sidebar-item"
                     onClick={async () => {
-                      const toNotionOnly = note.storage_mode !== 'notion_only';
-                      const ok = await confirmActionDialog(
-                        toNotionOnly
-                          ? t('このノートを「Notionのみ（ローカル削除）」にしますか？')
-                          : t('このノートをローカルにも保存しますか？'),
-                        toNotionOnly
-                          ? t('Notion に同期したうえでローカルの音声・本文データを削除し、オンラインビュワーとして閲覧します。')
-                          : t('Notion から本文を取得してローカルに保存します。'),
-                        toNotionOnly ? t('Notionのみにする') : t('ローカルに保存')
-                      );
-                      if (!ok) return;
-                      try {
-                        if (isTauriRuntime()) {
-                          const updated = await apiSetNoteStorageMode(note.id, toNotionOnly);
-                          onUpdateNote(updated);
-                        } else {
-                          onUpdateNote({ ...note, storage_mode: toNotionOnly ? 'notion_only' : 'local' });
-                        }
-                        notify(
-                          toNotionOnly
-                            ? t('Notionのみ（オンラインビュワー）に切り替えました')
-                            : t('ローカルに保存しました')
-                        );
-                        setShareOpen(false);
-                      } catch (err) {
-                        notify(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
-                  >
-                    <Cloud size={15} strokeWidth={1.75} />
-                    <span>
-                      {note.storage_mode === 'notion_only'
-                        ? t('ローカルにダウンロード')
-                        : t('Notionのみにする（ローカル削除）')}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="note-sidebar-item"
-                    onClick={async () => {
                       try {
                         await onShareSlack(note.id);
                         notify(t('Slack に送信しました'));
@@ -2915,58 +2873,24 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           </div>
         )}
 
-        {note.storage_mode === 'notion_only' && (
+        {note.storage_mode === 'notion_only' && (viewerLoading || viewerError) && (
           <div
+            role={viewerError ? 'alert' : 'status'}
             style={{
               marginTop: '12px',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'space-between',
               gap: '8px',
-              flexWrap: 'wrap',
               padding: '8px 12px',
               borderRadius: '10px',
-              backgroundColor: 'var(--ns-surface-pill)',
+              backgroundColor: viewerError ? 'var(--danger-bg)' : 'var(--ns-surface-pill)',
               border: '1px solid var(--ns-border-pill)',
               fontSize: '12.5px',
-              color: 'var(--ns-text-secondary)',
+              color: viewerError ? 'var(--danger)' : 'var(--ns-text-secondary)',
             }}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              <Cloud size={14} strokeWidth={1.75} />
-              <strong>{t('オンライン閲覧中（Notionのみ）')}</strong>
-              {viewerLoading && <span>{t('— Notion から読み込み中...')}</span>}
-              {viewerError && (
-                <span style={{ color: 'var(--danger)' }}>{t('— 読み込み失敗: {0}', [viewerError])}</span>
-              )}
-            </span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ height: '26px', fontSize: '12px', padding: '0 12px' }}
-                disabled={viewerLoading}
-                onClick={() => void reloadNotionViewer()}
-              >
-                {t('最新を読み込む')}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ height: '26px', fontSize: '12px', padding: '0 12px' }}
-                onClick={async () => {
-                  if (isTauriRuntime()) {
-                    const updated = await apiSetNoteStorageMode(note.id, false);
-                    onUpdateNote(updated);
-                  } else {
-                    onUpdateNote({ ...note, storage_mode: 'local' });
-                  }
-                  notify(t('ローカルに保存しました'));
-                }}
-              >
-                {t('ローカルに保存')}
-              </button>
-            </div>
+            {viewerLoading && <span>{t('Notion から読み込み中...')}</span>}
+            {viewerError && <span>{t('読み込み失敗: {0}', [viewerError])}</span>}
           </div>
         )}
 

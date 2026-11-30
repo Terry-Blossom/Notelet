@@ -168,9 +168,9 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_snapshot') return snap;
+      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snap;
       if (cmd === 'list_audio_devices' || cmd === 'list_integrations' || cmd === 'list_upcoming_calendar_events') return [];
-      if (cmd === 'get_secret_status') return {};
+      if (cmd === 'get_secret_status' || cmd === 'get_secret_status_cmd') return { notion_access_token: true };
       if (cmd === 'get_gpu_capabilities') return { has_nvidia: false, vram_mb: 0 };
       if (cmd === 'get_recording_status') return { state: 'idle', elapsed_ms: 0, rms_level: 0, temp_wav_path: null, source_mode: 'mic' };
       return null;
@@ -367,9 +367,9 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_snapshot') return snapshot;
+      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snapshot;
       if (cmd === 'list_asr_models' || cmd === 'list_audio_devices' || cmd === 'list_integration_adapters') return [];
-      if (cmd === 'get_secret_status_cmd') return {};
+      if (cmd === 'get_secret_status_cmd') return { notion_access_token: true };
       if (cmd === 'get_mcp_config_preview') return '';
       return null;
     });
@@ -396,9 +396,9 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_snapshot') return snapshot;
+      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snapshot;
       if (cmd === 'list_asr_models' || cmd === 'list_audio_devices' || cmd === 'list_integration_adapters') return [];
-      if (cmd === 'get_secret_status_cmd') return {};
+      if (cmd === 'get_secret_status_cmd') return { notion_access_token: true };
       if (cmd === 'get_mcp_config_preview') return '';
       return null;
     });
@@ -430,6 +430,7 @@ describe('Regression fixes for #25-#31', () => {
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
         case 'get_snapshot':
+        case 'notion_pull_notes':
           return currentSnap;
         case 'list_asr_models':
           return [{
@@ -447,7 +448,8 @@ describe('Regression fixes for #25-#31', () => {
         case 'list_upcoming_calendar_events':
           return [];
         case 'get_secret_status':
-          return { openai: true };
+        case 'get_secret_status_cmd':
+          return { openai: true, notion_access_token: true };
         case 'get_gpu_capabilities':
           return { has_nvidia: false, vram_mb: 0 };
         case 'get_recording_status':
@@ -685,7 +687,7 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'get_snapshot') return snapshot;
+      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snapshot;
       if (cmd === 'list_asr_models') {
         return [{
           id: baseSettings.active_asr_model_id,
@@ -705,7 +707,7 @@ describe('Regression fixes for #25-#31', () => {
         ];
       }
       if (cmd === 'list_integration_adapters') return [];
-      if (cmd === 'get_secret_status_cmd') return {};
+      if (cmd === 'get_secret_status_cmd') return { notion_access_token: true };
       if (cmd === 'get_mcp_config_preview') return '';
       if (cmd === 'save_note') return snapshot;
       if (cmd === 'save_settings') {
@@ -718,7 +720,7 @@ describe('Regression fixes for #25-#31', () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: '録音オプション' }));
+    fireEvent.click(await screen.findByRole('button', { name: '録音オプション' }));
     const micSelect = await screen.findByRole('combobox', { name: '使用するマイク' });
     await waitFor(() => expect(micSelect).toHaveValue('mic-usb'));
     fireEvent.change(micSelect, { target: { value: 'mic-usb-alt' } });

@@ -167,6 +167,7 @@ export const dict: Record<string, string> = {
   '録音音声: {0} ({1}件)': 'Recording audio: {0} ({1} files)',
   'ローカルモデル: {0}': 'Local models: {0}',
   'Notion オンラインビュワーモード': 'Notion online viewer mode',
+  '常時有効': 'Always on',
   'Google Keep のように、同期済みノートの本体や録音音声をローカルから削除し、Notion 上のデータを直接閲覧します。':
     'Like Google Keep, delete synced notes and audio locally and view the data directly on Notion.',
   '同期済みノートのローカルデータを削除して「Notionのみ」にしますか？':

@@ -100,6 +100,7 @@ import { ChatView } from './components/ChatView';
 import { UploadView } from './components/UploadView';
 import { DictionaryView } from './components/DictionaryView';
 import { IntegrationsView } from './components/IntegrationsView';
+import { NotionSetupSection } from './components/NotionSetupSection';
 import { SettingsView } from './components/SettingsView';
 
 type NavView =
@@ -151,6 +152,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
+  notion_viewer_mode: true,
   enable_gpu_asr: true,
   summary_presets: DEFAULT_SUMMARY_PRESETS,
   preferred_mic_device_id: null,
@@ -583,9 +585,17 @@ function mergePulledNotionSnapshot(
   return changed ? { ...prev, notes, folders } : prev;
 }
 
+export function isNotionSyncConfigured(
+  settings: AppSettings,
+  secretStatus: SecretStatus | null
+): boolean {
+  return Boolean(secretStatus?.notion_access_token && settings.notion_target_id.trim());
+}
+
 const MainApp: React.FC = () => {
   const mobile = useMobileLayout();
   const android = isAndroidRuntime();
+  const [initialLoaded, setInitialLoaded] = useState(!isTauriRuntime());
   const [view, setView] = useState<NavView>('home');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [recordingStartError, setRecordingStartError] = useState<string | null>(null);
@@ -674,8 +684,14 @@ const MainApp: React.FC = () => {
     }
   }, [snapshot.settings.theme]);
 
+  const isNotionConfigured = isNotionSyncConfigured(snapshot.settings, secretStatus);
+  const isNotionBlocked = isTauriRuntime() && initialLoaded && !isNotionConfigured;
+  const isNotionBlockedRef = useRef(isNotionBlocked);
+  isNotionBlockedRef.current = isNotionBlocked;
+
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
+      if (isNotionBlockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandQuery('');
@@ -751,6 +767,7 @@ const MainApp: React.FC = () => {
       }));
       try {
         const updated = await apiNotionSaveNote(noteId);
+        if (!updated) return;
         delete notionRetryBackoffRef.current[noteId];
         setSnapshot((prev) => ({
           ...prev,
@@ -943,21 +960,28 @@ const MainApp: React.FC = () => {
   ]);
 
   const refreshAll = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    const [snap, mdl, devs, sec, adp, mcp] = await Promise.all([
-      apiGetSnapshot(),
-      apiListAsrModels(),
-      apiListAudioDevices(),
-      apiGetSecretStatus(),
-      apiListIntegrationAdapters(),
-      apiGetMcpConfigPreview(),
-    ]);
-    setSnapshot(snap);
-    setModels(mdl);
-    setDevices(devs);
-    setSecretStatus(sec);
-    setAdapters(adp);
-    setMcpPreview(mcp);
+    if (!isTauriRuntime()) {
+      setInitialLoaded(true);
+      return;
+    }
+    try {
+      const [snap, mdl, devs, sec, adp, mcp] = await Promise.all([
+        apiGetSnapshot(),
+        apiListAsrModels(),
+        apiListAudioDevices(),
+        apiGetSecretStatus(),
+        apiListIntegrationAdapters(),
+        apiGetMcpConfigPreview(),
+      ]);
+      if (snap) setSnapshot(snap);
+      if (Array.isArray(mdl)) setModels(mdl);
+      if (Array.isArray(devs)) setDevices(devs);
+      setSecretStatus(sec ?? null);
+      if (Array.isArray(adp)) setAdapters(adp);
+      if (typeof mcp === 'string') setMcpPreview(mcp);
+    } finally {
+      setInitialLoaded(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -1033,6 +1057,7 @@ const MainApp: React.FC = () => {
     let unlistenOverlayStart: (() => void) | undefined;
     void import('@tauri-apps/api/event').then(async ({ listen }) => {
       const f1 = await listen<{ role?: string }>('global-shortcut-triggered', (event) => {
+        if (isNotionBlockedRef.current) return;
         const role = event.payload?.role === 'voice_typing' ? 'voice_typing' : 'record';
         if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
           if (role === 'voice_typing' && !voiceTypingRef.current) return;
@@ -1045,6 +1070,7 @@ const MainApp: React.FC = () => {
         void stopAndFinishRef.current();
       });
       const f3 = await listen('overlay-start-recording', () => {
+        if (isNotionBlockedRef.current) return;
         void startRecordingRef.current();
       });
       if (cancelled) {
@@ -1606,6 +1632,142 @@ const MainApp: React.FC = () => {
       </div>
     </div>
   ) : null;
+
+  if (isTauriRuntime() && !initialLoaded) {
+    return (
+      <div
+        className={`app-shell ${mobile ? 'mobile' : ''}`}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minHeight: '100vh',
+          padding: '24px',
+        }}
+      >
+        <div role="status" className="text-muted" style={{ fontSize: '14px' }}>
+          {t('読み込み中...')}
+        </div>
+      </div>
+    );
+  }
+
+  if (isNotionBlocked) {
+    const hasToken = Boolean(secretStatus?.notion_access_token);
+    const hasTarget = Boolean(snapshot.settings.notion_target_id.trim());
+    return (
+      <div
+        className={`app-shell ${mobile ? 'mobile' : ''}`}
+        data-testid="notion-setup-gate"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          minHeight: '100vh',
+          width: '100%',
+          overflowY: 'auto',
+          padding: '24px',
+          boxSizing: 'border-box',
+        }}
+      >
+        <main
+          style={{
+            width: '100%',
+            maxWidth: '680px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '16px',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <span className="status-chip warn" style={{ alignSelf: 'flex-start' }}>
+                {t('Notion 連携が未設定です')}
+              </span>
+              <h1 style={{ margin: 0, fontSize: '22px', fontWeight: 700 }}>
+                {t('Notion 連携の設定が必要です')}
+              </h1>
+              <p className="text-muted" style={{ margin: 0, fontSize: '13.5px', lineHeight: 1.6 }}>
+                {t('Notelet は Notion オンラインビュワーモードで動作します。利用を開始するには、Notion トークンの登録と同期先データベースまたはページの選択を完了してください。')}
+              </p>
+              <p className="text-muted" style={{ margin: 0, fontSize: '12.5px' }}>
+                {t('ローカルに保存されている既存データは削除されません。')}
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: '4px' }}>
+              {(['ja', 'en'] as const).map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  className={`tab-btn ${uiLanguage === lang ? 'active' : ''}`}
+                  style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                  onClick={async () => {
+                    const next = { ...snapshot.settings, ui_language: lang };
+                    if (isTauriRuntime()) {
+                      const updated = await apiSaveSettings(next);
+                      if (updated) setSnapshot(updated);
+                    } else {
+                      setSnapshot((prev) => ({ ...prev, settings: next }));
+                    }
+                  }}
+                >
+                  {lang === 'ja' ? '日本語' : 'English'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div
+            className="surface-subtle"
+            style={{
+              display: 'flex',
+              gap: '12px',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              fontSize: '12.5px',
+            }}
+          >
+            <span className={`status-chip ${hasToken ? 'ok' : 'warn'}`}>
+              {hasToken ? t('1. トークン登録済み') : t('1. トークンを登録')}
+            </span>
+            <span className={`status-chip ${hasTarget ? 'ok' : 'warn'}`}>
+              {hasTarget ? t('2. 同期先選択済み') : t('2. 同期先を選択')}
+            </span>
+          </div>
+
+          <NotionSetupSection
+            settings={snapshot.settings}
+            secretStatus={secretStatus}
+            showPullButton={false}
+            onSaveSettings={async (next) => {
+              if (isTauriRuntime()) {
+                const updated = await apiSaveSettings(next);
+                if (updated) setSnapshot(updated);
+                await refreshAll();
+              } else {
+                setSnapshot((prev) => ({ ...prev, settings: next }));
+              }
+            }}
+            onSetSecret={async (key, val) => {
+              await apiSetSecret(key, val);
+              await refreshAll();
+            }}
+            onNotionSearchTargets={apiNotionSearchTargets}
+            onNotionOAuthUrl={apiNotionOAuthUrl}
+            onNotionExchangeCode={async (clientId, clientSecret, code, redirectUri) => {
+              const ws = await apiNotionExchangeCode(clientId, clientSecret, code, redirectUri);
+              await refreshAll();
+              return ws;
+            }}
+          />
+        </main>
+        <ConfirmDialogHost />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -2194,7 +2356,11 @@ const MainApp: React.FC = () => {
             }}
             onNotionSearchTargets={apiNotionSearchTargets}
             onNotionOAuthUrl={apiNotionOAuthUrl}
-            onNotionExchangeCode={apiNotionExchangeCode}
+            onNotionExchangeCode={async (clientId, clientSecret, code, redirectUri) => {
+              const ws = await apiNotionExchangeCode(clientId, clientSecret, code, redirectUri);
+              await refreshAll();
+              return ws;
+            }}
             onNotionPullNotes={async () => {
               if (!isTauriRuntime()) return;
               const snap = await apiNotionPullNotes();

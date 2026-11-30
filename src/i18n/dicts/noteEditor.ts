@@ -145,6 +145,8 @@ export const dict: Record<string, string> = {
   '音声が入力されていません（マイクまたは録音ソースを確認してください）':
     'No audio input (check your microphone or recording source)',
   'オンライン閲覧中（Notionのみ）': 'Viewing online (Notion-only)',
+  'Notion から読み込み中...': 'Loading from Notion...',
+  '読み込み失敗: {0}': 'Failed to load: {0}',
   '— Notion から読み込み中...': '— Loading from Notion...',
   '— 読み込み失敗: {0}': '— Failed to load: {0}',
   '最新を読み込む': 'Reload',

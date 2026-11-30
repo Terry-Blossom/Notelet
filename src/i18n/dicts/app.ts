@@ -80,4 +80,15 @@ export const dict: Record<string, string> = {
   '同期失敗': 'Sync failed',
   '未同期': 'Not synced',
   '個人': 'Personal',
+  '読み込み中...': 'Loading...',
+  'Notion 連携が未設定です': 'Notion sync is not configured',
+  'Notion 連携の設定が必要です': 'Notion sync setup required',
+  'Notelet は Notion オンラインビュワーモードで動作します。利用を開始するには、Notion トークンの登録と同期先データベースまたはページの選択を完了してください。':
+    'Notelet runs in Notion online viewer mode. To get started, register your Notion token and select a target database or page.',
+  'ローカルに保存されている既存データは削除されません。':
+    'Existing local data will not be deleted.',
+  '1. トークン登録済み': '1. Token saved',
+  '1. トークンを登録': '1. Register token',
+  '2. 同期先選択済み': '2. Target selected',
+  '2. 同期先を選択': '2. Select target',
 };

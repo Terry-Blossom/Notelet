@@ -34,9 +34,15 @@ struct AppState {
     recording_epoch: std::sync::atomic::AtomicU64,
 }
 
+fn enforce_always_on_notion_viewer(settings: &mut AppSettings) {
+    settings.notion_viewer_mode = true;
+}
+
 #[tauri::command]
 fn get_snapshot(state: State<AppState>) -> AppDataSnapshot {
-    state.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let mut snapshot = state.data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    enforce_always_on_notion_viewer(&mut snapshot.settings);
+    snapshot
 }
 
 #[tauri::command]
@@ -44,8 +50,9 @@ fn get_snapshot(state: State<AppState>) -> AppDataSnapshot {
 fn save_settings(
     app: tauri::AppHandle,
     state: State<AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppDataSnapshot, String> {
+    enforce_always_on_notion_viewer(&mut settings);
     let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
     data.settings = settings.clone();
     storage::append_audit(&mut data, "settings_updated", "アプリ設定を更新");
@@ -1520,9 +1527,7 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
                     latest.notion_sync.status = "not_synced".to_string();
                 } else {
                     latest.notion_sync.status = "synced".to_string();
-                    if settings.notion_viewer_mode || latest.storage_mode == "notion_only" {
-                        strip_local_note_body(latest);
-                    }
+                    strip_local_note_body(latest);
                 }
                 latest.clone()
             } else {
@@ -1532,9 +1537,7 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
                 note.notion_sync.last_synced_at = Some(synced_at);
                 note.notion_sync.status = "synced".to_string();
                 note.notion_sync.last_error = None;
-                if settings.notion_viewer_mode || note.storage_mode == "notion_only" {
-                    strip_local_note_body(&mut note);
-                }
+                strip_local_note_body(&mut note);
                 storage::upsert_note(&mut data, note.clone());
                 note
             };
@@ -1813,15 +1816,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                     existing_n.title = note.title;
                     existing_n.folder_id = resolved_folder_id;
                     existing_n.updated_at = note.updated_at;
-                    if existing_n.storage_mode != "notion_only" && !settings.notion_viewer_mode {
-                        existing_n.summary = note.summary;
-                        existing_n.manual_notes = note.manual_notes;
-                        if !note.segments.is_empty() {
-                            existing_n.segments = note.segments;
-                        }
-                    } else {
-                        strip_local_note_body(existing_n);
-                    }
+                    strip_local_note_body(existing_n);
                     existing_n.notion_sync.status = "synced".to_string();
                     existing_n.notion_sync.last_error = None;
                     continue;
@@ -1843,9 +1838,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                 };
                 note.folder_id = resolved_folder_id;
             }
-            if data.settings.notion_viewer_mode {
-                strip_local_note_body(&mut note);
-            }
+            strip_local_note_body(&mut note);
             data.notes.push(note);
         }
         data.notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -2216,7 +2209,8 @@ fn stop_mic_test_cmd() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     storage::migrate_legacy_app_data();
-    let snapshot = storage::load_snapshot();
+    let mut snapshot = storage::load_snapshot();
+    enforce_always_on_notion_viewer(&mut snapshot.settings);
     let app_state = AppState {
         audio: Mutex::new(AudioManager::new()),
         data: Mutex::new(snapshot),
@@ -2650,5 +2644,22 @@ mod tests {
 
         assert_eq!(current.popup_chat_sessions.len(), 1);
         assert_eq!(current.popup_chat_sessions[0].id, "backup-session");
+    }
+
+    #[test]
+    fn always_on_notion_viewer_enforces_true_without_deleting_local_notes() {
+        let mut snapshot = empty_snapshot();
+        snapshot.settings.notion_viewer_mode = false;
+        let mut local_note = test_note();
+        local_note.storage_mode = "local".to_string();
+        local_note.summary = "ローカルに保持された要約".to_string();
+        snapshot.notes.push(local_note);
+
+        enforce_always_on_notion_viewer(&mut snapshot.settings);
+
+        assert!(snapshot.settings.notion_viewer_mode);
+        assert_eq!(snapshot.notes.len(), 1);
+        assert_eq!(snapshot.notes[0].summary, "ローカルに保持された要約");
+        assert_eq!(snapshot.notes[0].storage_mode, "local");
     }
 }

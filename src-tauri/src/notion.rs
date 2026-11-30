@@ -1012,11 +1012,7 @@ pub async fn pull_notes_from_notion(
             },
             audio_path: None,
             audio_encrypted: false,
-            storage_mode: if settings.notion_viewer_mode {
-                "notion_only".to_string()
-            } else {
-                "local".to_string()
-            },
+            storage_mode: "notion_only".to_string(),
             pinned: false,
             summary_history: Vec::new(),
         };

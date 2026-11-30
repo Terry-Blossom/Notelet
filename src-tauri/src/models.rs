@@ -276,7 +276,7 @@ pub struct AppSettings {
     pub enable_local_diarization: bool,
     #[serde(default)]
     pub silence_skip_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub notion_viewer_mode: bool,
     #[serde(default = "default_true")]
     pub enable_gpu_asr: bool,
@@ -413,7 +413,7 @@ impl Default for AppSettings {
             jira_project_key: String::new(),
             enable_local_diarization: false,
             silence_skip_enabled: false,
-            notion_viewer_mode: false,
+            notion_viewer_mode: true,
             enable_gpu_asr: true,
             summary_presets: default_summary_presets(),
             theme: default_theme(),
@@ -450,6 +450,15 @@ mod tests {
 
         let settings: AppSettings = serde_json::from_value(value).unwrap();
         assert!(settings.preferred_mic_device_id.is_none());
+    }
+
+    #[test]
+    fn notion_viewer_mode_defaults_to_enabled() {
+        assert!(AppSettings::default().notion_viewer_mode);
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("notion_viewer_mode");
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(settings.notion_viewer_mode);
     }
 }
 
