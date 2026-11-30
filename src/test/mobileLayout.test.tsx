@@ -685,6 +685,9 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     expect(mobileCss).toMatch(
       /\.app-shell\.mobile\s+\.note-mobile-bar\s*\{[\s\S]*display:\s*none/
     );
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.note-main\.note-space-mode\s+\.note-mobile-bar\s*\{[\s\S]*display:\s*flex/
+    );
 
     // 二次要素は既定で非表示、… で展開
     expect(mobileCss).toMatch(

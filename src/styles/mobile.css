@@ -362,6 +362,11 @@ html.android-runtime .main-area {
   display: none;
 }
 
+/* スペース一覧では従来のドロワートリガーを残す（ノート詳細はツールバー内のボタンを使う）。 */
+.app-shell.mobile .note-main.note-space-mode .note-mobile-bar {
+  display: flex;
+}
+
 .note-drawer-btn,
 .note-more-btn {
   display: none;

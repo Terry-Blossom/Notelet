@@ -1608,7 +1608,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       </aside>
 
       {/* Main Content */}
-      <div className={`note-main ${mobileToolsOpen ? 'mobile-tools-open' : ''}`}>
+      <div className={`note-main ${mobileToolsOpen ? 'mobile-tools-open' : ''} ${viewingFolderId ? 'note-space-mode' : ''}`}>
         {/* Mobile Drawer Trigger */}
         <div className="note-mobile-bar">
           <button
