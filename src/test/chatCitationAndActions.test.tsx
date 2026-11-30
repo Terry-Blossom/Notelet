@@ -140,11 +140,10 @@ describe('Inline citation badges and AI chat actions', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: '質問を送信' }));
 
-    expect(await screen.findByText(/AI が提案した変更/)).toBeInTheDocument();
-    // 承認前には何も実行されない
+    expect(await screen.findByText('次の操作を実行しますか？')).toBeInTheDocument();
     expect(onApplyChatActions).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: '承認' }));
+    fireEvent.click(screen.getByRole('button', { name: 'すべて実行' }));
     await vi.waitFor(() => expect(onApplyChatActions).toHaveBeenCalledWith([proposal]));
     expect(await screen.findByText('ノート「重要ノート」を削除しました')).toBeInTheDocument();
   });

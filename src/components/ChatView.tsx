@@ -13,8 +13,10 @@ import {
 import { AppSettings, ChatActionProposal, ChatActionResult, ChatAnswer, ChatCitation, ChatHistoryItem, Folder, Note } from '../types';
 import { formatDateTime } from '../lib/format';
 import { StreamingMarkdownArticle } from './StreamingMarkdownArticle';
+import { ChatActionProposalCard } from './ChatActionProposalCard';
 import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
 import { useTauriEvent } from '../lib/tauriEvents';
+import { ProposalBatchState } from '../lib/chatActionProposals';
 import { t } from '../i18n';
 
 interface ChatViewProps {
@@ -59,9 +61,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [streamingText, setStreamingText] = useState('');
-  const [proposalResults, setProposalResults] = useState<Record<string, ChatActionResult[]>>({});
-  const [dismissedProposals, setDismissedProposals] = useState<string[]>([]);
-  const [applyingProposal, setApplyingProposal] = useState<string | null>(null);
+  const [proposalBatches, setProposalBatches] = useState<Record<string, ProposalBatchState>>({});
 
   useTauriEvent<string>('chat-stream-chunk', (payload) => {
     if (typeof payload === 'string') {
@@ -168,71 +168,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
     );
   };
 
-  const handleApplyProposal = async (proposal: ChatActionProposal) => {
-    if (!onApplyChatActions || applyingProposal) return;
-    setApplyingProposal(proposal.id);
-    setError(null);
-    try {
-      const results = await onApplyChatActions([proposal]);
-      setProposalResults((prev) => ({ ...prev, [proposal.id]: results }));
-      setDismissedProposals((prev) => [...prev, proposal.id]);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setApplyingProposal(null);
-    }
-  };
+  const defaultBatchState = (): ProposalBatchState => ({
+    status: 'pending',
+    resultsByProposalId: {},
+  });
 
-  const renderProposals = (proposals?: ChatActionProposal[]) => {
-    if (!proposals || proposals.length === 0) return null;
-    const pending = proposals.filter((p) => !dismissedProposals.includes(p.id));
-    const applied = proposals.filter(
-      (p) => dismissedProposals.includes(p.id) && proposalResults[p.id]
-    );
-    if (pending.length === 0 && applied.length === 0) return null;
+  const renderProposals = (batchId: string, proposals?: ChatActionProposal[]) => {
+    if (!proposals || proposals.length === 0 || !onApplyChatActions) return null;
+    const batchState = proposalBatches[batchId] ?? defaultBatchState();
     return (
-      <div className="chat-proposals">
-        {pending.length > 0 && (
-          <>
-            <div className="chat-proposals-title">
-              <AlertCircle size={13} strokeWidth={2} />
-              {t('AI が提案した変更（内容を確認して承認してください）')}
-            </div>
-            {pending.map((proposal) => (
-              <div key={proposal.id} className="chat-proposal-row">
-                <span>{proposal.description}</span>
-                <div className="chat-proposal-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={applyingProposal === proposal.id}
-                    onClick={() => void handleApplyProposal(proposal)}
-                  >
-                    {applyingProposal === proposal.id ? (
-                      <Loader2 size={12} className="spin" />
-                    ) : (
-                      <Check size={12} strokeWidth={2} />
-                    )}
-                    {t('承認')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() =>
-                      setDismissedProposals((prev) => [...prev, proposal.id])
-                    }
-                  >
-                    {t('却下')}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </>
-        )}
-        {applied.map((proposal) => (
-          <div key={proposal.id}>{renderActions(proposalResults[proposal.id])}</div>
-        ))}
-      </div>
+      <ChatActionProposalCard
+        batchId={batchId}
+        proposals={proposals}
+        notes={notes}
+        batchState={batchState}
+        onBatchStateChange={(id, state) =>
+          setProposalBatches((prev) => ({ ...prev, [id]: state }))
+        }
+        onApplyOne={async (proposal) => {
+          setError(null);
+          try {
+            return await onApplyChatActions([proposal]);
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+            throw e;
+          }
+        }}
+      />
     );
   };
 
@@ -581,7 +543,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           onCitationClick={(c) => void handleCitationNavigate(c)}
                         />
                         {renderActions(turn.answer.actions)}
-                        {renderProposals(turn.answer.proposed_actions)}
+                        {renderProposals(turn.id, turn.answer.proposed_actions)}
                         {renderCitations(turn.answer.citations)}
                       </>
                     ) : null}
