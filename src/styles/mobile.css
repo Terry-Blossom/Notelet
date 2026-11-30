@@ -63,6 +63,44 @@ html.android-runtime .main-area {
   white-space: nowrap;
 }
 
+/* 縦画面では画面タイトル自体をノート一覧ドロワーのトリガーにする。 */
+.app-shell.mobile .topbar-title-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 2px;
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+  margin-left: calc(var(--sp-1) * -1);
+  padding: 0 var(--sp-1);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-shell.mobile .topbar-title-button:active {
+  background-color: var(--bg-muted);
+}
+
+.app-shell.mobile .topbar-title-button .topbar-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-shell.mobile .topbar-title-button .topbar-title-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
 .app-shell.mobile .topbar-search {
   width: var(--control-icon);
   height: var(--control-icon);
@@ -367,12 +405,6 @@ html.android-runtime .main-area {
   display: none;
 }
 
-/* スペース一覧では従来のドロワートリガーを残す（ノート詳細はツールバー内のボタンを使う）。 */
-.app-shell.mobile .note-main.note-space-mode .note-mobile-bar {
-  display: flex;
-}
-
-.note-drawer-btn,
 .note-more-btn {
   display: none;
 }
@@ -495,7 +527,6 @@ html.android-runtime .main-area {
   padding: var(--sp-2) 0 var(--sp-1);
 }
 
-.app-shell.mobile .note-drawer-btn,
 .app-shell.mobile .note-more-btn {
   width: var(--control-md);
   height: var(--control-md);

@@ -612,6 +612,7 @@ const MainApp: React.FC = () => {
   const android = isAndroidRuntime();
   const [initialLoaded, setInitialLoaded] = useState(!isTauriRuntime());
   const [view, setView] = useState<NavView>('home');
+  const [noteDrawerOpen, setNoteDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [recordingStartError, setRecordingStartError] = useState<string | null>(null);
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
@@ -1579,6 +1580,11 @@ const MainApp: React.FC = () => {
     snapshot.notes.find((n) => n.id === activeNoteId) || snapshot.notes[0] || null;
   const isRecordingActive = recStatus.state === 'recording' || recStatus.state === 'paused';
 
+  // ノートを切り替えたり画面を離れたら、縦画面のノート一覧ドロワーは閉じる。
+  useEffect(() => {
+    setNoteDrawerOpen(false);
+  }, [activeNoteId, view]);
+
   const navItems: { id: NavView; label: string; icon: React.ComponentType<{ size?: number; strokeWidth?: number }> }[] = [
     { id: 'home', label: t('ホーム'), icon: Home },
     { id: 'chat', label: t('チャット'), icon: MessageSquare },
@@ -1587,6 +1593,14 @@ const MainApp: React.FC = () => {
     { id: 'dictionary', label: t('辞書'), icon: BookOpen },
     { id: 'integrations', label: t('連携'), icon: Link2 },
   ];
+
+  const topbarTitle =
+    view === 'editor'
+      ? t('ノート')
+      : view === 'recording'
+        ? t('録音')
+        : navItems.find((n) => n.id === view)?.label ?? t('ホーム');
+  const showNoteListTrigger = mobile && isNoteDetailView && Boolean(activeNote);
 
   const handleSaveFolder = async (folder: { id: string; name: string; is_shared: boolean; permission: 'owner' | 'editor' | 'viewer' }) => {
     if (isTauriRuntime()) {
@@ -2128,13 +2142,26 @@ const MainApp: React.FC = () => {
                   {sidebarCollapsed ? <PanelLeftOpen size={16} strokeWidth={1.5} /> : <PanelLeftClose size={16} strokeWidth={1.5} />}
                 </button>
               )}
-              <h1 className="topbar-title">
-                {view === 'editor'
-                  ? t('ノート')
-                  : view === 'recording'
-                  ? t('録音')
-                  : navItems.find((n) => n.id === view)?.label ?? t('ホーム')}
-              </h1>
+              {showNoteListTrigger ? (
+                <button
+                  type="button"
+                  className="topbar-title topbar-title-button"
+                  aria-label={t('ノート一覧を開く')}
+                  aria-expanded={noteDrawerOpen}
+                  aria-controls="note-list-drawer"
+                  onClick={() => setNoteDrawerOpen(true)}
+                >
+                  <span className="topbar-title-text">{topbarTitle}</span>
+                  <ChevronDown
+                    size={14}
+                    strokeWidth={2}
+                    aria-hidden="true"
+                    className="topbar-title-chevron"
+                  />
+                </button>
+              ) : (
+                <h1 className="topbar-title">{topbarTitle}</h1>
+              )}
             </div>
 
             <button
@@ -2521,6 +2548,8 @@ const MainApp: React.FC = () => {
           <ErrorBoundary fallbackTitle={t('ノート画面の表示中にエラーが発生しました')}>
           <NoteEditorView
             note={activeNote}
+            drawerOpen={noteDrawerOpen}
+            onDrawerOpenChange={setNoteDrawerOpen}
             allNotes={snapshot.notes}
             folders={snapshot.folders}
             recordingNoteId={isRecordingActive ? recordingNoteId : null}

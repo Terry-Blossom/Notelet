@@ -381,7 +381,7 @@ describe('#125: Android back navigation (history.pushState & popstate)', () => {
     expect(getBackStackDepth()).toBe(1);
 
     // 2. Open left drawer inside note detail
-    fireEvent.click(screen.getByRole('button', { name: 'サイドバーを開く' }));
+    fireEvent.click(screen.getByRole('button', { name: 'ノート一覧を開く' }));
     expect(container.querySelector('.note-sidebar')).toHaveClass('drawer-open');
     expect(getBackStackDepth()).toBe(2);
 

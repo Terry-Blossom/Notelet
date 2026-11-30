@@ -670,12 +670,11 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('opens the spaces drawer from the mobile toolbar', () => {
+  it('does not render an independent drawer trigger in portrait', () => {
     const { container } = renderMobileNoteEditor();
-    const drawerBtn = container.querySelector('.note-drawer-btn') as HTMLButtonElement;
-    expect(drawerBtn).not.toBeNull();
-    fireEvent.click(drawerBtn);
-    expect(container.querySelector('.note-sidebar')).toHaveClass('drawer-open');
+    expect(container.querySelector('.note-drawer-btn')).toBeNull();
+    expect(container.querySelector('.note-mobile-bar')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'サイドバーを開く' })).not.toBeInTheDocument();
   });
 
   it('keeps only title, tabs and recording pill visible and gives the body the remaining height', () => {
@@ -685,9 +684,7 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     expect(mobileCss).toMatch(
       /\.app-shell\.mobile\s+\.note-mobile-bar\s*\{[\s\S]*display:\s*none/
     );
-    expect(mobileCss).toMatch(
-      /\.app-shell\.mobile\s+\.note-main\.note-space-mode\s+\.note-mobile-bar\s*\{[\s\S]*display:\s*flex/
-    );
+    expect(mobileCss).not.toContain('.note-main.note-space-mode .note-mobile-bar');
 
     // 二次要素は既定で非表示、… で展開
     expect(mobileCss).toMatch(
@@ -716,5 +713,52 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     expect(mobileCss).toMatch(
       /\.app-shell\.mobile\s+\.note-composer-wrap\s*\{[\s\S]*padding-top:\s*2px/
     );
+  });
+});
+
+describe('#129: portrait note list trigger integrated into the topbar title', () => {
+  const openNoteScreen = () => {
+    const result = render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '新規ノート' }));
+    return result;
+  };
+
+  it('opens the note list drawer from the title button and hides the hamburger', () => {
+    setMobileViewport(true);
+    const { container } = openNoteScreen();
+
+    const trigger = screen.getByRole('button', { name: 'ノート一覧を開く' });
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveAttribute('aria-controls', 'note-list-drawer');
+    expect(trigger.querySelector('.topbar-title-chevron')).not.toBeNull();
+
+    const buttonCss =
+      mobileCss.match(/\.app-shell\.mobile\s+\.topbar-title-button\s*\{([\s\S]*?)\n\}/)?.[1] ??
+      '';
+    expect(buttonCss).toMatch(/min-width:\s*44px/);
+    expect(buttonCss).toMatch(/min-height:\s*44px/);
+
+    // 縦画面では独立した三本線ボタンを出さない。
+    expect(container.querySelector('.note-drawer-btn')).toBeNull();
+    expect(container.querySelector('.note-mobile-bar')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'サイドバーを開く' })).not.toBeInTheDocument();
+
+    const sidebar = container.querySelector('#note-list-drawer') as HTMLElement;
+    expect(sidebar).not.toHaveClass('drawer-open');
+
+    fireEvent.click(trigger);
+    expect(sidebar).toHaveClass('drawer-open');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('keeps the plain heading and the existing narrow-landscape trigger outside portrait', () => {
+    const { container } = openNoteScreen();
+
+    expect(screen.queryByRole('button', { name: 'ノート一覧を開く' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'ノート' })).toBeInTheDocument();
+    expect(container.querySelector('.app-shell')).not.toHaveClass('mobile');
+    expect(container.querySelector('.note-mobile-bar')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'サイドバーを開く' })).toBeInTheDocument();
   });
 });

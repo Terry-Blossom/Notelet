@@ -42,6 +42,7 @@ export const dict: Record<string, string> = {
   '録音オプション': 'Recording options',
   'サイドバーを開く': 'Open sidebar',
   'サイドバーを閉じる': 'Close sidebar',
+  'ノート一覧を開く': 'Open note list',
   '未同期・再試行待ちのノートを今すぐ同期': 'Sync unsynced and retrying notes now',
   '同期待ち {0}件': '{0} waiting to sync',
   'キーボードショートカット (?)': 'Keyboard shortcuts (?)',
