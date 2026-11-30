@@ -19,25 +19,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-html.overlay-window,
-html.overlay-window body,
-html.overlay-window #root {
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  background: transparent !important;
-  background-color: transparent !important;
-  overflow: hidden !important;
-}
-
-html.overlay-window.overlay-opaque,
-html.overlay-window.overlay-opaque body,
-html.overlay-window.overlay-opaque #root {
-  background: var(--overlay-bg) !important;
-  background-color: var(--overlay-bg) !important;
-}
-
 ::selection {
   background-color: var(--accent-tint);
   color: var(--text-primary);
@@ -1625,106 +1606,7 @@ select.input.select-sm {
   padding: 0 2px;
 }
 
-/* Floating Overlay HUDs (RecordingOverlay, MeetingNotifyOverlay, Global Drag Overlay) */
-.recording-overlay-pill {
-  width: 100%;
-  height: 100%;
-  max-height: 100%;
-  min-height: 0;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  padding: 0 var(--sp-3);
-  border-radius: var(--radius-pill);
-  background-color: var(--overlay-bg);
-  border: 1px solid var(--overlay-border);
-  box-shadow: var(--overlay-shadow);
-  color: var(--overlay-text);
-  font-size: 12px;
-  font-weight: 500;
-  user-select: none;
-  cursor: grab;
-  box-sizing: border-box;
-}
-
-html.overlay-window.overlay-opaque .recording-overlay-pill {
-  box-shadow: none;
-  border-radius: var(--radius-md);
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .recording-overlay-pill {
-    box-shadow: none;
-  }
-}
-
-.recording-overlay-grip {
-  color: var(--overlay-icon-muted);
-  flex-shrink: 0;
-}
-
-.recording-overlay-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background-color: var(--overlay-danger-dot);
-  flex-shrink: 0;
-}
-
-.recording-overlay-dot.paused {
-  background-color: var(--overlay-warning-dot);
-}
-
-.recording-overlay-wave-bar {
-  width: 2px;
-  border-radius: 2px;
-  background-color: var(--overlay-wave-active);
-  transition: height 80ms ease-out;
-}
-
-.recording-overlay-wave-bar.paused {
-  background-color: var(--overlay-wave-paused);
-}
-
-.recording-overlay-timer {
-  font-variant-numeric: tabular-nums;
-  color: var(--overlay-text-muted);
-  font-size: 12px;
-  margin-left: var(--sp-1);
-  flex-shrink: 0;
-}
-
-.recording-overlay-live {
-  color: var(--overlay-icon-muted);
-  font-size: 12px;
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-left: var(--sp-1);
-}
-
-.recording-overlay-btn {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  border: none;
-  background-color: var(--overlay-control-bg);
-  color: var(--overlay-text);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.recording-overlay-btn.danger {
-  background-color: var(--overlay-danger);
-  color: var(--overlay-text);
-}
-
+/* Floating Overlay HUDs (MeetingNotifyOverlay, Global Drag Overlay) */
 .meeting-notify-overlay {
   width: 100%;
   height: 100%;

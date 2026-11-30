@@ -737,8 +737,12 @@ fn resume_recording(state: State<AppState>) -> RecordingStatus {
 }
 
 #[tauri::command]
-fn get_recording_overlay_config() -> overlay::RecordingOverlayConfig {
-    overlay::overlay_config()
+fn get_recording_overlay_config(state: State<AppState>) -> overlay::RecordingOverlayConfig {
+    let (theme, locale) = {
+        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        (data.settings.theme.clone(), data.settings.ui_language.clone())
+    };
+    overlay::overlay_config(&theme, &locale)
 }
 
 #[tauri::command]

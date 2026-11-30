@@ -5,6 +5,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { t } from './i18n';
 import './styles/tokens.css';
 import './styles/base.css';
+import './styles/overlay.css';
 import './styles/note-screen.css';
 import './styles/mobile.css';
 

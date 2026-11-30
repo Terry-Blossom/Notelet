@@ -4,10 +4,10 @@ use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, Position, Size, Webv
 use crate::models::AppSettings;
 
 pub const OVERLAY_WINDOW_LABEL: &str = "recording-overlay";
-pub const OVERLAY_DEFAULT_WIDTH: f64 = 276.0;
+pub const OVERLAY_DEFAULT_WIDTH: f64 = 240.0;
 pub const OVERLAY_DEFAULT_HEIGHT: f64 = 52.0;
 pub const OVERLAY_MIN_WIDTH: f64 = 220.0;
-pub const OVERLAY_MAX_WIDTH: f64 = 360.0;
+pub const OVERLAY_MAX_WIDTH: f64 = 260.0;
 pub const OVERLAY_MIN_HEIGHT: f64 = 52.0;
 pub const OVERLAY_MAX_HEIGHT: f64 = 52.0;
 pub const OVERLAY_EDGE_MARGIN: f64 = 16.0;
@@ -87,7 +87,7 @@ pub struct ResolvedOverlayPlacement {
     pub scale_factor: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordingOverlayConfig {
     pub default_width: f64,
     pub default_height: f64,
@@ -97,6 +97,8 @@ pub struct RecordingOverlayConfig {
     pub max_height: f64,
     pub edge_margin: f64,
     pub supports_transparency: bool,
+    pub theme: String,
+    pub locale: String,
 }
 
 pub fn detect_transparency_support(
@@ -162,7 +164,13 @@ pub fn runtime_supports_transparency() -> bool {
     )
 }
 
-pub fn overlay_config() -> RecordingOverlayConfig {
+pub fn overlay_config(theme: &str, locale: &str) -> RecordingOverlayConfig {
+    let theme = match theme {
+        "dark" => "dark",
+        "system" => "system",
+        _ => "light",
+    };
+    let locale = if locale == "en" { "en" } else { "ja" };
     RecordingOverlayConfig {
         default_width: OVERLAY_DEFAULT_WIDTH,
         default_height: OVERLAY_DEFAULT_HEIGHT,
@@ -172,6 +180,8 @@ pub fn overlay_config() -> RecordingOverlayConfig {
         max_height: OVERLAY_MAX_HEIGHT,
         edge_margin: OVERLAY_EDGE_MARGIN,
         supports_transparency: runtime_supports_transparency(),
+        theme: theme.to_string(),
+        locale: locale.to_string(),
     }
 }
 
@@ -615,6 +625,18 @@ mod tests {
     }
 
     #[test]
+    fn overlay_config_sanitizes_theme_and_locale_values() {
+        assert_eq!(overlay_config("dark", "ja").theme, "dark");
+        assert_eq!(overlay_config("system", "en").theme, "system");
+        assert_eq!(overlay_config("light", "ja").theme, "light");
+        assert_eq!(overlay_config("unknown", "en").theme, "light");
+
+        assert_eq!(overlay_config("dark", "en").locale, "en");
+        assert_eq!(overlay_config("dark", "ja").locale, "ja");
+        assert_eq!(overlay_config("dark", "unknown").locale, "ja");
+    }
+
+    #[test]
     fn transparency_support_detection_for_linux_and_other_platforms() {
         // Windows / macOS always support overlay transparency
         assert!(detect_transparency_support(
@@ -683,9 +705,9 @@ mod tests {
 
     #[test]
     fn clamp_overlay_size_bounds_and_invalid_inputs() {
-        let normal = clamp_overlay_size(276.0, 52.0);
-        assert_eq!(normal.width, 276.0);
-        assert_eq!(normal.height, 52.0);
+        let normal = clamp_overlay_size(OVERLAY_DEFAULT_WIDTH, OVERLAY_DEFAULT_HEIGHT);
+        assert_eq!(normal.width, OVERLAY_DEFAULT_WIDTH);
+        assert_eq!(normal.height, OVERLAY_DEFAULT_HEIGHT);
 
         let too_small = clamp_overlay_size(100.0, 10.0);
         assert_eq!(too_small.width, OVERLAY_MIN_WIDTH);

@@ -211,6 +211,8 @@ export interface RecordingOverlayConfig {
   max_height: number;
   edge_margin: number;
   supports_transparency: boolean;
+  theme: 'light' | 'dark' | 'system';
+  locale: 'en' | 'ja';
 }
 
 export interface ResolvedOverlayPlacement {

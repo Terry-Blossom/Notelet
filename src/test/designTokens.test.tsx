@@ -16,6 +16,7 @@ const readSrcFile = (rel: string): string =>
 const tokensCss = readSrcFile('../styles/tokens.css');
 const noteScreenCss = readSrcFile('../styles/note-screen.css');
 const baseCss = readSrcFile('../styles/base.css');
+const overlayCss = readSrcFile('../styles/overlay.css');
 const mobileCss = readSrcFile('../styles/mobile.css');
 
 const ALL_TS_FILES = import.meta.glob<string>(
@@ -27,6 +28,7 @@ const ALL_SOURCE_FILES: Record<string, string> = {
   '../styles/tokens.css': tokensCss,
   '../styles/note-screen.css': noteScreenCss,
   '../styles/base.css': baseCss,
+  '../styles/overlay.css': overlayCss,
   '../styles/mobile.css': mobileCss,
 };
 
@@ -137,7 +139,7 @@ describe('#107: Design token unification, WCAG AA contrast & dark-mode safety', 
 
   it('defines every CSS custom property referenced across src/', () => {
     const definedVars = new Set<string>();
-    for (const css of [tokensCss, noteScreenCss, baseCss, mobileCss]) {
+    for (const css of [tokensCss, noteScreenCss, baseCss, overlayCss, mobileCss]) {
       for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
         definedVars.add(m[1]);
       }
