@@ -492,6 +492,36 @@ export const App: React.FC = () => {
   return <MainApp />;
 };
 
+export function notionSyncedContentChanged(prev: Note, next: Note): boolean {
+  // Notion に実際に書き出される内容だけを比較する。
+  // ピン留めやタグなどメタデータだけの変更で再同期しない。
+  const segmentsChanged =
+    prev.segments.length !== next.segments.length ||
+    prev.segments.some((seg, i) => {
+      const other = next.segments[i];
+      return (
+        seg.id !== other.id ||
+        seg.start_ms !== other.start_ms ||
+        seg.end_ms !== other.end_ms ||
+        seg.speaker !== other.speaker ||
+        seg.text !== other.text
+      );
+    });
+  return (
+    prev.title !== next.title ||
+    prev.created_at !== next.created_at ||
+    prev.folder_id !== next.folder_id ||
+    prev.summary !== next.summary ||
+    prev.manual_notes !== next.manual_notes ||
+    segmentsChanged
+  );
+}
+
+function timestampMs(value: string | null | undefined): number {
+  const parsed = Date.parse(value || '');
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 export function mergePulledNotionSnapshot(
   prev: AppDataSnapshot,
   incoming: AppDataSnapshot
@@ -501,14 +531,23 @@ export function mergePulledNotionSnapshot(
   const notes = prev.notes.map((note) => {
     const next = incomingById.get(note.id);
     if (!next) return note;
+    const localUpdatedMs = timestampMs(note.updated_at);
+    const incomingUpdatedMs = timestampMs(next.updated_at);
     // ローカルの方が新しい場合は上書きしない。
-    if (note.updated_at > next.updated_at) return note;
+    if (localUpdatedMs > incomingUpdatedMs) return note;
+    // 同じ updated_at でも、古い not_synced 状態で同期成功を巻き戻さない。
+    // Pull と同期が並走したときに未同期件数が増え続けるのを防ぐ。
+    const incomingSyncNewer =
+      (next.notion_sync.status === 'synced' && note.notion_sync.status !== 'synced') ||
+      timestampMs(next.notion_sync.last_synced_at) >
+        timestampMs(note.notion_sync.last_synced_at);
     const syncChanged =
-      next.notion_sync.status !== note.notion_sync.status ||
-      next.notion_sync.page_id !== note.notion_sync.page_id ||
-      next.notion_sync.last_synced_at !== note.notion_sync.last_synced_at;
+      incomingSyncNewer &&
+      (next.notion_sync.status !== note.notion_sync.status ||
+        next.notion_sync.page_id !== note.notion_sync.page_id ||
+        next.notion_sync.last_synced_at !== note.notion_sync.last_synced_at);
     if (
-      next.updated_at !== note.updated_at ||
+      incomingUpdatedMs !== localUpdatedMs ||
       next.title !== note.title ||
       next.summary !== note.summary ||
       next.manual_notes !== note.manual_notes ||
@@ -759,6 +798,7 @@ const MainApp: React.FC = () => {
   const notionSyncInFlightRef = React.useRef<Set<string>>(new Set());
   const notionRetryBackoffRef = React.useRef<Record<string, { attempts: number; nextAt: number }>>({});
   const notionPullInFlightRef = React.useRef(false);
+  const notionPullPromiseRef = React.useRef<Promise<void> | null>(null);
   const lastNotionPullAtRef = React.useRef(0);
   const snapshotNotesRef = React.useRef(snapshot.notes);
   snapshotNotesRef.current = snapshot.notes;
@@ -775,6 +815,14 @@ const MainApp: React.FC = () => {
       if (!isTauriRuntime()) return;
       // デバウンス中のローカル編集を先に永続化してから同期する。
       await flushPendingNoteRef.current(noteId);
+      // Pull が同じノートを処理中なら完了を待ち、二重に同期ジョブを積まない。
+      if (notionPullPromiseRef.current) {
+        try {
+          await notionPullPromiseRef.current;
+        } catch {
+          // Pull の失敗は同期自体の成否とは分けて扱う。
+        }
+      }
       if (notionSyncInFlightRef.current.has(noteId)) return;
       notionSyncInFlightRef.current.add(noteId);
       setSnapshot((prev) => ({
@@ -807,11 +855,17 @@ const MainApp: React.FC = () => {
           }),
         }));
       } catch (err) {
-        const prevAttempts = notionRetryBackoffRef.current[noteId]?.attempts ?? 0;
-        const delayMs = Math.min(60000, 8000 * Math.pow(2, prevAttempts));
+        const persistedAttempts =
+          snapshotNotesRef.current.find((n) => n.id === noteId)?.notion_sync.retry_count ?? 0;
+        const prevAttempts = Math.max(
+          notionRetryBackoffRef.current[noteId]?.attempts ?? 0,
+          persistedAttempts
+        );
+        const delayMs = Math.min(300000, 5000 * Math.pow(2, prevAttempts));
+        const nextAt = Date.now() + delayMs;
         notionRetryBackoffRef.current[noteId] = {
           attempts: prevAttempts + 1,
-          nextAt: Date.now() + delayMs,
+          nextAt,
         };
         setSnapshot((prev) => ({
           ...prev,
@@ -823,6 +877,8 @@ const MainApp: React.FC = () => {
                     ...n.notion_sync,
                     status: 'failed',
                     last_error: String(err),
+                    retry_count: prevAttempts + 1,
+                    next_retry_at: new Date(nextAt).toISOString(),
                   },
                 }
               : n
@@ -873,12 +929,19 @@ const MainApp: React.FC = () => {
       if (!force && now - lastNotionPullAtRef.current < 5000) return;
       notionPullInFlightRef.current = true;
       lastNotionPullAtRef.current = now;
-      try {
+      const pullPromise = (async () => {
         const snap = await apiNotionPullNotes();
         setSnapshot((prev) => mergePulledNotionSnapshot(prev, snap));
+      })();
+      notionPullPromiseRef.current = pullPromise;
+      try {
+        await pullPromise;
       } catch {
         // transient pull errors will be retried on next tick/focus
       } finally {
+        if (notionPullPromiseRef.current === pullPromise) {
+          notionPullPromiseRef.current = null;
+        }
         notionPullInFlightRef.current = false;
       }
     },
@@ -897,6 +960,8 @@ const MainApp: React.FC = () => {
         }
         if (notionSyncInFlightRef.current.has(n.id)) return false;
         if (ignoreBackoff) return true;
+        const persistedNext = Date.parse(n.notion_sync.next_retry_at || '');
+        if (Number.isFinite(persistedNext) && persistedNext > now) return false;
         const backoff = notionRetryBackoffRef.current[n.id];
         return !backoff || backoff.nextAt <= now;
       });
@@ -940,7 +1005,7 @@ const MainApp: React.FC = () => {
     if (!secretStatus?.notion_access_token || !snapshot.settings.notion_target_id) return;
 
     void pullFromNotionIfConfigured(true);
-    void retryPendingNotionSyncs(true);
+    void retryPendingNotionSyncs(false);
 
     let tickCount = 0;
     const timer = window.setInterval(() => {
@@ -953,8 +1018,7 @@ const MainApp: React.FC = () => {
     }, 30000);
 
     const handleWakeSync = () => {
-      notionRetryBackoffRef.current = {};
-      void retryPendingNotionSyncs(true);
+      void retryPendingNotionSyncs(false);
       void pullFromNotionIfConfigured(true);
     };
     const handleVisibility = () => {
@@ -1435,7 +1499,10 @@ const MainApp: React.FC = () => {
               notes: prev.notes.map((n) => (n.id === saved.id ? saved : n)),
             }));
           }
-          scheduleAutoNotionSync(id, false);
+          // 変更が無い（既に同期済みの）ノートを再同期キューに積まない。
+          if (saved.notion_sync.status !== 'synced') {
+            scheduleAutoNotionSync(id, false);
+          }
         } catch (e) {
           // 失敗時は保留に戻し、次の編集/ flush で再試行できるようにする。
           if (!notePendingRef.current[id]) {
@@ -1467,10 +1534,16 @@ const MainApp: React.FC = () => {
 
   const handleUpdateNote = async (updated: Note) => {
     noteSaveSeqRef.current[updated.id] = (noteSaveSeqRef.current[updated.id] ?? 0) + 1;
-    const normalized: Note =
-      updated.notion_sync.status === 'synced'
-        ? { ...updated, notion_sync: { ...updated.notion_sync, status: 'not_synced' } }
-        : updated;
+    const previous = snapshot.notes.find((n) => n.id === updated.id);
+    const contentChanged = previous ? notionSyncedContentChanged(previous, updated) : false;
+    let notion_sync = updated.notion_sync;
+    if (contentChanged) {
+      notion_sync = { ...notion_sync, retry_count: 0, next_retry_at: null };
+      if (notion_sync.status === 'synced') {
+        notion_sync = { ...notion_sync, status: 'not_synced' };
+      }
+    }
+    const normalized: Note = contentChanged ? { ...updated, notion_sync } : updated;
     setSnapshot((prev) => ({
       ...prev,
       notes: prev.notes.some((n) => n.id === normalized.id)
