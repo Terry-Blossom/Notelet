@@ -376,14 +376,14 @@ function buildNote(params: {
     diarization_supported: params.segments.some(
       (s) => s.speaker && s.speaker !== t('話者')
     ),
-    notion_sync: {
-      page_id: null,
-      page_url: null,
-      database_id: null,
+    sync: {
+      status: 'local',
       last_synced_at: null,
-      status: 'not_synced',
-      last_error: null,
+      error: null,
+      retry_count: 0,
+      next_retry_at: null,
     },
+    storage_mode: 'local',
     audio_path: null,
     audio_encrypted: false,
   };

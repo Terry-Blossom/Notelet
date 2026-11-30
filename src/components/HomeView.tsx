@@ -23,7 +23,7 @@ import {
   getNotePreviewText,
   NoteDateGroupKey,
 } from '../lib/format';
-import { NotionSyncBadge } from './NotionSyncBadge';
+import { SyncBadge } from './SyncBadge';
 import { confirmDeleteDialog } from './ConfirmDialog';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 
@@ -255,7 +255,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )}
         </button>
         <div className="home-note-actions shrink-0">
-          <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
+          <SyncBadge sync={note.sync} storageMode={note.storage_mode} />
           <button
             type="button"
             className="btn btn-ghost btn-icon note-row-more"

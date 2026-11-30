@@ -50,16 +50,9 @@ const makeSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: 'db-1',
-  notion_target_type: 'database',
-  notion_target_name: 'Notes',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'none',
+  sync_values: {},
+  cloud_only_mode: false,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -67,7 +60,6 @@ const makeSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
-  notion_viewer_mode: false,
   enable_gpu_asr: true,
   summary_presets: DEFAULT_SUMMARY_PRESETS,
   preferred_mic_device_id: null,
@@ -152,13 +144,11 @@ const setupAndroidAppInvoke = (opts: {
       case 'list_integration_adapters':
         return [];
       case 'get_secret_status_cmd':
-        return { notion_access_token: true, stepfun_api_key: true };
+        return { sync_configured: false, stepfun_api_key: true };
       case 'get_mcp_config_preview':
         return '';
       case 'get_device_identity':
         return { device_id: 'android-dev-1', device_name: 'Pixel' };
-      case 'notion_pull_notes':
-        return currentSnapshot;
       case 'save_settings': {
         const nextSettings = args?.settings as AppSettings;
         currentSnapshot = { ...currentSnapshot, settings: nextSettings };

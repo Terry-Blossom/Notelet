@@ -36,6 +36,7 @@ import {
   RecordingOverlayConfig,
   RecordingStatus,
   SecretStatus,
+  SyncStatusEvent,
   TranscriptSegment,
 } from './types';
 import {
@@ -59,11 +60,6 @@ import {
   apiListAudioDevices,
   apiGetAudioCaptureCapabilities,
   apiListIntegrationAdapters,
-  apiNotionExchangeCode,
-  apiNotionOAuthUrl,
-  apiNotionPullNotes,
-  apiNotionSaveNote,
-  apiNotionSearchTargets,
   apiPauseRecording,
   apiPurgeAllData,
   apiResumeRecording,
@@ -85,6 +81,7 @@ import {
   apiStartRecording,
   apiStopRecording,
   apiSummarizeNote,
+  apiSyncNow,
   apiTranscribeRecording,
   apiTranscribeUploadedAudio,
   apiTranscribeUploadedUrl,
@@ -118,7 +115,6 @@ import { ChatView } from './components/ChatView';
 import { UploadView } from './components/UploadView';
 import { DictionaryView } from './components/DictionaryView';
 import { IntegrationsView } from './components/IntegrationsView';
-import { NotionSetupSection } from './components/NotionSetupSection';
 import { SettingsView } from './components/SettingsView';
 
 type NavView =
@@ -153,16 +149,9 @@ const FALLBACK_SETTINGS: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: '',
-  notion_target_type: 'database',
-  notion_target_name: '',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'none',
+  sync_values: {},
+  cloud_only_mode: false,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -170,7 +159,6 @@ const FALLBACK_SETTINGS: AppSettings = {
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
-  notion_viewer_mode: true,
   enable_gpu_asr: true,
   summary_presets: DEFAULT_SUMMARY_PRESETS,
   preferred_mic_device_id: null,
@@ -509,9 +497,9 @@ export const App: React.FC = () => {
   return <MainApp />;
 };
 
-export function notionSyncedContentChanged(prev: Note, next: Note): boolean {
-  // Notion に実際に書き出される内容だけを比較する。
-  // ピン留めやタグなどメタデータだけの変更で再同期しない。
+export function syncedContentChanged(prev: Note, next: Note): boolean {
+  // クラウド同期対象となる本文内容だけを比較する。
+  // ピン留めやタグなどメタデータだけの変更で不要な再同期を行わない。
   const segmentsChanged =
     prev.segments.length !== next.segments.length ||
     prev.segments.some((seg, i) => {
@@ -539,7 +527,7 @@ function timestampMs(value: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function mergePulledNotionSnapshot(
+export function mergeSyncedSnapshot(
   prev: AppDataSnapshot,
   incoming: AppDataSnapshot
 ): AppDataSnapshot {
@@ -552,25 +540,27 @@ export function mergePulledNotionSnapshot(
     const incomingUpdatedMs = timestampMs(next.updated_at);
     // ローカルの方が新しい場合は上書きしない。
     if (localUpdatedMs > incomingUpdatedMs) return note;
-    // 同じ updated_at でも、古い not_synced 状態で同期成功を巻き戻さない。
-    // Pull と同期が並走したときに未同期件数が増え続けるのを防ぐ。
+    // 同じ updated_at でも、古い pending/local 状態で同期成功を巻き戻さない。
+    const prevSync = note.sync ?? { status: 'local' as const, last_synced_at: null, error: null };
+    const nextSync = next.sync ?? { status: 'local' as const, last_synced_at: null, error: null };
     const incomingSyncNewer =
-      (next.notion_sync.status === 'synced' && note.notion_sync.status !== 'synced') ||
-      timestampMs(next.notion_sync.last_synced_at) >
-        timestampMs(note.notion_sync.last_synced_at);
+      (nextSync.status === 'synced' && prevSync.status !== 'synced') ||
+      timestampMs(nextSync.last_synced_at) > timestampMs(prevSync.last_synced_at) ||
+      (nextSync.status === 'failed' && prevSync.status !== 'synced' && nextSync.error !== prevSync.error);
     const syncChanged =
       incomingSyncNewer &&
-      (next.notion_sync.status !== note.notion_sync.status ||
-        next.notion_sync.page_id !== note.notion_sync.page_id ||
-        next.notion_sync.last_synced_at !== note.notion_sync.last_synced_at);
+      (nextSync.status !== prevSync.status ||
+        nextSync.last_synced_at !== prevSync.last_synced_at ||
+        nextSync.error !== prevSync.error);
     const remoteRecordingChanged =
-      JSON.stringify(note.notion_remote_recording ?? null) !==
-      JSON.stringify(next.notion_remote_recording ?? null);
+      JSON.stringify(note.remote_recording ?? null) !==
+      JSON.stringify(next.remote_recording ?? null);
     if (
       incomingUpdatedMs !== localUpdatedMs ||
       next.title !== note.title ||
       next.summary !== note.summary ||
       next.manual_notes !== note.manual_notes ||
+      next.storage_mode !== note.storage_mode ||
       syncChanged ||
       remoteRecordingChanged
     ) {
@@ -619,13 +609,6 @@ export function mergePulledNotionSnapshot(
   }
 
   return changed ? { ...prev, notes, folders, popup_chat_sessions: popupChatSessions } : prev;
-}
-
-export function isNotionSyncConfigured(
-  settings: AppSettings,
-  secretStatus: SecretStatus | null
-): boolean {
-  return Boolean(secretStatus?.notion_access_token && settings.notion_target_id.trim());
 }
 
 export { sanitizeUserErrorText };
@@ -773,14 +756,8 @@ const MainApp: React.FC = () => {
     }
   }, [snapshot.settings.theme]);
 
-  const isNotionConfigured = isNotionSyncConfigured(snapshot.settings, secretStatus);
-  const isNotionBlocked = isTauriRuntime() && initialLoaded && !isNotionConfigured;
-  const isNotionBlockedRef = useRef(isNotionBlocked);
-  isNotionBlockedRef.current = isNotionBlocked;
-
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
-      if (isNotionBlockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandQuery('');
@@ -875,124 +852,28 @@ const MainApp: React.FC = () => {
     [setBannerMessage, systemAudioDisabled]
   );
   const [globalDragOver, setGlobalDragOver] = useState(false);
-  const notionDebounceTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-  const notionSyncInFlightRef = React.useRef<Set<string>>(new Set());
-  const notionRetryBackoffRef = React.useRef<Record<string, { attempts: number; nextAt: number }>>({});
-  const notionPullInFlightRef = React.useRef(false);
-  const notionPullPromiseRef = React.useRef<Promise<void> | null>(null);
-  const lastNotionPullAtRef = React.useRef(0);
-  const snapshotNotesRef = React.useRef(snapshot.notes);
-  snapshotNotesRef.current = snapshot.notes;
-  const snapshotPopupSessionsRef = React.useRef(snapshot.popup_chat_sessions || []);
-  snapshotPopupSessionsRef.current = snapshot.popup_chat_sessions || [];
+  const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
+  const [syncingNow, setSyncingNow] = useState(false);
   const popupSaveSeqRef = React.useRef(0);
 
   const noteSaveSeqRef = React.useRef<Record<string, number>>({});
   const noteSaveTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const notePendingRef = React.useRef<Record<string, Note>>({});
-  const flushPendingNoteRef = React.useRef<(noteId?: string) => Promise<void>>(async () => {});
 
-  const syncNoteToNotion = useCallback(
-    async (noteId: string, silent = false) => {
-      if (!isTauriRuntime()) return;
-      // デバウンス中のローカル編集を先に永続化してから同期する。
-      await flushPendingNoteRef.current(noteId);
-      // Pull が同じノートを処理中なら完了を待ち、二重に同期ジョブを積まない。
-      if (notionPullPromiseRef.current) {
-        try {
-          await notionPullPromiseRef.current;
-        } catch {
-          // Pull の失敗は同期自体の成否とは分けて扱う。
-        }
+  const triggerSyncNow = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setSyncingNow(true);
+    try {
+      const snap = await apiSyncNow();
+      if (snap) {
+        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap));
       }
-      if (notionSyncInFlightRef.current.has(noteId)) return;
-      notionSyncInFlightRef.current.add(noteId);
-      setSnapshot((prev) => ({
-        ...prev,
-        notes: prev.notes.map((n) =>
-          n.id === noteId
-            ? { ...n, notion_sync: { ...n.notion_sync, status: 'syncing' } }
-            : n
-        ),
-      }));
-      try {
-        const updated = await apiNotionSaveNote(noteId);
-        if (!updated) return;
-        delete notionRetryBackoffRef.current[noteId];
-        setSnapshot((prev) => ({
-          ...prev,
-          notes: prev.notes.map((n) => {
-            if (n.id !== updated.id) return n;
-            // If user edited the note locally while Notion upload was in flight, keep local fields
-            if (n.updated_at !== updated.updated_at || n.title !== updated.title || n.folder_id !== updated.folder_id) {
-              return {
-                ...n,
-                notion_sync: {
-                  ...updated.notion_sync,
-                  status: 'not_synced',
-                },
-              };
-            }
-            return updated;
-          }),
-        }));
-      } catch (err) {
-        const persistedAttempts =
-          snapshotNotesRef.current.find((n) => n.id === noteId)?.notion_sync.retry_count ?? 0;
-        const prevAttempts = Math.max(
-          notionRetryBackoffRef.current[noteId]?.attempts ?? 0,
-          persistedAttempts
-        );
-        const delayMs = Math.min(300000, 5000 * Math.pow(2, prevAttempts));
-        const nextAt = Date.now() + delayMs;
-        notionRetryBackoffRef.current[noteId] = {
-          attempts: prevAttempts + 1,
-          nextAt,
-        };
-        setSnapshot((prev) => ({
-          ...prev,
-          notes: prev.notes.map((n) =>
-            n.id === noteId
-              ? {
-                  ...n,
-                  notion_sync: {
-                    ...n.notion_sync,
-                    status: 'failed',
-                    last_error: String(err),
-                    retry_count: prevAttempts + 1,
-                    next_retry_at: new Date(nextAt).toISOString(),
-                  },
-                }
-              : n
-          ),
-        }));
-        if (!silent) throw err;
-      } finally {
-        notionSyncInFlightRef.current.delete(noteId);
-      }
-    },
-    []
-  );
-
-  const scheduleAutoNotionSync = useCallback(
-    (noteId: string, immediate = false) => {
-      if (!isTauriRuntime()) return;
-      if (!secretStatus?.notion_access_token || !snapshot.settings.notion_target_id) return;
-      delete notionRetryBackoffRef.current[noteId];
-      const existingTimer = notionDebounceTimersRef.current[noteId];
-      if (existingTimer) clearTimeout(existingTimer);
-      if (immediate) {
-        delete notionDebounceTimersRef.current[noteId];
-        void syncNoteToNotion(noteId, true);
-      } else {
-        notionDebounceTimersRef.current[noteId] = setTimeout(() => {
-          delete notionDebounceTimersRef.current[noteId];
-          void syncNoteToNotion(noteId, true);
-        }, 1800);
-      }
-    },
-    [secretStatus?.notion_access_token, snapshot.settings.notion_target_id, syncNoteToNotion]
-  );
+    } catch (err) {
+      setBannerMessage(sanitizeUserErrorText(err), 'error');
+    } finally {
+      setSyncingNow(false);
+    }
+  }, [setBannerMessage]);
 
   const runAutoSummarize = useCallback(
     async (note: Note, settingsOverride?: AppSettings) => {
@@ -1025,7 +906,6 @@ const MainApp: React.FC = () => {
             notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
           }));
           setBanner((prev) => (prev?.tone === 'error' ? null : prev));
-          scheduleAutoNotionSync(note.id, true);
         }
       } catch (err) {
         const detail = sanitizeUserErrorText(err);
@@ -1037,67 +917,7 @@ const MainApp: React.FC = () => {
         setAutoSummarizingByNote((prev) => ({ ...prev, [note.id]: false }));
       }
     },
-    [scheduleAutoNotionSync, setBannerMessage]
-  );
-
-  const pullFromNotionIfConfigured = useCallback(
-    async (force = false) => {
-      if (!isTauriRuntime()) return;
-      if (!secretStatus?.notion_access_token || !snapshot.settings.notion_target_id) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      if (notionPullInFlightRef.current) return;
-      if (
-        !force &&
-        (notionSyncInFlightRef.current.size > 0 ||
-          Object.keys(notionDebounceTimersRef.current).length > 0)
-      ) {
-        return;
-      }
-      const now = Date.now();
-      if (!force && now - lastNotionPullAtRef.current < 5000) return;
-      notionPullInFlightRef.current = true;
-      lastNotionPullAtRef.current = now;
-      const pullPromise = (async () => {
-        const snap = await apiNotionPullNotes();
-        setSnapshot((prev) => mergePulledNotionSnapshot(prev, snap));
-      })();
-      notionPullPromiseRef.current = pullPromise;
-      try {
-        await pullPromise;
-      } catch {
-        // transient pull errors will be retried on next tick/focus
-      } finally {
-        if (notionPullPromiseRef.current === pullPromise) {
-          notionPullPromiseRef.current = null;
-        }
-        notionPullInFlightRef.current = false;
-      }
-    },
-    [secretStatus?.notion_access_token, snapshot.settings.notion_target_id]
-  );
-
-  const retryPendingNotionSyncs = useCallback(
-    async (ignoreBackoff = false) => {
-      if (!isTauriRuntime()) return;
-      if (!secretStatus?.notion_access_token || !snapshot.settings.notion_target_id) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      const now = Date.now();
-      const pending = snapshotNotesRef.current.filter((n) => {
-        if (n.notion_sync.status !== 'not_synced' && n.notion_sync.status !== 'failed') {
-          return false;
-        }
-        if (notionSyncInFlightRef.current.has(n.id)) return false;
-        if (ignoreBackoff) return true;
-        const persistedNext = Date.parse(n.notion_sync.next_retry_at || '');
-        if (Number.isFinite(persistedNext) && persistedNext > now) return false;
-        const backoff = notionRetryBackoffRef.current[n.id];
-        return !backoff || backoff.nextAt <= now;
-      });
-      for (const n of pending) {
-        await syncNoteToNotion(n.id, true);
-      }
-    },
-    [secretStatus?.notion_access_token, snapshot.settings.notion_target_id, syncNoteToNotion]
+    [setBannerMessage]
   );
 
   const remindedEventIdsRef = React.useRef<Set<string>>(new Set());
@@ -1127,49 +947,27 @@ const MainApp: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [snapshot.settings.calendar_reminder_enabled]);
 
-  // Initial + periodic retry & bidirectional pull sync (no restart required)
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    if (!secretStatus?.notion_access_token || !snapshot.settings.notion_target_id) return;
+  useTauriEvent<SyncStatusEvent>('sync-status', (payload) => {
+    if (payload && typeof payload === 'object') {
+      setSyncStatus({
+        last_sync_at: payload.last_sync_at ?? null,
+        last_error: payload.last_error ?? null,
+      });
+    }
+    if (isTauriRuntime()) {
+      void apiGetSnapshot()
+        .then((snap) => {
+          if (snap) setSnapshot((prev) => mergeSyncedSnapshot(prev, snap));
+        })
+        .catch(() => {});
+    }
+  }, []);
 
-    void pullFromNotionIfConfigured(true);
-    void retryPendingNotionSyncs(false);
-
-    let tickCount = 0;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      tickCount += 1;
-      void retryPendingNotionSyncs(false);
-      if (tickCount % 2 === 0) {
-        void pullFromNotionIfConfigured(false);
-      }
-    }, 30000);
-
-    const handleWakeSync = () => {
-      void retryPendingNotionSyncs(false);
-      void pullFromNotionIfConfigured(true);
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        handleWakeSync();
-      }
-    };
-
-    window.addEventListener('focus', handleWakeSync);
-    window.addEventListener('online', handleWakeSync);
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', handleWakeSync);
-      window.removeEventListener('online', handleWakeSync);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [
-    secretStatus?.notion_access_token,
-    snapshot.settings.notion_target_id,
-    pullFromNotionIfConfigured,
-    retryPendingNotionSyncs,
-  ]);
+  useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
+    if (payload && Array.isArray(payload.notes)) {
+      setSnapshot((prev) => mergeSyncedSnapshot(prev, payload));
+    }
+  }, []);
 
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -1329,7 +1127,6 @@ const MainApp: React.FC = () => {
     let unlistenOverlayStart: (() => void) | undefined;
     void import('@tauri-apps/api/event').then(async ({ listen }) => {
       const f1 = await listen<{ role?: string }>('global-shortcut-triggered', (event) => {
-        if (isNotionBlockedRef.current) return;
         const role = event.payload?.role === 'voice_typing' ? 'voice_typing' : 'record';
         if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
           if (role === 'voice_typing' && !voiceTypingRef.current) return;
@@ -1342,7 +1139,6 @@ const MainApp: React.FC = () => {
         void stopAndFinishRef.current();
       });
       const f3 = await listen('overlay-start-recording', () => {
-        if (isNotionBlockedRef.current) return;
         void startRecordingRef.current();
       });
       if (cancelled) {
@@ -1549,7 +1345,6 @@ const MainApp: React.FC = () => {
             noteForAutoSummary = finalNote;
             settingsForAutoSummary = savedSnap.settings;
           }
-          scheduleAutoNotionSync(finalNote.id, true);
         } catch (err) {
           voiceTypingRef.current = false;
           setTranscribeError(String(err));
@@ -1563,7 +1358,6 @@ const MainApp: React.FC = () => {
       } else {
         setLiveSegments([]);
         voiceTypingRef.current = false;
-        scheduleAutoNotionSync(targetNote.id, true);
         if (!isVoiceTyping) {
           await runAutoSummarize(targetNote, nextSnap.settings);
         }
@@ -1597,7 +1391,6 @@ const MainApp: React.FC = () => {
         ...prev,
         notes: prev.notes.map((n) => (n.id === updatedNote.id ? updatedNote : n)),
       }));
-      scheduleAutoNotionSync(updatedNote.id, true);
       completedNote = updatedNote;
     } catch (err) {
       setTranscribeError(String(err));
@@ -1652,7 +1445,6 @@ const MainApp: React.FC = () => {
         notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
       }));
       setView('editor');
-      scheduleAutoNotionSync(updated.id, true);
       completedNote = updated;
     } catch (err) {
       setTranscribeError(String(err));
@@ -1689,7 +1481,6 @@ const MainApp: React.FC = () => {
         notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
       }));
       setView('editor');
-      scheduleAutoNotionSync(updated.id, true);
       completedNote = updated;
     } catch (err) {
       setTranscribeError(String(err));
@@ -1732,10 +1523,6 @@ const MainApp: React.FC = () => {
               notes: prev.notes.map((n) => (n.id === saved.id ? saved : n)),
             }));
           }
-          // 変更が無い（既に同期済みの）ノートを再同期キューに積まない。
-          if (saved.notion_sync.status !== 'synced') {
-            scheduleAutoNotionSync(id, false);
-          }
         } catch (e) {
           // 失敗時は保留に戻し、次の編集/ flush で再試行できるようにする。
           if (!notePendingRef.current[id]) {
@@ -1745,9 +1532,8 @@ const MainApp: React.FC = () => {
         }
       }
     },
-    [scheduleAutoNotionSync]
+    [setBannerMessage]
   );
-  flushPendingNoteRef.current = flushPendingNote;
 
   useEffect(() => {
     const flush = () => void flushPendingNote();
@@ -1768,15 +1554,21 @@ const MainApp: React.FC = () => {
   const handleUpdateNote = async (updated: Note) => {
     noteSaveSeqRef.current[updated.id] = (noteSaveSeqRef.current[updated.id] ?? 0) + 1;
     const previous = snapshot.notes.find((n) => n.id === updated.id);
-    const contentChanged = previous ? notionSyncedContentChanged(previous, updated) : false;
-    let notion_sync = updated.notion_sync;
-    if (contentChanged) {
-      notion_sync = { ...notion_sync, retry_count: 0, next_retry_at: null };
-      if (notion_sync.status === 'synced') {
-        notion_sync = { ...notion_sync, status: 'not_synced' };
-      }
+    const contentChanged = previous ? syncedContentChanged(previous, updated) : false;
+    const syncEnabled = Boolean(
+      snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
+    );
+    let sync = updated.sync;
+    if (contentChanged && syncEnabled) {
+      sync = {
+        ...sync,
+        status: 'pending',
+        error: null,
+        retry_count: 0,
+        next_retry_at: null,
+      };
     }
-    const normalized: Note = contentChanged ? { ...updated, notion_sync } : updated;
+    const normalized: Note = contentChanged && syncEnabled ? { ...updated, sync } : updated;
     setSnapshot((prev) => ({
       ...prev,
       notes: prev.notes.some((n) => n.id === normalized.id)
@@ -1985,6 +1777,11 @@ const MainApp: React.FC = () => {
             setBannerMessage(msg);
             return msg;
           }}
+          syncStatus={syncStatus}
+          onSyncSnapshot={(nextSnap) =>
+            setSnapshot((prev) => mergeSyncedSnapshot(prev, nextSnap))
+          }
+          onRefreshAll={refreshAll}
         />
       </div>
     </div>
@@ -2005,123 +1802,6 @@ const MainApp: React.FC = () => {
         <div role="status" className="text-muted" style={{ fontSize: '14px' }}>
           {t('読み込み中...')}
         </div>
-      </div>
-    );
-  }
-
-  if (isNotionBlocked) {
-    const hasToken = Boolean(secretStatus?.notion_access_token);
-    const hasTarget = Boolean(snapshot.settings.notion_target_id.trim());
-    return (
-      <div
-        className={`app-shell ${mobile ? 'mobile' : ''}`}
-        data-testid="notion-setup-gate"
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          minHeight: '100vh',
-          width: '100%',
-          overflowY: 'auto',
-          padding: '24px',
-          boxSizing: 'border-box',
-        }}
-      >
-        <main
-          style={{
-            width: '100%',
-            maxWidth: '680px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '16px',
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <span className="status-chip warn" style={{ alignSelf: 'flex-start' }}>
-                {t('Notion 連携が未設定です')}
-              </span>
-              <h1 style={{ margin: 0, fontSize: '22px', fontWeight: 700 }}>
-                {t('Notion 連携の設定が必要です')}
-              </h1>
-              <p className="text-muted" style={{ margin: 0, fontSize: '13.5px', lineHeight: 1.6 }}>
-                {t('Notelet は Notion オンラインビュワーモードで動作します。利用を開始するには、Notion トークンの登録と同期先データベースまたはページの選択を完了してください。')}
-              </p>
-              <p className="text-muted" style={{ margin: 0, fontSize: '12.5px' }}>
-                {t('ローカルに保存されている既存データは削除されません。')}
-              </p>
-            </div>
-            <div style={{ display: 'flex', gap: '4px' }}>
-              {(['ja', 'en'] as const).map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  className={`tab-btn ${uiLanguage === lang ? 'active' : ''}`}
-                  style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
-                  onClick={async () => {
-                    const next = { ...snapshot.settings, ui_language: lang };
-                    if (isTauriRuntime()) {
-                      const updated = await apiSaveSettings(next);
-                      if (updated) setSnapshot(updated);
-                    } else {
-                      setSnapshot((prev) => ({ ...prev, settings: next }));
-                    }
-                  }}
-                >
-                  {lang === 'ja' ? '日本語' : 'English'}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div
-            className="surface-subtle"
-            style={{
-              display: 'flex',
-              gap: '12px',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              padding: '12px 16px',
-              borderRadius: '10px',
-              fontSize: '12.5px',
-            }}
-          >
-            <span className={`status-chip ${hasToken ? 'ok' : 'warn'}`}>
-              {hasToken ? t('1. トークン登録済み') : t('1. トークンを登録')}
-            </span>
-            <span className={`status-chip ${hasTarget ? 'ok' : 'warn'}`}>
-              {hasTarget ? t('2. 同期先選択済み') : t('2. 同期先を選択')}
-            </span>
-          </div>
-
-          <NotionSetupSection
-            settings={snapshot.settings}
-            secretStatus={secretStatus}
-            showPullButton={false}
-            onSaveSettings={async (next) => {
-              if (isTauriRuntime()) {
-                const updated = await apiSaveSettings(next);
-                if (updated) setSnapshot(updated);
-                await refreshAll();
-              } else {
-                setSnapshot((prev) => ({ ...prev, settings: next }));
-              }
-            }}
-            onSetSecret={async (key, val) => {
-              await apiSetSecret(key, val);
-              await refreshAll();
-            }}
-            onNotionSearchTargets={apiNotionSearchTargets}
-            onNotionOAuthUrl={apiNotionOAuthUrl}
-            onNotionExchangeCode={async (clientId, clientSecret, code, redirectUri) => {
-              const ws = await apiNotionExchangeCode(clientId, clientSecret, code, redirectUri);
-              await refreshAll();
-              return ws;
-            }}
-          />
-        </main>
-        <ConfirmDialogHost />
       </div>
     );
   }
@@ -2408,19 +2088,22 @@ const MainApp: React.FC = () => {
 
             <div className="topbar-right">
               {(() => {
-                const pendingSyncCount = snapshot.notes.filter(
-                  (n) =>
-                    secretStatus?.notion_access_token &&
-                    snapshot.settings.notion_target_id &&
-                    (n.notion_sync.status === 'not_synced' || n.notion_sync.status === 'failed')
-                ).length;
+                const syncEnabled = Boolean(
+                  snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
+                );
+                const pendingSyncCount = syncEnabled
+                  ? snapshot.notes.filter(
+                      (n) => n.sync?.status === 'pending' || n.sync?.status === 'failed'
+                    ).length
+                  : 0;
                 if (pendingSyncCount === 0) return null;
                 return (
                   <button
                     type="button"
                     className="status-chip warn topbar-sync-btn"
+                    disabled={syncingNow}
                     title={t('未同期・再試行待ちのノートを今すぐ同期')}
-                    onClick={() => void retryPendingNotionSyncs(true)}
+                    onClick={() => void triggerSyncNow()}
                   >
                     {t('同期待ち {0}件', [pendingSyncCount])}
                   </button>
@@ -2683,19 +2366,6 @@ const MainApp: React.FC = () => {
               await apiSetSecret(key, val);
               await refreshAll();
             }}
-            onNotionSearchTargets={apiNotionSearchTargets}
-            onNotionOAuthUrl={apiNotionOAuthUrl}
-            onNotionExchangeCode={async (clientId, clientSecret, code, redirectUri) => {
-              const ws = await apiNotionExchangeCode(clientId, clientSecret, code, redirectUri);
-              await refreshAll();
-              return ws;
-            }}
-            onNotionPullNotes={async () => {
-              if (!isTauriRuntime()) return;
-              const snap = await apiNotionPullNotes();
-              setSnapshot(snap);
-              setBannerMessage(t('Notionからノートとスペースを同期しました'));
-            }}
           />
         )}
 
@@ -2776,47 +2446,19 @@ const MainApp: React.FC = () => {
             chatHistory={snapshot.chat_history || []}
             popupChatSessions={snapshot.popup_chat_sessions || []}
             onSavePopupChatSessions={async (sessions) => {
-              const prevSessions = snapshotPopupSessionsRef.current;
-              const dirtyNoteIds = new Set<string>();
-              const scopeIds = new Set<string>();
-              for (const s of [...prevSessions, ...sessions]) {
-                if (s.scopeKey.startsWith('note:')) {
-                  const nid = s.scopeKey.slice('note:'.length);
-                  if (nid) scopeIds.add(nid);
-                }
-              }
-              for (const nid of scopeIds) {
-                const key = `note:${nid}`;
-                const prevSig = JSON.stringify(
-                  prevSessions
-                    .filter((s) => s.scopeKey === key)
-                    .map((s) => ({ id: s.id, title: s.title, messages: s.messages.map((m) => [m.role, m.text, m.createdAt]) }))
-                );
-                const nextSig = JSON.stringify(
-                  sessions
-                    .filter((s) => s.scopeKey === key)
-                    .map((s) => ({ id: s.id, title: s.title, messages: s.messages.map((m) => [m.role, m.text, m.createdAt]) }))
-                );
-                if (prevSig !== nextSig) {
-                  dirtyNoteIds.add(nid);
-                }
-              }
               if (isTauriRuntime()) {
                 const seq = ++popupSaveSeqRef.current;
                 const next = await apiSavePopupChatSessions(sessions);
                 if (next && seq === popupSaveSeqRef.current) setSnapshot(next);
-                for (const nid of dirtyNoteIds) {
-                  scheduleAutoNotionSync(nid, false);
-                }
               } else {
                 setSnapshot((prev) => ({ ...prev, popup_chat_sessions: sessions }));
               }
             }}
-            onNotionViewerLoaded={async () => {
+            onCloudNoteLoaded={async () => {
               if (!isTauriRuntime()) return;
               const latest = await apiGetSnapshot();
               if (latest?.popup_chat_sessions) {
-                setSnapshot((prev) => mergePulledNotionSnapshot(prev, latest));
+                setSnapshot((prev) => mergeSyncedSnapshot(prev, latest));
               }
             }}
             initialSearchQuery={pendingSearchQuery || undefined}
@@ -2877,9 +2519,6 @@ const MainApp: React.FC = () => {
                 setBannerMessage(t('クリップボードにコピーしました。貼り付け先で Ctrl+V / Cmd+V を押してください。'));
               }
             }}
-            onSaveToNotion={async (noteId) => {
-              await syncNoteToNotion(noteId, false);
-            }}
             onSummarize={async (noteId, templateId) => {
               setSummaryErrorByNote((prev) => ({ ...prev, [noteId]: null }));
               try {
@@ -2890,7 +2529,6 @@ const MainApp: React.FC = () => {
                     notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
                   }));
                   setBanner((prev) => (prev?.tone === 'error' ? null : prev));
-                  scheduleAutoNotionSync(noteId, true);
                 }
               } catch (err) {
                 throw new Error(sanitizeUserErrorText(err));

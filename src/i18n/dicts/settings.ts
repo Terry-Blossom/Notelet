@@ -16,7 +16,30 @@ export const dict: Record<string, string> = {
   '録音音声を軽量化しました': 'Recording audio compressed',
   'JSON バックアップを復元・マージしました': 'JSON backup restored and merged',
   '全ノートを消去しました': 'All notes erased',
-  '同期済みノートを Notion オンラインのみに整理しました': 'Synced notes now live only in Notion online',
+
+  // Sync settings
+  同期: 'Sync',
+  'ローカルの SQLite に保存しつつ、選択したクラウド DB で端末間同期を行います。':
+    'Notes are saved locally in SQLite and synced across devices via the selected cloud DB.',
+  クラウド同期設定: 'Cloud sync settings',
+  同期プロバイダ: 'Sync provider',
+  '同期なし（この端末のみ）でもすべての機能を利用できます。':
+    'All features work even with sync off (this device only).',
+  'なし（この端末のみ）': 'None (this device only)',
+  'アカウント ID': 'Account ID',
+  'データベース ID': 'Database ID',
+  'API トークン': 'API Token',
+  設定済み: 'Configured',
+  '設定済み（変更する場合のみ入力）': 'Configured (enter only to change)',
+  クラウドのみモード: 'Cloud-only mode',
+  '同期済みのノートの本文をローカルに保持せず、閲覧時にクラウドから読み込みます。':
+    'Do not keep synced note bodies locally; load them from the cloud when opened.',
+  同期設定を保存しました: 'Sync settings saved',
+  接続に成功しました: 'Connection succeeded',
+  同期が完了しました: 'Sync completed',
+  今すぐ同期: 'Sync now',
+  同期ステータス: 'Sync status',
+  '最終同期時刻:': 'Last synced:',
 
   // ASR models
   '高精度・推奨': 'High accuracy · Recommended',
@@ -172,18 +195,6 @@ export const dict: Record<string, string> = {
   '録音音声を軽量化（容量圧縮）': 'Compress recording audio',
   '録音音声: {0} ({1}件)': 'Recording audio: {0} ({1} files)',
   'ローカルモデル: {0}': 'Local models: {0}',
-  'Notion オンラインビュワーモード': 'Notion online viewer mode',
-  '常時有効': 'Always on',
-  'Google Keep のように、同期済みノートの本体や録音音声をローカルから削除し、Notion 上のデータを直接閲覧します。':
-    'Like Google Keep, delete synced notes and audio locally and view the data directly on Notion.',
-  '同期済みノートのローカルデータを削除して「Notionのみ」にしますか？':
-    'Delete local data for synced notes and keep them "Notion only"?',
-  'Notion 上のデータは保持され、Notelet からオンライン閲覧できます。':
-    'Data stays in Notion and can be viewed online from Notelet.',
-  整理する: 'Clean up',
-  '同期済みノートのローカルデータを整理': 'Clean up local data of synced notes',
-  'Notion 同期後にローカルの本文・音声を自動削除する':
-    'Automatically delete local text and audio after Notion sync',
   '保持する音声ファイルを AES-256-GCM で暗号化する': 'Encrypt retained audio files with AES-256-GCM',
   '文字起こし完了後に保持音声を削除する（テキストのみ保存）':
     'Delete retained audio after transcription (keep text only)',
@@ -196,7 +207,29 @@ export const dict: Record<string, string> = {
 
   // Import
   データインポート: 'Import data',
-  '外部ノートアプリ（Granola 等）からのデータ移行を行います。': 'Migrate data from other note apps (Granola etc.).',
+  'Notion や Granola などの外部ノートアプリからのデータ取り込みを行います。':
+    'Import data from external note apps such as Notion and Granola.',
+  'Notion から取り込む': 'Import from Notion',
+  '既存の Notion データベースまたはページからノートを取り込みます。読み取り専用のため、Notion には書き込みません。':
+    'Import notes from an existing Notion database or page. Read-only — nothing is written to Notion.',
+  'Notion トークン': 'Notion token',
+  '内部インテグレーショントークン（空欄なら保存済みトークンを使用）':
+    'Internal integration token (leave blank to use saved token)',
+  'Notion 検索キーワード': 'Notion search query',
+  'データベース名またはページ名で検索（空欄で一覧取得）':
+    'Search by database or page name (leave blank to list all)',
+  '検索中...': 'Searching...',
+  検索: 'Search',
+  '取り込み対象のデータベースまたはページが見つかりませんでした。':
+    'No databases or pages found to import.',
+  取り込み対象一覧: 'Import targets',
+  データベース: 'Database',
+  ページ: 'Page',
+  '取り込み中...': 'Importing...',
+  取り込みを実行: 'Run import',
+  '取り込み完了: 新規 {0} 件 / 更新 {1} 件 / スキップ {2} 件 / 失敗 {3} 件':
+    'Import complete: {0} imported / {1} updated / {2} skipped / {3} failed',
+  'Notion から {0} 件のノートを取り込みました': 'Imported {0} notes from Notion',
 
   // App updates
   アプリ更新: 'App updates',

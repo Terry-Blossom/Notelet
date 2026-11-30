@@ -211,7 +211,7 @@ describe('#125: native export command & browser fallback', () => {
           asr_provider_label: '',
           language: 'ja',
           diarization_supported: false,
-          notion_sync: { status: 'synced' },
+          sync: { status: 'synced', last_synced_at: null, error: null },
           audio_path: null,
           audio_encrypted: false,
         },
@@ -240,16 +240,9 @@ describe('#125: native export command & browser fallback', () => {
         opt_out_model_training: true,
         org_opt_out_model_training: true,
         copy_format: 'markdown',
-        notion_target_id: 'db-1',
-        notion_target_type: 'database',
-        notion_target_name: 'Notes',
-        notion_mapping: {
-          title_prop: 'Name',
-          date_prop: 'Date',
-          participants_prop: 'Participants',
-          summary_prop: 'Summary',
-          actions_prop: 'Action Items',
-        },
+        sync_provider: 'none',
+        sync_values: {},
+        cloud_only_mode: false,
         whisper_cli_path: '',
         parakeet_cli_path: '',
         slack_webhook_configured: false,
@@ -257,7 +250,6 @@ describe('#125: native export command & browser fallback', () => {
         mcp_enabled: false,
         mcp_scope: 'workspace',
         active_template_id: 'standard',
-        notion_viewer_mode: false,
         enable_gpu_asr: true,
         summary_presets: DEFAULT_SUMMARY_PRESETS,
         preferred_mic_device_id: null,
@@ -269,7 +261,6 @@ describe('#125: native export command & browser fallback', () => {
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
         case 'get_snapshot':
-        case 'notion_pull_notes':
           return mockSnapshot;
         case 'list_asr_models':
         case 'list_audio_devices':
@@ -281,7 +272,7 @@ describe('#125: native export command & browser fallback', () => {
             anthropic_api_key: false,
             google_api_key: false,
             openrouter_api_key: false,
-            notion_access_token: true,
+            sync_configured: false,
             slack_webhook_url: false,
             deepgram_api_key: false,
             assemblyai_api_key: false,

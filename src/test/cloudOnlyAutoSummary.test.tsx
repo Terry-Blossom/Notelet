@@ -58,16 +58,9 @@ const cloudOnlySettings: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: 'db-123',
-  notion_target_type: 'database',
-  notion_target_name: '議事録DB',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'd1',
+  sync_values: {},
+  cloud_only_mode: true,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -75,7 +68,6 @@ const cloudOnlySettings: AppSettings = {
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
-  notion_viewer_mode: true,
 };
 
 const cloudOnlyModels: AsrModelInfo[] = [
@@ -118,7 +110,6 @@ function setupTauriMocks(options: {
   invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case 'get_snapshot':
-      case 'notion_pull_notes':
         return snapshot;
       case 'list_asr_models':
         return cloudOnlyModels;
@@ -135,7 +126,7 @@ function setupTauriMocks(options: {
           llm_openai_compatible_api_key: false,
           llm_anthropic_api_key: false,
           llm_gemini_api_key: false,
-          notion_access_token: true,
+          sync_configured: true,
           slack_webhook_url: false,
           github_update_token: false,
         };
@@ -243,10 +234,6 @@ function setupTauriMocks(options: {
           notes: snapshot.notes.map((n) => (n.id === noteId ? summarized : n)),
         };
         return summarized;
-      }
-      case 'notion_save_note': {
-        const noteId = String(args?.noteId ?? '');
-        return snapshot.notes.find((n) => n.id === noteId) ?? null;
       }
       default:
         return null;

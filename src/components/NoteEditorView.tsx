@@ -30,7 +30,6 @@ import {
   Tag,
   Trash2,
   Upload,
-  UploadCloud,
   Users,
   X,
 } from 'lucide-react';
@@ -68,11 +67,11 @@ import { NoteRecordingPill } from './note-editor/NoteRecordingPill';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
-import { NotionSyncBadge } from './NotionSyncBadge';
+import { SyncBadge } from './SyncBadge';
 import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
 import {
   apiCreateIssueFromAction,
-  apiFetchNotionNoteContent,
+  apiFetchCloudNoteContent,
   apiGetUpcomingCalendarEvents,
   apiReadNoteAudio,
   isTauriRuntime,
@@ -108,7 +107,7 @@ interface NoteEditorViewProps {
   chatHistory?: ChatHistoryItem[];
   popupChatSessions?: PopupChatSession[];
   onSavePopupChatSessions?: (sessions: PopupChatSession[]) => Promise<void> | void;
-  onNotionViewerLoaded?: () => Promise<void> | void;
+  onCloudNoteLoaded?: (note: Note) => Promise<void> | void;
   initialSearchQuery?: string | null;
   openNoteSeq?: number;
   pendingSeekMs?: number | null;
@@ -116,7 +115,7 @@ interface NoteEditorViewProps {
   localDeviceId?: string | null;
   settings: AppSettings;
   recipes: Recipe[];
-  secretStatus: SecretStatus | null;
+  secretStatus?: SecretStatus | null;
   transcribing: boolean;
   transcribeProgress?: { note_id: string; progress: number; label: string } | null;
   transcribeError: string | null;
@@ -137,7 +136,6 @@ interface NoteEditorViewProps {
   onDeleteNote?: (noteId: string) => Promise<void>;
   onCopyText: (text: string, label: string) => Promise<void>;
   onPastePrepare: (text: string) => Promise<void>;
-  onSaveToNotion: (noteId: string) => Promise<void>;
   onSummarize: (noteId: string, templateId?: string) => Promise<void>;
   onDraftFollowup: (noteId: string) => Promise<void>;
   onRunRecipe: (noteId: string, prompt: string) => Promise<string>;
@@ -160,14 +158,13 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   chatHistory = [],
   popupChatSessions,
   onSavePopupChatSessions,
-  onNotionViewerLoaded,
+  onCloudNoteLoaded,
   initialSearchQuery = null,
   openNoteSeq = 0,
   pendingSeekMs = null,
   recordingNoteId = null,
   localDeviceId = null,
   settings,
-  secretStatus,
   transcribing,
   transcribeProgress = null,
   transcribeError,
@@ -188,7 +185,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   onDeleteNote,
   onCopyText,
   onPastePrepare,
-  onSaveToNotion,
   onSummarize,
   onChatNote,
   onShareSlack,
@@ -313,12 +309,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
-  const [notionPreviewOpen, setNotionPreviewOpen] = useState(false);
   const folderMenuWrapRef = useRef<HTMLDivElement>(null);
   const calendarMenuWrapRef = useRef<HTMLDivElement>(null);
   const shareWrapRef = useRef<HTMLDivElement>(null);
   const exportWrapRef = useRef<HTMLDivElement>(null);
-  const [notionBusy, setNotionBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   // Recording / processing / playback state
   const [localRecording, setLocalRecording] = useState(false);
@@ -416,23 +410,23 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlCacheRef = useRef<Record<string, string>>({});
 
-  const reloadNotionViewer = async () => {
-    if (!isTauriRuntime() || note.storage_mode !== 'notion_only' || !note.notion_sync.page_id) {
+  const loadCloudNoteContent = async () => {
+    if (!isTauriRuntime() || note.storage_mode !== 'cloud_only') {
       return;
     }
     setViewerLoading(true);
     setViewerError(null);
     try {
-      const fetched = await apiFetchNotionNoteContent(note.id);
+      const fetched = await apiFetchCloudNoteContent(note.id);
       setViewerNote(fetched);
       if (fetched.title && fetched.title !== titleDraft) {
         setTitleDraft(fetched.title);
       }
-      if (onNotionViewerLoaded) {
-        await onNotionViewerLoaded();
+      if (onCloudNoteLoaded) {
+        await onCloudNoteLoaded(fetched);
       }
     } catch (err) {
-      setViewerError(String(err));
+      setViewerError(sanitizeUserErrorText(err));
     } finally {
       setViewerLoading(false);
     }
@@ -441,8 +435,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   useEffect(() => {
     setViewerNote(null);
     setViewerError(null);
-    if (note.storage_mode === 'notion_only' && isTauriRuntime() && note.notion_sync.page_id) {
-      void reloadNotionViewer();
+    if (note.storage_mode === 'cloud_only' && isTauriRuntime()) {
+      void loadCloudNoteContent();
     }
   }, [note.id, note.storage_mode, note.updated_at]);
 
@@ -577,12 +571,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     () => setExportMenuOpen(false),
     BACK_LAYER.DRAWER
   );
-  useBackNavigation(
-    notionPreviewOpen,
-    'note-notion-preview',
-    () => setNotionPreviewOpen(false),
-    BACK_LAYER.MODAL
-  );
   const [chatHistoryOpen, setChatHistoryOpen] = useState(false);
   const composerUnifiedRef = useRef<HTMLDivElement | null>(null);
 
@@ -625,7 +613,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   useEffect(() => {
     if (activeTab === 'memo' && memoEditorRef.current) {
       const sourceMemo =
-        note.storage_mode === 'notion_only' && viewerNote && viewerNote.id === note.id
+        note.storage_mode === 'cloud_only' && viewerNote && viewerNote.id === note.id
           ? viewerNote.manual_notes
           : note.manual_notes;
       const targetHtml = sanitizeMemoHtml(sourceMemo || '');
@@ -715,7 +703,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [isExternalRecording]);
 
   const effectiveNote =
-    note.storage_mode === 'notion_only' && viewerNote && viewerNote.id === note.id
+    note.storage_mode === 'cloud_only' && viewerNote && viewerNote.id === note.id
       ? viewerNote
       : note;
 
@@ -1404,20 +1392,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
   };
 
-  const handleConfirmNotionSave = async () => {
-    setNotionBusy(true);
-    try {
-      await onSaveToNotion(note.id);
-      setNotionPreviewOpen(false);
-      setShareOpen(false);
-      notify(t('Notion に保存しました'));
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err));
-    } finally {
-      setNotionBusy(false);
-    }
-  };
-
   const activeFolder =
     folders.find((f) => f.id === note.folder_id) ||
     folders[0] || { id: 'personal', name: t('個人'), is_shared: false, permission: 'owner' as const };
@@ -1528,7 +1502,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const normalizedLlmProvider = (settings.llm_provider ?? '').trim();
   const llmConfigured = normalizedLlmProvider !== '' && normalizedLlmProvider !== 'none';
-  const notionReady = Boolean(secretStatus?.notion_access_token) && Boolean(settings.notion_target_id);
   const timerMs = isExternalRecording
     ? recordingStatus?.elapsed_ms ?? 0
     : localRecording
@@ -2298,7 +2271,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                               })()}
                             </button>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                              <NotionSyncBadge status={fn.notion_sync.status} pageUrl={fn.notion_sync.page_url} />
+                              <SyncBadge sync={fn.sync} storageMode={fn.storage_mode} />
                             </div>
                           </div>
                         );
@@ -2949,8 +2922,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               onCyclePlaybackRate={cyclePlaybackRate}
             />
 
-            <div className="note-notion-badge">
-              <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
+            <div className="note-sync-badge">
+              <SyncBadge sync={note.sync} storageMode={note.storage_mode} />
             </div>
 
             {/* Share Pill */}
@@ -3023,20 +2996,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   >
                     <ClipboardPaste size={15} strokeWidth={1.75} />
                     <span>{t('貼り付け準備')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="note-sidebar-item"
-                    onClick={() => setNotionPreviewOpen(true)}
-                  >
-                    <UploadCloud size={15} strokeWidth={1.75} />
-                    <span>
-                      {note.notion_sync.status === 'synced'
-                        ? t('Notion を更新')
-                        : note.notion_sync.status === 'failed'
-                          ? t('Notion 再試行')
-                          : t('Notion に保存')}
-                    </span>
                   </button>
                   <button
                     type="button"
@@ -3168,7 +3127,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           </div>
         )}
 
-        {note.storage_mode === 'notion_only' && (viewerLoading || viewerError) && (
+        {note.storage_mode === 'cloud_only' && (viewerLoading || viewerError) && (
           <div
             role={viewerError ? 'alert' : 'status'}
             style={{
@@ -3184,7 +3143,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               color: viewerError ? 'var(--danger)' : 'var(--ns-text-secondary)',
             }}
           >
-            {viewerLoading && <span>{t('Notion から読み込み中...')}</span>}
+            {viewerLoading && <span>{t('クラウドから読み込み中...')}</span>}
             {viewerError && <span>{t('読み込み失敗: {0}', [viewerError])}</span>}
           </div>
         )}
@@ -3509,9 +3468,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         <div className="note-composer-wrap">
           {(() => {
             const hasTranscript =
-              note.segments.some((s) => s.text.trim().length > 0) ||
+              effectiveNote.segments.some((s) => s.text.trim().length > 0) ||
               externalLiveSegments.some((s) => s.text.trim().length > 0);
-            const showSummarizeBtn = !note.summary.trim() && hasTranscript;
+            const showSummarizeBtn = !effectiveNote.summary.trim() && hasTranscript;
             if (!showSummarizeBtn || chatPopupOpen) return null;
             return (
               <div className="note-summary-prompt-bar has-action">
@@ -3588,48 +3547,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         />
       )}
 
-      {/* Notion Duplicate-Prevention Preview Dialog */}
-      {notionPreviewOpen && (
-        <div
-          className="note-dialog-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="notion-dialog-title"
-        >
-          <div className="note-dialog">
-            <h2 id="notion-dialog-title" className="section-title">
-              {t('Notion 保存前の確認')}
-            </h2>
-            <p style={{ margin: 0, color: 'var(--ns-text-secondary)' }}>
-              {note.notion_sync.page_id
-                ? t('既存ページを更新（重複ページを作成しません）')
-                : t('新規ページを作成')}
-            </p>
-            {!notionReady && (
-              <p style={{ margin: 0, color: 'var(--danger)' }}>
-                {t('Notion 連携が未設定です。連携設定からトークンと保存先を設定してください。')}
-              </p>
-            )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setNotionPreviewOpen(false)}
-              >
-                {t('キャンセル')}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={!notionReady || notionBusy}
-                onClick={handleConfirmNotionSave}
-              >
-                {notionBusy ? t('保存中...') : t('保存を実行')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       {noteContextMenu && (
         <div
           className="context-menu"

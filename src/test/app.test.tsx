@@ -26,16 +26,9 @@ const baseSettings: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: 'db-123',
-  notion_target_type: 'database',
-  notion_target_name: '議事録DB',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'none',
+  sync_values: {},
+  cloud_only_mode: false,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -96,17 +89,14 @@ describe('App & Views', () => {
     expect(formatNoteTimer(3_723_000)).toBe('1:02:03');
   });
 
-  it('shows idle state, tabs, LLM notice, and Notion duplicate-prevention preview', () => {
+  it('shows idle state, tabs, LLM notice, and share popover without Notion save button', () => {
     const note: Note = {
       ...createEmptyNote(),
       title: '設計レビュー',
-      notion_sync: {
-        page_id: 'page-existing-1',
-        page_url: null,
-        database_id: 'db-123',
-        last_synced_at: null,
+      sync: {
         status: 'synced',
-        last_error: null,
+        last_synced_at: null,
+        error: null,
       },
     };
     render(
@@ -122,7 +112,7 @@ describe('App & Views', () => {
           llm_openai_compatible_api_key: false,
           llm_anthropic_api_key: false,
           llm_gemini_api_key: false,
-          notion_access_token: true,
+          sync_configured: true,
           slack_webhook_url: false,
         }}
         transcribing={false}
@@ -130,7 +120,6 @@ describe('App & Views', () => {
         onUpdateNote={vi.fn()}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -154,11 +143,10 @@ describe('App & Views', () => {
     fireEvent.keyDown(screen.getByRole('tab', { name: '要約' }), { key: 'ArrowRight' });
     expect(screen.getByRole('textbox', { name: '自由メモ帳' })).toBeInTheDocument();
 
-    // Open share popover and Notion preview
+    // Open share popover (Notion save removed)
     fireEvent.click(screen.getByRole('button', { name: '共有' }));
-    fireEvent.click(screen.getByRole('button', { name: /Notion を更新/ }));
-    expect(screen.getByText('Notion 保存前の確認')).toBeInTheDocument();
-    expect(screen.getByText(/既存ページを更新（重複ページを作成しません）/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Markdown形式でコピー/ })).toBeInTheDocument();
+    expect(screen.queryByText(/Notion/)).not.toBeInTheDocument();
   });
 
   it('transitions idle -> recording -> processing -> completed and confirms re-record', async () => {
@@ -179,7 +167,6 @@ describe('App & Views', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -222,7 +209,6 @@ describe('App & Views', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -249,7 +235,6 @@ describe('App & Views', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -271,44 +256,38 @@ describe('App & Views', () => {
     vi.useRealTimers();
   });
 
-  it('shows all notes and Notion sync status indicators', () => {
+  it('shows all notes and sync status indicators', () => {
     const syncedNote: Note = {
       ...createEmptyNote(),
       id: 'old-1',
       title: '45日前の会議',
       created_at: new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString(),
-      notion_sync: {
-        page_id: 'p1',
-        page_url: null,
-        database_id: null,
-        last_synced_at: null,
+      sync: {
         status: 'synced',
-        last_error: null,
+        last_synced_at: null,
+        error: null,
       },
     };
-    const unsyncedNote: Note = {
+    const localNote: Note = {
       ...createEmptyNote(),
       id: 'new-1',
       title: '昨日の会議',
       created_at: new Date().toISOString(),
     };
-    const syncingNote: Note = {
+    const pendingNote: Note = {
       ...createEmptyNote(),
       id: 'sync-1',
-      title: '同期中の会議',
+      title: '同期待ちの会議',
       created_at: new Date().toISOString(),
-      notion_sync: {
-        page_id: null,
-        page_url: null,
-        database_id: null,
+      sync: {
+        status: 'pending',
         last_synced_at: null,
-        status: 'syncing',
-        last_error: null,
+        error: null,
       },
     };
     render(
       <HistoryView
-        notes={[unsyncedNote, syncedNote, syncingNote]}
+        notes={[localNote, syncedNote, pendingNote]}
         folders={[{ id: 'personal', name: '個人ノート', is_shared: false, permission: 'owner' }]}
         onOpenNote={vi.fn()}
         onDeleteNote={vi.fn()}
@@ -316,9 +295,9 @@ describe('App & Views', () => {
     );
     expect(screen.getByText('昨日の会議')).toBeInTheDocument();
     expect(screen.getByText('45日前の会議')).toBeInTheDocument();
-    expect(screen.getByLabelText('Notion 同期済み')).toBeInTheDocument();
-    expect(screen.getByText('未同期')).toBeInTheDocument();
-    expect(screen.getByText('同期中')).toBeInTheDocument();
+    expect(screen.getByLabelText('同期済み')).toBeInTheDocument();
+    expect(screen.getByLabelText('ローカル保存')).toBeInTheDocument();
+    expect(screen.getByText('同期待ち')).toBeInTheDocument();
   });
 
   it('keeps parent folder (Space) and child file (Note) separate when browsing another Space during recording', () => {
@@ -353,7 +332,6 @@ describe('App & Views', () => {
         onSelectNote={onSelectNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -415,7 +393,6 @@ describe('App & Views', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={onSummarize}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -459,7 +436,6 @@ describe('App & Views', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={onSummarize}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -502,7 +478,6 @@ describe('App & Views', () => {
         onUpdateNote={vi.fn()}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn().mockResolvedValue(undefined)}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}

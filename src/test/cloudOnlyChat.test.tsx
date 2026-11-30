@@ -57,16 +57,9 @@ const cloudOnlySettings: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: 'db-123',
-  notion_target_type: 'database',
-  notion_target_name: '議事録DB',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'd1',
+  sync_values: {},
+  cloud_only_mode: true,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -74,7 +67,6 @@ const cloudOnlySettings: AppSettings = {
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
-  notion_viewer_mode: true,
 };
 
 function makeCloudNote(): Note {
@@ -94,13 +86,10 @@ function makeCloudNote(): Note {
     ],
     asr_model_id: 'openai-whisper-1',
     asr_provider_label: 'OpenAI Whisper API',
-    notion_sync: {
-      page_id: 'page-1',
-      page_url: 'https://notion.so/page-1',
-      database_id: 'db-123',
-      last_synced_at: '2026-11-30T00:00:00.000Z',
+    sync: {
       status: 'synced',
-      last_error: null,
+      last_synced_at: '2026-11-30T00:00:00.000Z',
+      error: null,
     },
   };
 }
@@ -125,7 +114,6 @@ function setupCloudOnlyChatMocks(options: {
   invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case 'get_snapshot':
-      case 'notion_pull_notes':
         return snapshot;
       case 'get_secret_status_cmd':
         return {
@@ -138,7 +126,7 @@ function setupCloudOnlyChatMocks(options: {
           llm_openai_compatible_api_key: false,
           llm_anthropic_api_key: false,
           llm_gemini_api_key: false,
-          notion_access_token: true,
+          sync_configured: true,
           slack_webhook_url: false,
           github_update_token: false,
         };

@@ -61,39 +61,9 @@ export const dict: Record<string, string> = {
   // IntegrationsView
   '設定を保存しました': 'Settings saved',
   'トークンを暗号化して保存しました': 'Token encrypted and saved',
-  'Notion 同期': 'Notion sync',
-  '文字起こし・要約・メモを Notion データベースまたはページへ同期します。':
-    'Sync transcripts, summaries, and notes to a Notion database or page.',
-  '文字起こし・要約・メモ・チャット履歴を Notion データベースまたはページへ同期します。':
-    'Sync transcripts, summaries, notes, and chat history to a Notion database or page.',
-  'トークン保存済み': 'Token saved',
-  'トークン未設定': 'Token not set',
-  'Notion Integration Token': 'Notion Integration Token',
-  'Notion Integration Token（保存済み・更新する場合のみ入力）':
-    'Notion Integration Token (saved; enter only to update)',
-  '同期先データベース / ページ': 'Target database / page',
-  '現在: {0} ({1})': 'Current: {0} ({1})',
-  'データベース名またはページ名で検索（空欄で一覧取得）':
-    'Search by database or page name (leave blank to list all)',
-  '取得中': 'Loading',
-  '同期先を検索': 'Find targets',
   '同期中...': 'Syncing...',
-  'Notionから今すぐ同期': 'Sync from Notion now',
-  'Notion から同期先候補を取得中...': 'Loading Notion targets...',
-  '保存先を「{0}」に設定しました': 'Destination set to "{0}"',
   '{0}（{1}）': '{0} ({1})',
   '選択中': 'Selected',
-  'プロパティ名のマッピング設定・OAuth 2.0 接続':
-    'Property mapping and OAuth 2.0 connection',
-  'タイトルプロパティ': 'Title property',
-  '要約プロパティ': 'Summary property',
-  '日時プロパティ': 'Date property',
-  'OAuth 2.0 で接続する場合': 'Connect with OAuth 2.0',
-  '認可URLを生成': 'Generate authorization URL',
-  'ブラウザで開く': 'Open in browser',
-  '取得した認可 code': 'Authorization code',
-  '交換': 'Exchange',
-  '{0} に接続しました': 'Connected to {0}',
   'Webhook / MCP 連携': 'Webhook / MCP integrations',
   'Slack Incoming Webhook URL（保存済み）': 'Slack Incoming Webhook URL (saved)',
   '要約完了時に Slack へ自動共有するスペース（選択したスペースのノートのみ自動送信）':

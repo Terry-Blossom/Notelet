@@ -38,16 +38,9 @@ const TEST_SETTINGS: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: '',
-  notion_target_type: 'database',
-  notion_target_name: '',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'none',
+  sync_values: {},
+  cloud_only_mode: false,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -55,7 +48,6 @@ const TEST_SETTINGS: AppSettings = {
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
-  notion_viewer_mode: false,
   enable_gpu_asr: true,
   summary_presets: DEFAULT_SUMMARY_PRESETS,
   preferred_mic_device_id: null,
@@ -104,7 +96,6 @@ function renderEditor(noteOverrides: Partial<Note> = {}, locale: 'ja' | 'en' = '
       onUpdateNote={vi.fn()}
       onCopyText={vi.fn().mockResolvedValue(undefined)}
       onPastePrepare={vi.fn().mockResolvedValue(undefined)}
-      onSaveToNotion={vi.fn().mockResolvedValue(undefined)}
       onSummarize={vi.fn().mockResolvedValue(undefined)}
       onDraftFollowup={vi.fn().mockResolvedValue('')}
       onRunRecipe={vi.fn().mockResolvedValue('')}

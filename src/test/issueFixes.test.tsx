@@ -65,16 +65,9 @@ const baseSettings: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: 'db-123',
-  notion_target_type: 'database',
-  notion_target_name: '議事録DB',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'none',
+  sync_values: {},
+  cloud_only_mode: false,
   whisper_cli_path: '',
   parakeet_cli_path: 'C:\\tools\\sherpa-onnx-offline.exe',
   slack_webhook_configured: true,
@@ -132,7 +125,6 @@ describe('Regression fixes for #25-#31', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -168,9 +160,9 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snap;
+      if (cmd === 'get_snapshot') return snap;
       if (cmd === 'list_audio_devices' || cmd === 'list_integrations' || cmd === 'list_upcoming_calendar_events') return [];
-      if (cmd === 'get_secret_status' || cmd === 'get_secret_status_cmd') return { notion_access_token: true };
+      if (cmd === 'get_secret_status' || cmd === 'get_secret_status_cmd') return { sync_configured: false };
       if (cmd === 'get_gpu_capabilities') return { has_nvidia: false, vram_mb: 0 };
       if (cmd === 'get_recording_status') return { state: 'idle', elapsed_ms: 0, rms_level: 0, temp_wav_path: null, source_mode: 'mic' };
       return null;
@@ -219,7 +211,6 @@ describe('Regression fixes for #25-#31', () => {
         onUpdateNote={vi.fn()}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn().mockRejectedValue(new Error('Notion fail'))}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -277,7 +268,6 @@ describe('Regression fixes for #25-#31', () => {
       onUpdateNote: vi.fn(),
       onCopyText: vi.fn(),
       onPastePrepare: vi.fn(),
-      onSaveToNotion: vi.fn(),
       onSummarize: vi.fn(),
       onDraftFollowup: vi.fn(),
       onRunRecipe: vi.fn(),
@@ -324,7 +314,6 @@ describe('Regression fixes for #25-#31', () => {
         onUpdateNote={vi.fn()}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -367,9 +356,9 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snapshot;
+      if (cmd === 'get_snapshot') return snapshot;
       if (cmd === 'list_asr_models' || cmd === 'list_audio_devices' || cmd === 'list_integration_adapters') return [];
-      if (cmd === 'get_secret_status_cmd') return { notion_access_token: true };
+      if (cmd === 'get_secret_status_cmd') return { sync_configured: false };
       if (cmd === 'get_mcp_config_preview') return '';
       return null;
     });
@@ -396,9 +385,9 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snapshot;
+      if (cmd === 'get_snapshot') return snapshot;
       if (cmd === 'list_asr_models' || cmd === 'list_audio_devices' || cmd === 'list_integration_adapters') return [];
-      if (cmd === 'get_secret_status_cmd') return { notion_access_token: true };
+      if (cmd === 'get_secret_status_cmd') return { sync_configured: false };
       if (cmd === 'get_mcp_config_preview') return '';
       return null;
     });
@@ -430,7 +419,6 @@ describe('Regression fixes for #25-#31', () => {
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
         case 'get_snapshot':
-        case 'notion_pull_notes':
           return currentSnap;
         case 'list_asr_models':
           return [{
@@ -449,7 +437,7 @@ describe('Regression fixes for #25-#31', () => {
           return [];
         case 'get_secret_status':
         case 'get_secret_status_cmd':
-          return { openai: true, notion_access_token: true };
+          return { openai: true, sync_configured: false };
         case 'get_gpu_capabilities':
           return { has_nvidia: false, vram_mb: 0 };
         case 'get_recording_status':
@@ -551,7 +539,6 @@ describe('Regression fixes for #25-#31', () => {
       onUpdateNote: vi.fn(),
       onCopyText: vi.fn(),
       onPastePrepare: vi.fn(),
-      onSaveToNotion: vi.fn(),
       onSummarize: vi.fn(),
       onDraftFollowup: vi.fn(),
       onRunRecipe: vi.fn(),
@@ -687,7 +674,7 @@ describe('Regression fixes for #25-#31', () => {
       chat_history: [],
     };
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'get_snapshot' || cmd === 'notion_pull_notes') return snapshot;
+      if (cmd === 'get_snapshot') return snapshot;
       if (cmd === 'list_asr_models') {
         return [{
           id: baseSettings.active_asr_model_id,
@@ -707,7 +694,7 @@ describe('Regression fixes for #25-#31', () => {
         ];
       }
       if (cmd === 'list_integration_adapters') return [];
-      if (cmd === 'get_secret_status_cmd') return { notion_access_token: true };
+      if (cmd === 'get_secret_status_cmd') return { sync_configured: false };
       if (cmd === 'get_mcp_config_preview') return '';
       if (cmd === 'save_note') return snapshot;
       if (cmd === 'save_settings') {
@@ -828,7 +815,6 @@ describe('Regression fixes for #25-#31', () => {
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}
@@ -900,7 +886,6 @@ describe('Regression fixes for #25-#31', () => {
         onSaveFolder={onSaveFolder}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
-        onSaveToNotion={vi.fn()}
         onSummarize={vi.fn()}
         onDraftFollowup={vi.fn()}
         onRunRecipe={vi.fn()}

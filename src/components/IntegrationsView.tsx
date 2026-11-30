@@ -4,12 +4,10 @@ import {
   AppSettings,
   Folder,
   IntegrationAdapterInfo,
-  NotionTarget,
   SecretStatus,
 } from '../types';
 import { isAndroidRuntime } from '../lib/platform';
 import { t } from '../i18n';
-import { NotionSetupSection } from './NotionSetupSection';
 
 interface IntegrationsViewProps {
   settings: AppSettings;
@@ -19,15 +17,6 @@ interface IntegrationsViewProps {
   folders?: Folder[];
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onSetSecret: (key: string, value: string) => Promise<void>;
-  onNotionSearchTargets: (query: string) => Promise<NotionTarget[]>;
-  onNotionOAuthUrl: (clientId: string, redirectUri: string) => Promise<string>;
-  onNotionExchangeCode: (
-    clientId: string,
-    clientSecret: string,
-    code: string,
-    redirectUri: string
-  ) => Promise<string>;
-  onNotionPullNotes?: () => Promise<void>;
 }
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
@@ -37,10 +26,6 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   folders = [],
   onSaveSettings,
   onSetSecret,
-  onNotionSearchTargets,
-  onNotionOAuthUrl,
-  onNotionExchangeCode,
-  onNotionPullNotes,
 }) => {
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<string | null>(null);
@@ -74,20 +59,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
         </div>
       )}
 
-      {/* Notion Primary Integration Card */}
-      <NotionSetupSection
-        settings={settings}
-        secretStatus={secretStatus}
-        onSaveSettings={onSaveSettings}
-        onSetSecret={onSetSecret}
-        onNotionSearchTargets={onNotionSearchTargets}
-        onNotionOAuthUrl={onNotionOAuthUrl}
-        onNotionExchangeCode={onNotionExchangeCode}
-        onNotionPullNotes={onNotionPullNotes}
-        onNotice={flash}
-      />
-
-      {/* Secondary: Webhook & MCP */}
+      {/* Webhook & MCP */}
       <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <h2 className="section-title">{t('Webhook / MCP 連携')}</h2>
         <div className="integration-secret-row" style={{ display: 'flex', gap: '8px' }}>

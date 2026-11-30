@@ -50,16 +50,9 @@ const TEST_SETTINGS: AppSettings = {
   opt_out_model_training: true,
   org_opt_out_model_training: true,
   copy_format: 'markdown',
-  notion_target_id: '',
-  notion_target_type: 'database',
-  notion_target_name: '',
-  notion_mapping: {
-    title_prop: 'Name',
-    date_prop: 'Date',
-    participants_prop: 'Participants',
-    summary_prop: 'Summary',
-    actions_prop: 'Action Items',
-  },
+  sync_provider: 'none',
+  sync_values: {},
+  cloud_only_mode: false,
   whisper_cli_path: '',
   parakeet_cli_path: '',
   slack_webhook_configured: false,
@@ -67,7 +60,6 @@ const TEST_SETTINGS: AppSettings = {
   mcp_enabled: false,
   mcp_scope: 'workspace',
   active_template_id: 'standard',
-  notion_viewer_mode: false,
   enable_gpu_asr: true,
   summary_presets: DEFAULT_SUMMARY_PRESETS,
   preferred_mic_device_id: null,
@@ -195,7 +187,6 @@ describe('#111: responsive breakpoints & .note-tablist selector alignment', () =
             onUpdateNote={vi.fn()}
             onCopyText={vi.fn()}
             onPastePrepare={vi.fn()}
-            onSaveToNotion={vi.fn()}
             onSummarize={vi.fn()}
             onDraftFollowup={vi.fn()}
             onRunRecipe={vi.fn()}
@@ -440,7 +431,6 @@ describe('#121: dismiss note popovers via backdrop, Escape, outside click, and c
           onUpdateNote={vi.fn()}
           onCopyText={vi.fn().mockResolvedValue(undefined)}
           onPastePrepare={vi.fn().mockResolvedValue(undefined)}
-          onSaveToNotion={vi.fn().mockResolvedValue(undefined)}
           onSummarize={vi.fn().mockResolvedValue(undefined)}
           onDraftFollowup={vi.fn().mockResolvedValue('')}
           onRunRecipe={vi.fn().mockResolvedValue('')}
@@ -536,7 +526,7 @@ describe('#115: narrow portrait home search and integration secret rows', () => 
     );
   });
 
-  it('wraps Notion token and integration credential rows on mobile', () => {
+  it('wraps integration credential rows on mobile', () => {
     setMobileViewport(true);
     const { container } = render(
       <div className="app-shell mobile">
@@ -548,14 +538,11 @@ describe('#115: narrow portrait home search and integration secret rows', () => 
           folders={folders}
           onSaveSettings={vi.fn().mockResolvedValue(undefined)}
           onSetSecret={vi.fn().mockResolvedValue(undefined)}
-          onNotionSearchTargets={vi.fn().mockResolvedValue([])}
-          onNotionOAuthUrl={vi.fn().mockResolvedValue('')}
-          onNotionExchangeCode={vi.fn().mockResolvedValue('')}
         />
       </div>
     );
 
-    expect(container.querySelectorAll('.integration-secret-row').length).toBeGreaterThanOrEqual(3);
+    expect(container.querySelectorAll('.integration-secret-row').length).toBeGreaterThanOrEqual(2);
     expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.integration-secret-row\s*\{[\s\S]*flex-wrap:\s*wrap/);
     expect(mobileCss).toMatch(
       /\.app-shell\.mobile\s+\.integration-secret-row\s+\.input\s*\{[\s\S]*flex:\s*1 1 220px/
@@ -638,7 +625,6 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
           onUpdateNote={vi.fn()}
           onCopyText={vi.fn().mockResolvedValue(undefined)}
           onPastePrepare={vi.fn().mockResolvedValue(undefined)}
-          onSaveToNotion={vi.fn().mockResolvedValue(undefined)}
           onSummarize={vi.fn().mockResolvedValue(undefined)}
           onDraftFollowup={vi.fn().mockResolvedValue('')}
           onRunRecipe={vi.fn().mockResolvedValue('')}
