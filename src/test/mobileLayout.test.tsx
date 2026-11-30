@@ -394,3 +394,23 @@ describe('#123: separate mobile settings header and close button from tab bar', 
     expect(document.querySelector('.settings-close-btn')).not.toBeNull();
   });
 });
+
+describe('#114: note detail portrait reading area, dvh & drawer safe-area', () => {
+  it('removes dead bottom padding from .app-shell.mobile .note-main and uses 100dvh on .app-shell', () => {
+    const mobileNoteMain = mobileCss.match(/\.app-shell\.mobile\s+\.note-main\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(mobileNoteMain).not.toContain('64px');
+    expect(mobileNoteMain).not.toContain('--sp-8');
+
+    const appShellBlock = baseCss.match(/\.app-shell\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(appShellBlock).toContain('height: 100dvh');
+  });
+
+  it('keeps meta pills single-row scrollable on mobile and applies safe-area insets to .note-sidebar drawer', () => {
+    const metaPillsBlock = mobileCss.match(/\.app-shell\.mobile\s+\.note-meta-pills\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(metaPillsBlock).toContain('flex-wrap: nowrap');
+    expect(metaPillsBlock).toContain('overflow-x: auto');
+
+    expect(noteScreenCss).toMatch(/\.note-sidebar\s*\{[\s\S]*env\(safe-area-inset-top[\s\S]*env\(safe-area-inset-bottom/);
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.note-sidebar\s*\{[\s\S]*env\(safe-area-inset-top[\s\S]*env\(safe-area-inset-bottom/);
+  });
+});

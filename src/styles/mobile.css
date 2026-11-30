@@ -326,7 +326,18 @@ html.android-runtime .main-area {
 
 /* Note Editor & Space view — 縦画面向けに余白・ツールバー・ポップオーバー・チャットを調整 */
 .app-shell.mobile .note-main {
-  padding: var(--sp-3) var(--sp-3) calc(var(--sp-8) + 64px);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2);
+}
+
+.app-shell.mobile .note-mobile-bar {
+  margin-bottom: var(--sp-1);
+}
+
+.app-shell.mobile .note-sidebar {
+  top: 0;
+  bottom: var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px)));
+  padding-top: calc(16px + env(safe-area-inset-top, 0px));
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
 }
 
 .app-shell.mobile .note-space-container {
@@ -334,9 +345,10 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-toolbar {
+  margin-top: var(--sp-1);
   flex-direction: column;
   align-items: stretch;
-  gap: 8px;
+  gap: var(--sp-1);
   height: auto;
 }
 
@@ -385,12 +397,57 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-title-input {
-  font-size: 20px;
-  line-height: 1.35;
+  font-size: 18px;
+  line-height: 1.3;
 }
 
 .app-shell.mobile .note-meta-pills {
-  flex-wrap: wrap;
+  margin-top: var(--sp-1);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  gap: var(--sp-1);
+  padding-bottom: 2px;
+}
+
+.app-shell.mobile .note-meta-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.app-shell.mobile .note-meta-pills > * {
+  flex-shrink: 0;
+}
+
+.app-shell.mobile .note-body-area {
+  margin-top: var(--sp-1);
+}
+
+.app-shell.mobile .note-body-scroll {
+  padding: var(--sp-1) var(--sp-2) var(--sp-3);
+}
+
+.app-shell.mobile .note-empty-state {
+  min-height: 120px;
+  padding-top: 0;
+}
+
+.app-shell.mobile .note-composer-wrap {
+  padding-top: var(--sp-1);
+}
+
+.app-shell.mobile .note-chat-popup {
+  max-height: min(320px, 45dvh);
+}
+
+.app-shell.mobile .note-consent-note {
+  margin-top: 2px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
 }
 
 .app-shell.mobile .note-popover,
@@ -424,8 +481,10 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .note-composer-box {
-  width: calc(100vw - 24px);
-  max-width: calc(100vw - 24px);
+  width: 100%;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 4px 8px 4px 14px;
   max-height: calc(100dvh - 140px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
 }
 
