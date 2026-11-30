@@ -1447,6 +1447,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </section>
 
+            {android && (
+              <section className="settings-section">
+                <div>
+                  <h3 className="settings-section-heading">{t('録音中の通知')}</h3>
+                  <p className="text-muted" style={{ margin: '4px 0 0' }}>
+                    {t('録音中は文字起こしを通知バーに常時表示します。')}
+                  </p>
+                </div>
+                <div className="settings-group-card">
+                  <div className="settings-row">
+                    <label htmlFor="pref-lockscreen-transcript" className="settings-row-label" style={{ cursor: 'pointer' }}>
+                      <span className="settings-row-title">
+                        {t('ロック画面に文字起こし内容を表示')}
+                      </span>
+                      <span className="text-muted">
+                        {t('OFF のときはロック画面に「録音中」だけを表示します（既定 OFF）。')}
+                      </span>
+                    </label>
+                    <div className="settings-row-control">
+                      <input
+                        id="pref-lockscreen-transcript"
+                        type="checkbox"
+                        checked={Boolean(settings.show_transcript_on_lock_screen)}
+                        onChange={(e) => update({ show_transcript_on_lock_screen: e.target.checked })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
             {!android && (
               <section className="settings-section">
                 <div>

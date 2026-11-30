@@ -294,6 +294,8 @@ pub struct AppSettings {
     pub calendar_reminder_enabled: bool,
     #[serde(default)]
     pub preferred_mic_device_id: Option<String>,
+    #[serde(default)]
+    pub show_transcript_on_lock_screen: bool,
 }
 
 fn default_true() -> bool {
@@ -422,6 +424,7 @@ impl Default for AppSettings {
             auto_share_slack_folder_ids: Vec::new(),
             calendar_reminder_enabled: false,
             preferred_mic_device_id: None,
+            show_transcript_on_lock_screen: false,
         }
     }
 }
@@ -459,6 +462,18 @@ mod tests {
         value.as_object_mut().unwrap().remove("notion_viewer_mode");
         let settings: AppSettings = serde_json::from_value(value).unwrap();
         assert!(settings.notion_viewer_mode);
+    }
+
+    #[test]
+    fn show_transcript_on_lock_screen_defaults_to_false() {
+        assert!(!AppSettings::default().show_transcript_on_lock_screen);
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("show_transcript_on_lock_screen");
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(!settings.show_transcript_on_lock_screen);
     }
 }
 

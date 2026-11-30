@@ -197,6 +197,8 @@ export interface AppSettings {
   auto_share_slack_folder_ids?: string[];
   calendar_reminder_enabled?: boolean;
   preferred_mic_device_id?: string | null;
+  /** Android: 録音中の常時通知にロック画面でも文字起こし内容を表示する（既定 OFF）。 */
+  show_transcript_on_lock_screen?: boolean;
 }
 
 export interface GpuCapabilities {
