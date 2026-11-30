@@ -69,7 +69,7 @@ AI プロバイダーの設定前でもカスタムプロンプトを事前保�
 | **macOS** | Apple Silicon（arm64） / Intel（x64） | CoreAudio（マイク／仮想デバイス経由システム音声／両方） | DMG / App バンドル配布 |
 | **Linux** | x64 | マイク（ALSA / PulseAudio / PipeWire）、列挙できるモニター入力経由のシステム音声 | AppImage / deb / rpm 配布 |
 | **Linux** | x86（32bit） | マイク（ALSA / PulseAudio / PipeWire）、列挙できるモニター入力経由のシステム音声 | AppImage 配布（i386版 GTK3 / WebKitGTK 4.1 が必要） |
-| **Android** | arm64 / armv7 / x86_64（universal APK） | マイク（AAudio） | APK 配布。縦画面はモバイルUI、横画面はデスクトップUI |
+| **Android** | arm64-v8a / armeabi-v7a（universal APK） | マイク（AAudio） | APK 配布。縦画面はモバイルUI、横画面はデスクトップUI |
 
 ---
 
@@ -82,7 +82,7 @@ AI プロバイダーの設定前でもカスタムプロンプトを事前保�
 
 ### Android 版の使い方
 
-1. Releases から `Notelet_<VERSION>_android.apk` をダウンロードし、端末にインストールします（提供元不明のアプリのインストール許可が必要です）。
+1. Releases から `Notelet_<VERSION>_android.apk` をダウンロードし、端末にインストールします（提供元不明のアプリのインストール許可が必要です）。APK に含まれるネイティブライブラリは arm64-v8a / armeabi-v7a のみで、x86 / x86_64（エミュレータ向け）は含みません。
 2. 初回起動時にマイク権限を求められるので許可します。Android ではマイク録音のみに対応し、システム音声の録音はできません。
 3. 縦画面ではモバイルUI（下部タブ＋録音ボタン）に切り替わり、横画面では従来のデスクトップUIで動作します。
 4. ローカル実行の文字起こしエンジン（whisper.cpp など）は Android では利用できません。設定 → 音声認識で「クラウド API」を選び、API キーを登録してください。
@@ -279,8 +279,8 @@ npm run tauri dev
 # リリース用インストーラー / パッケージのビルド
 npm run tauri build
 
-# Android APK のビルド（要 Android SDK / NDK / JDK 17+）
-npx tauri android build --apk
+# Android APK のビルド（arm64-v8a / armeabi-v7a 向け、要 Android SDK / NDK / JDK 17+）
+npx tauri android build --apk --target aarch64 --target armv7
 ```
 
 ### MCP サーバー単体動作確認

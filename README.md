@@ -69,7 +69,7 @@ You can save custom prompts before configuring an AI provider, and freely create
 | **macOS** | Apple Silicon (arm64) / Intel (x64) | CoreAudio (microphone / system audio via a virtual device / both) | DMG / app bundle distribution |
 | **Linux** | x64 | Microphone (ALSA / PulseAudio / PipeWire), system audio via enumerable monitor inputs | AppImage / deb / rpm distribution |
 | **Linux** | x86 (32-bit) | Microphone (ALSA / PulseAudio / PipeWire), system audio via enumerable monitor inputs | AppImage distribution (requires i386 GTK3 / WebKitGTK 4.1) |
-| **Android** | arm64 / armv7 / x86_64 (universal APK) | Microphone (AAudio) | APK distribution. Portrait uses the mobile UI, landscape uses the desktop UI |
+| **Android** | arm64-v8a / armeabi-v7a (universal APK) | Microphone (AAudio) | APK distribution. Portrait uses the mobile UI, landscape uses the desktop UI |
 
 ---
 
@@ -82,7 +82,7 @@ You can save custom prompts before configuring an AI provider, and freely create
 
 ### Using the Android build
 
-1. Download `Notelet_<VERSION>_android.apk` from Releases and install it on your device (you must allow installing apps from unknown sources).
+1. Download `Notelet_<VERSION>_android.apk` from Releases and install it on your device (you must allow installing apps from unknown sources). The APK contains only arm64-v8a / armeabi-v7a native libraries; x86 / x86_64 (emulator) ABIs are not included.
 2. Grant the microphone permission requested on first launch. Android supports microphone recording only; system audio cannot be recorded.
 3. In portrait orientation the app switches to a mobile UI (bottom tabs plus a record button); in landscape it runs the familiar desktop UI.
 4. Locally executed transcription engines (such as whisper.cpp) are not available on Android. Go to Settings → Speech Recognition, choose "Cloud API", and register an API key.
@@ -279,8 +279,8 @@ npm run tauri dev
 # Build release installers / packages
 npm run tauri build
 
-# Build the Android APK (requires Android SDK / NDK / JDK 17+)
-npx tauri android build --apk
+# Build the Android APK for arm64-v8a / armeabi-v7a (requires Android SDK / NDK / JDK 17+)
+npx tauri android build --apk --target aarch64 --target armv7
 ```
 
 ### Verifying the MCP server on its own
