@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -106,30 +107,58 @@ pub struct ActionItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NotionRemoteRecordingInfo {
+pub struct RemoteRecordingInfo {
     pub device_id: String,
     pub device_name: String,
+    #[serde(default)]
+    pub note_id: String,
     pub heartbeat_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NotionSyncState {
-    pub page_id: Option<String>,
-    pub page_url: Option<String>,
-    pub database_id: Option<String>,
-    pub last_synced_at: Option<String>,
-    pub status: String, // "not_synced" | "syncing" | "synced" | "failed"
-    pub last_error: Option<String>,
-    /// 最後に Notion へ正常保存したときの内容フィンガープリント。
-    /// 変更が無いノートを再同期しないために使う。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SyncState {
+    #[serde(default = "default_sync_status")]
+    pub status: String, // "local" | "pending" | "synced" | "failed"
     #[serde(default)]
-    pub last_synced_fingerprint: Option<String>,
-    /// 連続失敗回数。指数バックオフの計算に使う。
+    pub last_synced_at: Option<String>,
+    #[serde(default, alias = "last_error")]
+    pub error: Option<String>,
     #[serde(default)]
     pub retry_count: u32,
-    /// 次に自動再試行してよい時刻（RFC3339）。
     #[serde(default)]
     pub next_retry_at: Option<String>,
+}
+
+fn default_sync_status() -> String {
+    "local".to_string()
+}
+
+fn normalize_sync_status(raw: &str) -> String {
+    match raw.trim() {
+        "" => "local".to_string(),
+        "not_synced" | "syncing" => "pending".to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl SyncState {
+    pub fn normalize_legacy_fields(&mut self) {
+        self.status = normalize_sync_status(&self.status);
+    }
+}
+
+fn deserialize_storage_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(if raw == "cloud_only" {
+        "cloud_only".to_string()
+    } else if raw.trim().is_empty() {
+        "local".to_string()
+    } else {
+        raw
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,18 +189,36 @@ pub struct Note {
     pub asr_provider_label: String,
     pub language: String,
     pub diarization_supported: bool,
-    pub notion_sync: NotionSyncState,
+    #[serde(default, alias = "notion_sync")]
+    pub sync: SyncState,
     pub audio_path: Option<String>,
     pub audio_encrypted: bool,
-    #[serde(default = "default_storage_mode")]
-    pub storage_mode: String, // "local" | "notion_only"
+    #[serde(default = "default_storage_mode", deserialize_with = "deserialize_storage_mode")]
+    pub storage_mode: String, // "local" | "cloud_only"
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub summary_history: Vec<SummaryRevision>,
-    /// 他デバイスでの録音状態（Notion から Pull した表示用メタデータ）。
+    /// 他デバイスでの録音状態（クラウド presence から反映）。
+    #[serde(default, alias = "notion_remote_recording")]
+    pub remote_recording: Option<RemoteRecordingInfo>,
+    /// Notion 取り込み元ページ ID（重複防止）。
     #[serde(default)]
-    pub notion_remote_recording: Option<NotionRemoteRecordingInfo>,
+    pub imported_notion_page_id: Option<String>,
+}
+
+impl Note {
+    pub fn normalize_legacy_fields(&mut self) {
+        self.sync.normalize_legacy_fields();
+        if self.storage_mode == "cloud_only" {
+            self.storage_mode = "cloud_only".to_string();
+        }
+        if let Some(ref mut rr) = self.remote_recording {
+            if rr.note_id.trim().is_empty() {
+                rr.note_id = self.id.clone();
+            }
+        }
+    }
 }
 
 fn default_storage_mode() -> String {
@@ -214,27 +261,6 @@ pub struct CalendarEventMock {
     pub provider: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotionPropertyMapping {
-    pub title_prop: String,
-    pub date_prop: String,
-    pub participants_prop: String,
-    pub summary_prop: String,
-    pub actions_prop: String,
-}
-
-impl Default for NotionPropertyMapping {
-    fn default() -> Self {
-        Self {
-            title_prop: "Name".to_string(),
-            date_prop: "Date".to_string(),
-            participants_prop: "Participants".to_string(),
-            summary_prop: "Summary".to_string(),
-            actions_prop: "Action Items".to_string(),
-        }
-    }
-}
-
 fn default_ui_language() -> String {
     "en".to_string()
 }
@@ -262,10 +288,12 @@ pub struct AppSettings {
     pub opt_out_model_training: bool,
     pub org_opt_out_model_training: bool,
     pub copy_format: String, // "markdown" | "plain"
-    pub notion_target_id: String,
-    pub notion_target_type: String, // "database" | "page"
-    pub notion_target_name: String,
-    pub notion_mapping: NotionPropertyMapping,
+    #[serde(default = "default_sync_provider")]
+    pub sync_provider: String,
+    #[serde(default)]
+    pub sync_values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cloud_only_mode: bool,
     pub whisper_cli_path: String,
     pub parakeet_cli_path: String,
     pub slack_webhook_configured: bool,
@@ -314,8 +342,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub silence_skip_enabled: bool,
     #[serde(default = "default_true")]
-    pub notion_viewer_mode: bool,
-    #[serde(default = "default_true")]
     pub enable_gpu_asr: bool,
     #[serde(default = "default_summary_presets")]
     pub summary_presets: Vec<SummaryPreset>,
@@ -338,6 +364,10 @@ pub struct AppSettings {
     /// このインストールを識別する UUID（デバイス間の録音状態共有に使用）。
     #[serde(default)]
     pub device_id: Option<String>,
+}
+
+fn default_sync_provider() -> String {
+    "none".to_string()
 }
 
 fn default_true() -> bool {
@@ -429,10 +459,9 @@ impl Default for AppSettings {
             opt_out_model_training: true,
             org_opt_out_model_training: true,
             copy_format: "markdown".to_string(),
-            notion_target_id: String::new(),
-            notion_target_type: "database".to_string(),
-            notion_target_name: String::new(),
-            notion_mapping: NotionPropertyMapping::default(),
+            sync_provider: default_sync_provider(),
+            sync_values: BTreeMap::new(),
+            cloud_only_mode: false,
             whisper_cli_path: String::new(),
             parakeet_cli_path: String::new(),
             slack_webhook_configured: false,
@@ -460,7 +489,6 @@ impl Default for AppSettings {
             jira_project_key: String::new(),
             enable_local_diarization: false,
             silence_skip_enabled: false,
-            notion_viewer_mode: true,
             enable_gpu_asr: true,
             summary_presets: default_summary_presets(),
             theme: default_theme(),
@@ -503,12 +531,10 @@ mod tests {
     }
 
     #[test]
-    fn notion_viewer_mode_defaults_to_enabled() {
-        assert!(AppSettings::default().notion_viewer_mode);
-        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
-        value.as_object_mut().unwrap().remove("notion_viewer_mode");
-        let settings: AppSettings = serde_json::from_value(value).unwrap();
-        assert!(settings.notion_viewer_mode);
+    fn sync_settings_defaults_to_local_only() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.sync_provider, "none");
+        assert!(!settings.cloud_only_mode);
     }
 
     #[test]

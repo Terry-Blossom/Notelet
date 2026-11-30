@@ -528,7 +528,21 @@ fn load_snapshot_from_conn(conn: &Connection) -> AppDataSnapshot {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
             let mut notes: Vec<Note> = rows
                 .filter_map(Result::ok)
-                .filter_map(|raw| serde_json::from_str::<Note>(&raw).ok())
+                .filter_map(|raw| {
+                    let mut note: Note = serde_json::from_str(&raw).ok()?;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if note.imported_notion_page_id.is_none() {
+                            note.imported_notion_page_id = v
+                                .get("notion_sync")
+                                .or_else(|| v.get("sync"))
+                                .and_then(|s| s.get("page_id"))
+                                .and_then(|p| p.as_str())
+                                .map(str::to_string);
+                        }
+                    }
+                    note.normalize_legacy_fields();
+                    Some(note)
+                })
                 .collect();
             notes.sort_by(|a, b| {
                 b.created_at
@@ -824,15 +838,13 @@ fn note_persistence_version(note: &Note) -> String {
     serde_json::json!([
         note.updated_at,
         note.storage_mode,
-        note.notion_sync.status,
-        note.notion_sync.page_id,
-        note.notion_sync.page_url,
-        note.notion_sync.database_id,
-        note.notion_sync.last_synced_at,
-        note.notion_sync.last_error,
-        note.notion_sync.last_synced_fingerprint,
-        note.notion_sync.retry_count,
-        note.notion_sync.next_retry_at,
+        note.sync.status,
+        note.sync.last_synced_at,
+        note.sync.error,
+        note.sync.retry_count,
+        note.sync.next_retry_at,
+        note.remote_recording,
+        note.imported_notion_page_id,
     ])
     .to_string()
 }
@@ -1202,7 +1214,7 @@ pub fn delete_note(snapshot: &mut AppDataSnapshot, note_id: &str) -> bool {
         if let Some(ref p) = n.audio_path {
             remove_file_if_exists(p);
         }
-        notion_page_id = n.notion_sync.page_id.clone();
+        notion_page_id = n.imported_notion_page_id.clone();
     }
     snapshot.notes.retain(|n| n.id != note_id);
     if snapshot.notes.len() < before {
@@ -1581,21 +1593,14 @@ mod migration_tests {
             asr_provider_label: String::new(),
             language: "ja".to_string(),
             diarization_supported: false,
-            notion_sync: crate::models::NotionSyncState {
-                page_id: None,
-                page_url: None,
-                database_id: None,
-                last_synced_at: None,
-                status: "not_synced".to_string(),
-                last_error: None,
-                ..Default::default()
-            },
+            sync: crate::models::SyncState::default(),
             audio_path: None,
             audio_encrypted: false,
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
-            notion_remote_recording: None,
+            remote_recording: None,
+            imported_notion_page_id: None,
         }
     }
 
@@ -1708,7 +1713,7 @@ mod migration_tests {
     }
 
     #[test]
-    fn notion_sync_state_changes_are_queued_without_updated_at_change() {
+    fn sync_state_changes_are_queued_without_updated_at_change() {
         let mut note = sample_note("a", "A", "2026-01-01T00:00:00Z");
         let original = note_persistence_version(&note);
         let mut last = std::collections::HashMap::new();
@@ -1726,11 +1731,10 @@ mod migration_tests {
         assert!(!delta.changed.contains_key("a"));
 
         // updated_at を変えずに同期成功状態だけを更新する。
-        note.notion_sync.page_id = Some("page-1".to_string());
-        note.notion_sync.last_synced_at = Some("2026-01-01T00:05:00Z".to_string());
-        note.notion_sync.status = "synced".to_string();
-        note.notion_sync.last_synced_fingerprint = Some("fingerprint-1".to_string());
-        note.storage_mode = "notion_only".to_string();
+        note.imported_notion_page_id = Some("page-1".to_string());
+        note.sync.last_synced_at = Some("2026-01-01T00:05:00Z".to_string());
+        note.sync.status = "synced".to_string();
+        note.storage_mode = "cloud_only".to_string();
 
         let mut delta = PendingDelta::default();
         queue_snapshot_delta(
@@ -1743,9 +1747,9 @@ mod migration_tests {
         );
 
         let queued = delta.changed.get("a").expect("synced note must be journaled");
-        assert_eq!(queued.notion_sync.status, "synced");
-        assert_eq!(queued.notion_sync.page_id.as_deref(), Some("page-1"));
-        assert_eq!(queued.storage_mode, "notion_only");
+        assert_eq!(queued.sync.status, "synced");
+        assert_eq!(queued.imported_notion_page_id.as_deref(), Some("page-1"));
+        assert_eq!(queued.storage_mode, "cloud_only");
     }
 
     #[test]
