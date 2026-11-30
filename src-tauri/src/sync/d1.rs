@@ -1,0 +1,782 @@
+use super::{
+    normalize_utc_timestamp, redact_secret, BoxFuture, PresenceInfo, ProviderField, ProviderInfo,
+    RemoteNote, SyncProvider,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const PROVIDER_ID: &str = "d1";
+pub const DEFAULT_D1_API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+pub fn provider_info() -> ProviderInfo {
+    ProviderInfo {
+        id: PROVIDER_ID.to_string(),
+        name: "Cloudflare D1".to_string(),
+        fields: vec![
+            ProviderField {
+                key: "account_id".to_string(),
+                label_key: "sync.d1.accountId".to_string(),
+                kind: "text".to_string(),
+                required: true,
+            },
+            ProviderField {
+                key: "database_id".to_string(),
+                label_key: "sync.d1.databaseId".to_string(),
+                kind: "text".to_string(),
+                required: true,
+            },
+            ProviderField {
+                key: "api_token".to_string(),
+                label_key: "sync.d1.apiToken".to_string(),
+                kind: "secret".to_string(),
+                required: true,
+            },
+        ],
+    }
+}
+
+pub trait D1Transport: Send + Sync {
+    fn query<'a>(
+        &'a self,
+        sql: &'a str,
+        params: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Value, String>>;
+}
+
+fn is_safe_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn build_http_client(base_url: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub struct HttpD1Transport {
+    client: reqwest::Client,
+    endpoint: String,
+    api_token: String,
+}
+
+impl HttpD1Transport {
+    pub fn new(
+        base_url: &str,
+        account_id: &str,
+        database_id: &str,
+        api_token: &str,
+    ) -> Result<Self, String> {
+        let acct = account_id.trim();
+        let db = database_id.trim();
+        let token = api_token.trim();
+        if !is_safe_identifier(acct) {
+            return Err("Cloudflare Account ID が未入力または不正です。".to_string());
+        }
+        if !is_safe_identifier(db) {
+            return Err("Cloudflare D1 Database ID が未入力または不正です。".to_string());
+        }
+        if token.is_empty() {
+            return Err("Cloudflare API Token が未設定です。".to_string());
+        }
+        let base = base_url.trim_end_matches('/');
+        let endpoint = format!("{base}/accounts/{acct}/d1/database/{db}/query");
+        Ok(Self {
+            client: build_http_client(base),
+            endpoint,
+            api_token: token.to_string(),
+        })
+    }
+}
+
+impl D1Transport for HttpD1Transport {
+    fn query<'a>(
+        &'a self,
+        sql: &'a str,
+        params: Vec<Value>,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        let sql_owned = sql.to_string();
+        Box::pin(async move {
+            let body = json!({
+                "sql": sql_owned,
+                "params": params,
+            });
+            let resp = self
+                .client
+                .post(&self.endpoint)
+                .bearer_auth(&self.api_token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| {
+                    redact_secret(&format!("Cloudflare D1 通信エラー: {e}"), &self.api_token)
+                })?;
+
+            let status = resp.status();
+            let raw_body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let msg = extract_d1_error_message(&raw_body)
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                return Err(redact_secret(
+                    &format!("Cloudflare D1 エラー ({status}): {msg}"),
+                    &self.api_token,
+                ));
+            }
+            let parsed: Value = serde_json::from_str(&raw_body).map_err(|e| {
+                redact_secret(
+                    &format!("Cloudflare D1 応答の解析に失敗しました: {e}"),
+                    &self.api_token,
+                )
+            })?;
+            validate_d1_envelope(&parsed)
+                .map_err(|e| redact_secret(&e, &self.api_token))?;
+            Ok(parsed)
+        })
+    }
+}
+
+fn extract_d1_error_message(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let errors = v.get("errors")?.as_array()?;
+    let msgs: Vec<String> = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(|m| m.as_str()).map(str::to_string))
+        .collect();
+    if msgs.is_empty() {
+        None
+    } else {
+        Some(msgs.join("; "))
+    }
+}
+
+fn validate_d1_envelope(v: &Value) -> Result<(), String> {
+    if v.get("success").and_then(|b| b.as_bool()) != Some(true) {
+        let msgs: Vec<String> = v
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("message").and_then(|m| m.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let detail = if msgs.is_empty() {
+            "Cloudflare D1 がエラーを返しました。".to_string()
+        } else {
+            msgs.join("; ")
+        };
+        return Err(format!("Cloudflare D1 クエリ失敗: {detail}"));
+    }
+    if let Some(results) = v.get("result").and_then(|r| r.as_array()) {
+        for item in results {
+            if item.get("success").and_then(|b| b.as_bool()) == Some(false) {
+                return Err("Cloudflare D1 クエリの実行に失敗しました。".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_rows(envelope: &Value) -> Vec<Value> {
+    envelope
+        .get("result")
+        .and_then(|r| r.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("results"))
+        .and_then(|rows| rows.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn row_to_remote_note(row: &Value) -> Option<RemoteNote> {
+    let id = row.get("id")?.as_str()?.to_string();
+    let updated_at = row.get("updated_at")?.as_str()?.to_string();
+    let deleted = match row.get("deleted") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    };
+    let device_id = row
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let payload = match row.get("payload") {
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+        Some(other) => other.clone(),
+        None => json!({}),
+    };
+    Some(RemoteNote {
+        id,
+        updated_at,
+        deleted,
+        device_id,
+        payload,
+    })
+}
+
+fn row_to_presence(row: &Value) -> Option<PresenceInfo> {
+    Some(PresenceInfo {
+        note_id: row.get("note_id")?.as_str()?.to_string(),
+        device_id: row.get("device_id")?.as_str()?.to_string(),
+        device_name: row
+            .get("device_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        heartbeat_at: row.get("heartbeat_at")?.as_str()?.to_string(),
+    })
+}
+
+pub struct D1Provider {
+    transport: Arc<dyn D1Transport>,
+}
+
+impl D1Provider {
+    pub fn from_config(
+        values: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        Self::from_config_with_base_url(DEFAULT_D1_API_BASE, values, secrets)
+    }
+
+    pub fn from_config_with_base_url(
+        base_url: &str,
+        values: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let account_id = values.get("account_id").map(String::as_str).unwrap_or("");
+        let database_id = values.get("database_id").map(String::as_str).unwrap_or("");
+        let api_token = secrets.get("api_token").map(String::as_str).unwrap_or("");
+        let transport = HttpD1Transport::new(base_url, account_id, database_id, api_token)?;
+        Ok(Self {
+            transport: Arc::new(transport),
+        })
+    }
+
+    pub fn with_transport(transport: Arc<dyn D1Transport>) -> Self {
+        Self { transport }
+    }
+}
+
+impl SyncProvider for D1Provider {
+    fn info(&self) -> ProviderInfo {
+        provider_info()
+    }
+
+    fn ensure_schema(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let statements = [
+                "CREATE TABLE IF NOT EXISTS notelet_notes (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, device_id TEXT, payload TEXT NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS idx_notelet_notes_updated_at ON notelet_notes (updated_at)",
+                "CREATE TABLE IF NOT EXISTS notelet_presence (note_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, device_name TEXT, heartbeat_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS notelet_meta (key TEXT PRIMARY KEY, value TEXT)",
+            ];
+            for sql in statements {
+                self.transport.query(sql, Vec::new()).await?;
+            }
+            self.transport
+                .query(
+                    "INSERT INTO notelet_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                    vec![json!("schema_version"), json!("1")],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn test_connection(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.transport.query("SELECT 1 AS ok", Vec::new()).await?;
+            Ok(())
+        })
+    }
+
+    fn push_notes<'a>(&'a self, notes: &'a [RemoteNote]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let sql = "INSERT INTO notelet_notes (id, updated_at, deleted, device_id, payload) \
+                       VALUES (?1, ?2, ?3, ?4, ?5) \
+                       ON CONFLICT(id) DO UPDATE SET \
+                           updated_at = excluded.updated_at, \
+                           deleted = excluded.deleted, \
+                           device_id = excluded.device_id, \
+                           payload = excluded.payload \
+                       WHERE excluded.updated_at > notelet_notes.updated_at";
+            for note in notes {
+                let updated_at = normalize_utc_timestamp(&note.updated_at);
+                let deleted_int: i64 = if note.deleted { 1 } else { 0 };
+                let payload_str = serde_json::to_string(&note.payload)
+                    .map_err(|e| format!("同期ペイロードのシリアライズに失敗: {e}"))?;
+                self.transport
+                    .query(
+                        sql,
+                        vec![
+                            json!(note.id),
+                            json!(updated_at),
+                            json!(deleted_int),
+                            json!(note.device_id),
+                            json!(payload_str),
+                        ],
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn pull_notes_since(
+        &self,
+        cursor: Option<String>,
+    ) -> BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
+        Box::pin(async move {
+            let resp = match cursor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                Some(raw_cursor) => {
+                    if let Some((ts, last_id)) = raw_cursor.split_once('|') {
+                        let norm_ts = normalize_utc_timestamp(ts);
+                        self.transport
+                            .query(
+                                "SELECT id, updated_at, deleted, device_id, payload \
+                                 FROM notelet_notes \
+                                 WHERE (updated_at > ?1) OR (updated_at = ?1 AND id > ?2) \
+                                 ORDER BY updated_at ASC, id ASC",
+                                vec![json!(norm_ts), json!(last_id)],
+                            )
+                            .await?
+                    } else {
+                        let norm_ts = normalize_utc_timestamp(raw_cursor);
+                        self.transport
+                            .query(
+                                "SELECT id, updated_at, deleted, device_id, payload \
+                                 FROM notelet_notes \
+                                 WHERE updated_at > ?1 \
+                                 ORDER BY updated_at ASC, id ASC",
+                                vec![json!(norm_ts)],
+                            )
+                            .await?
+                    }
+                }
+                None => {
+                    self.transport
+                        .query(
+                            "SELECT id, updated_at, deleted, device_id, payload \
+                             FROM notelet_notes \
+                             ORDER BY updated_at ASC, id ASC",
+                            Vec::new(),
+                        )
+                        .await?
+                }
+            };
+
+            let notes: Vec<RemoteNote> = extract_rows(&resp)
+                .iter()
+                .filter_map(row_to_remote_note)
+                .collect();
+            let new_cursor = notes
+                .last()
+                .map(|last| format!("{}|{}", last.updated_at, last.id))
+                .or(cursor);
+            Ok((notes, new_cursor))
+        })
+    }
+
+    fn fetch_note<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<RemoteNote>, String>> {
+        let note_id = id.to_string();
+        Box::pin(async move {
+            let resp = self
+                .transport
+                .query(
+                    "SELECT id, updated_at, deleted, device_id, payload \
+                     FROM notelet_notes WHERE id = ?1 LIMIT 1",
+                    vec![json!(note_id)],
+                )
+                .await?;
+            let row = extract_rows(&resp).into_iter().next();
+            Ok(row.as_ref().and_then(row_to_remote_note))
+        })
+    }
+
+    fn upsert_presence(&self, presence: PresenceInfo) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let hb = normalize_utc_timestamp(&presence.heartbeat_at);
+            self.transport
+                .query(
+                    "INSERT INTO notelet_presence (note_id, device_id, device_name, heartbeat_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(note_id) DO UPDATE SET \
+                         device_id = excluded.device_id, \
+                         device_name = excluded.device_name, \
+                         heartbeat_at = excluded.heartbeat_at",
+                    vec![
+                        json!(presence.note_id),
+                        json!(presence.device_id),
+                        json!(presence.device_name),
+                        json!(hb),
+                    ],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn clear_presence<'a>(
+        &'a self,
+        note_id: &'a str,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let nid = note_id.to_string();
+        let did = device_id.to_string();
+        Box::pin(async move {
+            self.transport
+                .query(
+                    "DELETE FROM notelet_presence WHERE note_id = ?1 AND device_id = ?2",
+                    vec![json!(nid), json!(did)],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn list_presence(&self) -> BoxFuture<'_, Result<Vec<PresenceInfo>, String>> {
+        Box::pin(async move {
+            let resp = self
+                .transport
+                .query(
+                    "SELECT note_id, device_id, device_name, heartbeat_at FROM notelet_presence",
+                    Vec::new(),
+                )
+                .await?;
+            let list = extract_rows(&resp)
+                .iter()
+                .filter_map(row_to_presence)
+                .collect();
+            Ok(list)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mock {
+    use super::*;
+    use rusqlite::types::Value as SqlValue;
+    use rusqlite::Connection;
+    use std::sync::Mutex;
+
+    /// インメモリ SQLite を使って Cloudflare D1 応答形式を返すテスト用モック。
+    pub(crate) struct SqliteMockD1Transport {
+        conn: Mutex<Connection>,
+    }
+
+    impl SqliteMockD1Transport {
+        pub(crate) fn new() -> Self {
+            Self {
+                conn: Mutex::new(Connection::open_in_memory().expect("in-memory sqlite")),
+            }
+        }
+    }
+
+    fn json_to_sql_value(v: &Value) -> SqlValue {
+        match v {
+            Value::Null => SqlValue::Null,
+            Value::Bool(b) => SqlValue::Integer(if *b { 1 } else { 0 }),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    SqlValue::Integer(i)
+                } else {
+                    SqlValue::Real(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            Value::String(s) => SqlValue::Text(s.clone()),
+            other => SqlValue::Text(other.to_string()),
+        }
+    }
+
+    fn sql_ref_to_json(v: rusqlite::types::ValueRef<'_>) -> Value {
+        match v {
+            rusqlite::types::ValueRef::Null => Value::Null,
+            rusqlite::types::ValueRef::Integer(i) => json!(i),
+            rusqlite::types::ValueRef::Real(f) => json!(f),
+            rusqlite::types::ValueRef::Text(bytes) => {
+                json!(String::from_utf8_lossy(bytes).to_string())
+            }
+            rusqlite::types::ValueRef::Blob(bytes) => json!(bytes),
+        }
+    }
+
+    impl D1Transport for SqliteMockD1Transport {
+        fn query<'a>(
+            &'a self,
+            sql: &'a str,
+            params: Vec<Value>,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            let sql_owned = sql.to_string();
+            Box::pin(async move {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let sql_params: Vec<SqlValue> = params.iter().map(json_to_sql_value).collect();
+                let mut stmt = conn
+                    .prepare(&sql_owned)
+                    .map_err(|e| format!("mock sqlite prepare failed: {e}"))?;
+                let col_count = stmt.column_count();
+                let mut results = Vec::new();
+                if col_count > 0 {
+                    let col_names: Vec<String> = (0..col_count)
+                        .map(|i| stmt.column_name(i).unwrap_or("").to_string())
+                        .collect();
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+                            let mut obj = serde_json::Map::new();
+                            for (idx, name) in col_names.iter().enumerate() {
+                                let val_ref = row.get_ref(idx)?;
+                                obj.insert(name.clone(), sql_ref_to_json(val_ref));
+                            }
+                            Ok(Value::Object(obj))
+                        })
+                        .map_err(|e| format!("mock sqlite query failed: {e}"))?;
+                    for row in rows {
+                        results.push(row.map_err(|e| format!("mock sqlite row error: {e}"))?);
+                    }
+                } else {
+                    stmt.execute(rusqlite::params_from_iter(sql_params.iter()))
+                        .map_err(|e| format!("mock sqlite exec failed: {e}"))?;
+                }
+                Ok(json!({
+                    "success": true,
+                    "result": [{
+                        "results": results,
+                        "success": true
+                    }]
+                }))
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock::SqliteMockD1Transport;
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn d1_mock_push_pull_lww_tombstone_and_presence() {
+        let transport = Arc::new(SqliteMockD1Transport::new());
+        let provider = D1Provider::with_transport(transport);
+
+        provider.ensure_schema().await.unwrap();
+        provider.test_connection().await.unwrap();
+
+        // Push initial note
+        let n1 = RemoteNote {
+            id: "note-1".to_string(),
+            updated_at: "2026-01-01T00:00:10.000Z".to_string(),
+            deleted: false,
+            device_id: "dev-a".to_string(),
+            payload: json!({ "id": "note-1", "title": "First" }),
+        };
+        provider.push_notes(&[n1]).await.unwrap();
+
+        // LWW: older update must NOT overwrite newer row
+        let older = RemoteNote {
+            id: "note-1".to_string(),
+            updated_at: "2026-01-01T00:00:05.000Z".to_string(),
+            deleted: false,
+            device_id: "dev-b".to_string(),
+            payload: json!({ "id": "note-1", "title": "Stale" }),
+        };
+        provider.push_notes(&[older]).await.unwrap();
+        let fetched = provider.fetch_note("note-1").await.unwrap().unwrap();
+        assert_eq!(fetched.payload["title"], "First");
+
+        // LWW: newer update DOES overwrite
+        let newer = RemoteNote {
+            id: "note-1".to_string(),
+            updated_at: "2026-01-01T00:00:20.000Z".to_string(),
+            deleted: false,
+            device_id: "dev-b".to_string(),
+            payload: json!({ "id": "note-1", "title": "Updated" }),
+        };
+        let n2 = RemoteNote {
+            id: "note-2".to_string(),
+            updated_at: "2026-01-01T00:00:20.000Z".to_string(),
+            deleted: false,
+            device_id: "dev-a".to_string(),
+            payload: json!({ "id": "note-2", "title": "Second" }),
+        };
+        provider.push_notes(&[newer, n2]).await.unwrap();
+
+        let (pulled_all, cursor1) = provider.pull_notes_since(None).await.unwrap();
+        assert_eq!(pulled_all.len(), 2);
+        assert_eq!(pulled_all[0].id, "note-1");
+        assert_eq!(pulled_all[0].payload["title"], "Updated");
+        assert_eq!(pulled_all[1].id, "note-2");
+        assert!(cursor1.is_some());
+
+        // Incremental pull with cursor1 returns nothing new
+        let (pulled_empty, cursor2) = provider.pull_notes_since(cursor1.clone()).await.unwrap();
+        assert!(pulled_empty.is_empty());
+        assert_eq!(cursor2, cursor1);
+
+        // Tombstone with newer timestamp overwrites note-2 and is pulled incrementally
+        let tombstone = RemoteNote {
+            id: "note-2".to_string(),
+            updated_at: "2026-01-01T00:00:30.000Z".to_string(),
+            deleted: true,
+            device_id: "dev-a".to_string(),
+            payload: json!({}),
+        };
+        provider.push_notes(&[tombstone]).await.unwrap();
+        let (pulled_tomb, _cursor3) = provider.pull_notes_since(cursor1).await.unwrap();
+        assert_eq!(pulled_tomb.len(), 1);
+        assert_eq!(pulled_tomb[0].id, "note-2");
+        assert!(pulled_tomb[0].deleted);
+
+        // Presence lifecycle
+        let p = PresenceInfo {
+            note_id: "note-1".to_string(),
+            device_id: "dev-a".to_string(),
+            device_name: "Laptop A".to_string(),
+            heartbeat_at: "2026-01-01T00:01:00.000Z".to_string(),
+        };
+        provider.upsert_presence(p.clone()).await.unwrap();
+        let presences = provider.list_presence().await.unwrap();
+        assert_eq!(presences, vec![p]);
+
+        // Clearing with wrong device_id leaves it intact
+        provider.clear_presence("note-1", "dev-other").await.unwrap();
+        assert_eq!(provider.list_presence().await.unwrap().len(), 1);
+
+        // Clearing with matching device_id removes it
+        provider.clear_presence("note-1", "dev-a").await.unwrap();
+        assert!(provider.list_presence().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d1_http_transport_sends_expected_request_shape_and_redacts_token() {
+        #[derive(Default)]
+        struct Captured {
+            method: String,
+            path: String,
+            auth_header: String,
+            body: String,
+            return_error: bool,
+        }
+
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap_server = Arc::clone(&captured);
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut content_length = 0usize;
+                        for line in header_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + content_length {
+                            let m = stream.read(&mut chunk).await.unwrap_or(0);
+                            if m == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..m]);
+                        }
+                        let body_bytes =
+                            &buf[header_end..header_end + content_length.min(buf.len() - header_end)];
+                        let first_line = header_str.lines().next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let auth_header = header_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("authorization") {
+                                    Some(v.trim().to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        let should_fail = {
+                            let mut g = cap_server.lock().unwrap();
+                            g.method = method;
+                            g.path = path;
+                            g.auth_header = auth_header;
+                            g.body = String::from_utf8_lossy(body_bytes).to_string();
+                            g.return_error
+                        };
+
+                        let (status, resp_body) = if should_fail {
+                            (
+                                "401 Unauthorized",
+                                r#"{"success":false,"errors":[{"message":"Invalid token cf_secret_tok_999"}]}"#,
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"success":true,"result":[{"results":[{"ok":1}],"success":true}]}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut values = BTreeMap::new();
+        values.insert("account_id".to_string(), "acct-123".to_string());
+        values.insert("database_id".to_string(), "db-456".to_string());
+        let mut secrets = BTreeMap::new();
+        secrets.insert("api_token".to_string(), "cf_secret_tok_999".to_string());
+
+        let base_url = format!("http://{addr}/client/v4");
+        let provider = D1Provider::from_config_with_base_url(&base_url, &values, &secrets).unwrap();
+        provider.test_connection().await.unwrap();
+
+        {
+            let g = captured.lock().unwrap();
+            assert_eq!(g.method, "POST");
+            assert_eq!(g.path, "/client/v4/accounts/acct-123/d1/database/db-456/query");
+            assert_eq!(g.auth_header, "Bearer cf_secret_tok_999");
+            let body_json: Value = serde_json::from_str(&g.body).unwrap();
+            assert_eq!(body_json["sql"], "SELECT 1 AS ok");
+            assert_eq!(body_json["params"], json!([]));
+        }
+
+        // Token must never leak in error messages
+        captured.lock().unwrap().return_error = true;
+        let err = provider.test_connection().await.unwrap_err();
+        assert!(!err.contains("cf_secret_tok_999"), "token leaked in error: {err}");
+        assert!(err.contains("[REDACTED]"));
+    }
+}
