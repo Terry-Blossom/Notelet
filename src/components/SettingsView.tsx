@@ -372,12 +372,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', flexShrink: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               {m.is_local && !m.installed && (
                 <button
                   type="button"
-                  className="btn btn-secondary"
-                  style={{ height: '32px' }}
+                  className="btn btn-secondary btn-sm"
                   disabled={progress !== undefined && progress < 100}
                   onClick={() => onDownloadModel(m.id)}
                 >
@@ -390,8 +389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <button
                 type="button"
-                className={`btn ${selected ? 'btn-primary' : 'btn-secondary'}`}
-                style={{ height: '32px' }}
+                className={`btn btn-sm ${selected ? 'btn-primary' : 'btn-secondary'}`}
                 disabled={
                   !m.is_compatible ||
                   (m.is_local && !m.installed) ||
@@ -425,6 +423,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             style={{
               display: 'flex',
               alignItems: 'center',
+              flexWrap: 'wrap',
               gap: '8px',
               paddingTop: '8px',
               borderTop: '1px solid var(--border-subtle)',
@@ -435,8 +434,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </span>
             <input
               type="password"
-              className="input"
-              style={{ height: '32px' }}
+              className="input input-sm"
+              style={{ flex: '1 1 180px', minWidth: 0 }}
               placeholder={
                 cloudKeyMeta.saved
                   ? t('{0}（更新する場合のみ入力）', [cloudKeyMeta.label])
@@ -460,8 +459,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             />
             <button
               type="button"
-              className="btn btn-secondary"
-              style={{ height: '32px' }}
+              className="btn btn-secondary btn-sm"
               onClick={() => saveKey(cloudKeyMeta.key)}
             >
               <Key size={13} strokeWidth={1.5} />
@@ -470,8 +468,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {cloudKeyMeta.saved && isTauriRuntime() && (
               <button
                 type="button"
-                className="btn btn-ghost"
-                style={{ height: '32px', fontSize: '12px' }}
+                className="btn btn-ghost btn-sm"
                 disabled={testingProvider === m.provider}
                 onClick={async () => {
                   setTestingProvider(m.provider);
@@ -556,7 +553,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Left Sidebar Navigation */}
       <aside className="settings-sidebar" aria-label={t('設定メニュー')}>
         {navGroups.map((group) => (
-          <div key={group.heading} style={{ display: 'flex', flexDirection: mobile ? 'row' : 'column', flexShrink: mobile ? 0 : undefined, gap: '2px', marginBottom: mobile ? 0 : '12px' }}>
+          <div key={group.heading} className="settings-sidebar-group">
             <div className="settings-sidebar-title">{group.heading}</div>
             {group.items.map((item) => {
               const Icon = item.icon;
@@ -613,7 +610,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="settings-row-control">
                     <select
                       className="select"
-                      style={{ width: '180px' }}
+                      style={{ width: 'min(100%, 180px)' }}
                       value={settings.language}
                       onChange={(e) => update({ language: e.target.value })}
                     >
@@ -631,11 +628,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {t('録音前にマイクの反応と、マイク／PC音声（両方録音時）の音量倍率を確認・調整できます')}
                     </span>
                   </div>
-                  <div className="settings-row-control" style={{ flex: '1 1 240px', justifyContent: 'flex-end' }}>
+                  <div className="settings-row-control" style={{ flex: '1 1 240px', justifyContent: 'flex-end', minWidth: 0 }}>
                     <select
                       aria-label={t('マイク入力元')}
                       className="select"
-                      style={{ flex: 1, minWidth: '160px', maxWidth: '280px' }}
+                      style={{ flex: '1 1 160px', minWidth: 0, maxWidth: mobile ? '100%' : '280px' }}
                       value={settings.preferred_mic_device_id ?? ''}
                       onChange={(e) => update({ preferred_mic_device_id: e.target.value || null })}
                     >
@@ -1196,10 +1193,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {activeLlmSecretMeta.saved ? t('保存済み') : t('未設定')}
                       </span>
                     </div>
-                    <div style={{ display: 'flex', gap: '8px' }}>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                       <input
                         type="password"
                         className="input"
+                        style={{ flex: '1 1 200px', minWidth: 0 }}
                         placeholder={
                           activeLlmSecretMeta.saved
                             ? t('保存済み（更新する場合のみ新しいキーを入力）')
@@ -1417,7 +1415,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <select
                       aria-label={t('カラーテーマ')}
                       className="select"
-                      style={{ width: '180px' }}
+                      style={{ width: 'min(100%, 180px)' }}
                       value={settings.theme ?? 'light'}
                       onChange={(e) => update({ theme: e.target.value as 'light' | 'dark' | 'system' })}
                     >
@@ -1435,7 +1433,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <select
                       aria-label={t('表示言語')}
                       className="select"
-                      style={{ width: '180px' }}
+                      style={{ width: 'min(100%, 180px)' }}
                       value={settings.ui_language ?? 'en'}
                       onChange={(e) => update({ ui_language: e.target.value as 'en' | 'ja' })}
                     >
@@ -1548,8 +1546,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {!android && (
                     <button
                       type="button"
-                      className="btn btn-secondary"
-                      style={{ height: '28px', fontSize: '12px' }}
+                      className="btn btn-secondary btn-sm"
                       onClick={async () => {
                         if (isTauriRuntime()) {
                           await apiOpenStorageFolder();
@@ -1562,8 +1559,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                   <button
                     type="button"
-                    className="btn btn-secondary"
-                    style={{ height: '28px', fontSize: '12px' }}
+                    className="btn btn-secondary btn-sm"
                     disabled={compressingAudio}
                     onClick={async () => {
                       if (!isTauriRuntime()) {
@@ -1617,8 +1613,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  className="btn btn-secondary"
-                  style={{ height: '28px', fontSize: '12px' }}
+                  className="btn btn-secondary btn-sm"
                   onClick={async () => {
                     const ok = await confirmActionDialog(
                       t('同期済みノートのローカルデータを削除して「Notionのみ」にしますか？'),

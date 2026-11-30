@@ -341,3 +341,24 @@ describe('#113: keep mobile portrait layout when soft keyboard shrinks viewport'
     expect(manifest).toContain('android:windowSoftInputMode="adjustResize"');
   });
 });
+
+describe('#112: settings portrait stacked layout, narrow wrapping & safe-area', () => {
+  it('stacks settings layout vertically, wraps controls, and applies safe-area insets in CSS', () => {
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.settings-layout\s*\{[\s\S]*flex-direction:\s*column/);
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.settings-sidebar-group\s*\{[\s\S]*flex-direction:\s*row/);
+    expect(baseCss).toMatch(/\.settings-row-control\s*\{[\s\S]*flex-wrap:\s*wrap/);
+    expect(baseCss).toMatch(/\.settings-close-btn\s*\{[\s\S]*env\(safe-area-inset-top/);
+  });
+
+  it('renders settings sidebar groups with class .settings-sidebar-group and responsive selects on mobile', () => {
+    setMobileViewport(true);
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'その他' }));
+    fireEvent.click(screen.getByRole('button', { name: '設定' }));
+
+    expect(document.querySelectorAll('.settings-sidebar-group').length).toBeGreaterThanOrEqual(3);
+    expect(document.querySelector('.settings-body')).not.toBeNull();
+    const micSelect = screen.getByLabelText('マイク入力元') as HTMLSelectElement;
+    expect(micSelect.style.maxWidth).toBe('100%');
+  });
+});

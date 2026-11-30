@@ -266,6 +266,12 @@ html.android-runtime .main-area {
   display: none;
 }
 
+.app-shell.mobile .settings-sidebar-group {
+  flex-direction: row;
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
 .app-shell.mobile .settings-sidebar .nav-item {
   flex-shrink: 0;
   min-height: var(--control-md);
@@ -274,8 +280,19 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .settings-body {
-  padding: var(--sp-4);
+  padding: var(--sp-4) var(--sp-4) calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
   min-width: 0;
+  flex: 1;
+  min-height: 0;
+}
+
+.app-shell.mobile .settings-row-control {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.app-shell.mobile .settings-row-control .select {
+  max-width: 100%;
 }
 
 /* Chat view — 縦積みにして狭い画面でも会話欄を確保 */
