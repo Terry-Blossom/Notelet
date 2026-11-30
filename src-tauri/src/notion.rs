@@ -17,32 +17,6 @@ const DEFAULT_NOTION_API_BASE: &str = "https://api.notion.com/v1";
 pub const RECORDING_STATUS_PROP: &str = "Notelet Recording";
 pub const RECORDING_STALE_SECS: i64 = 180;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NotionRecordingStatus {
-    pub device_id: String,
-    pub device_name: String,
-    pub heartbeat_at: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct FetchedNotionPage {
-    pub title: String,
-    pub summary: String,
-    pub manual_notes: String,
-    pub segments: Vec<TranscriptSegment>,
-    pub chat_sessions: Vec<PopupChatSession>,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct PulledNotionNote {
-    pub note: Note,
-    pub space_name: String,
-    pub blocks_loaded: bool,
-    pub chat_sessions: Vec<PopupChatSession>,
-    pub remote_recording: Option<NotionRecordingStatus>,
-}
-
 fn build_http_client(base_url: &str) -> reqwest::Client {
     if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
         reqwest::Client::builder()
@@ -475,60 +449,6 @@ async fn fetch_page_blocks_parsed(
 
     state.chat_sessions.retain(|s| !s.messages.is_empty());
     state
-}
-
-#[allow(dead_code)]
-pub async fn fetch_notion_page_for_viewer(page_id: &str) -> Result<FetchedNotionPage, String> {
-    let token = secrets::get_secret("notion_access_token")?
-        .ok_or_else(|| "Notion が未接続です。".to_string())?;
-    fetch_notion_page_for_viewer_with_base_url(DEFAULT_NOTION_API_BASE, &token, page_id).await
-}
-
-pub(crate) async fn fetch_notion_page_for_viewer_with_base_url(
-    base_url: &str,
-    token: &str,
-    page_id: &str,
-) -> Result<FetchedNotionPage, String> {
-    let client = build_http_client(base_url);
-    let page_url = format!("{base_url}/pages/{page_id}");
-    let resp = notion_send_with_retry(|| {
-        client
-            .get(&page_url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-    })
-    .await?;
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = resp.text().await.unwrap_or_default();
-        return Err(format!("Notion ページ取得エラー ({s}): {b}"));
-    }
-    let page: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-    let updated_at = page["last_edited_time"]
-        .as_str()
-        .unwrap_or(&Utc::now().to_rfc3339())
-        .to_string();
-    let mut title = String::new();
-    if let Some(props) = page["properties"].as_object() {
-        for (_k, pv) in props {
-            if pv["type"].as_str() == Some("title") {
-                title = extract_rich_text(pv["title"].as_array());
-                break;
-            }
-        }
-    }
-    if title.trim().is_empty() {
-        title = "無題のノート".to_string();
-    }
-    let parsed = fetch_page_blocks_parsed(&client, base_url, token, page_id).await;
-    Ok(FetchedNotionPage {
-        title,
-        summary: parsed.summary,
-        manual_notes: parsed.manual_notes,
-        segments: parsed.segments,
-        chat_sessions: parsed.chat_sessions,
-        updated_at,
-    })
 }
 
 pub fn resolve_import_token(token: &str) -> Result<String, String> {

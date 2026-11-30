@@ -1895,31 +1895,42 @@ fn sync_get_config(state: State<AppState>) -> Result<crate::sync::engine::SyncCo
     crate::sync::engine::read_sync_config(&data.settings)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncSetConfigArgs {
+/// `sync_set_config` の引数を設定へ反映する（秘密値の保存とは分離）。
+/// 戻り値は正規化後のプロバイダ ID。
+fn apply_sync_settings(
+    settings: &mut AppSettings,
+    provider: &str,
+    values: BTreeMap<String, String>,
+    cloud_only_mode: bool,
+) -> String {
+    let provider_id = crate::sync::normalize_provider_id(provider);
+    settings.sync_provider = provider_id.clone();
+    settings.sync_values = values;
+    settings.cloud_only_mode = cloud_only_mode;
+    provider_id
+}
+
+// フロント (src/lib/tauri.ts) は `{ provider, values, secrets, cloudOnlyMode }` を
+// フラットに送る。Tauri が cloudOnlyMode → cloud_only_mode に対応付ける。
+#[tauri::command]
+fn sync_set_config(
+    state: State<AppState>,
     provider: String,
     values: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
     cloud_only_mode: bool,
-}
-
-#[tauri::command]
-fn sync_set_config(state: State<AppState>, args: SyncSetConfigArgs) -> Result<(), String> {
+) -> Result<(), String> {
     let mut data = lock_data(state.inner());
-    let provider_id = crate::sync::normalize_provider_id(&args.provider);
-    data.settings.sync_provider = provider_id.clone();
-    data.settings.sync_values = args.values;
-    data.settings.cloud_only_mode = args.cloud_only_mode;
+    let provider_id = apply_sync_settings(&mut data.settings, &provider, values, cloud_only_mode);
     if let Some(info) = crate::sync::find_provider_info(&provider_id) {
         for field in info.fields {
             if field.kind != "secret" {
                 continue;
             }
             let key = crate::sync::secret_key(&info.id, &field.key);
-            if let Some(value) = args.secrets.get(&field.key) {
+            if let Some(value) = secrets.get(&field.key) {
                 if !value.trim().is_empty() {
-                    secrets::set_secret(&key, value.trim())?;
+                    crate::secrets::set_secret(&key, value.trim())?;
                 }
             }
         }
@@ -3107,5 +3118,216 @@ mod tests {
         assert_eq!(dirty, vec![note_id.clone()]);
         assert_eq!(snap.notes[0].sync.status, "pending");
         assert_eq!(snap.popup_chat_sessions.len(), 1);
+    }
+
+    /// TS (src/types.ts) と Rust の serde フィールド名の契約を検証する。
+    fn assert_json_keys<T: serde::Serialize>(value: &T, expected: &[&str]) {
+        let json = serde_json::to_value(value).expect("serialize");
+        let actual: std::collections::BTreeSet<String> = json
+            .as_object()
+            .expect("serialized value must be an object")
+            .keys()
+            .cloned()
+            .collect();
+        let expected: std::collections::BTreeSet<String> =
+            expected.iter().map(|key| key.to_string()).collect();
+        assert_eq!(actual, expected);
+        for key in &actual {
+            assert_eq!(*key, key.to_lowercase(), "TS 契約は snake_case: {key}");
+        }
+    }
+
+    #[test]
+    fn note_sync_and_remote_recording_json_contract_matches_typescript() {
+        assert_json_keys(
+            &test_note(),
+            &[
+                "id",
+                "title",
+                "created_at",
+                "updated_at",
+                "duration_sec",
+                "folder_id",
+                "tags",
+                "participants",
+                "manual_notes",
+                "segments",
+                "summary",
+                "decisions",
+                "action_items",
+                "follow_up_draft",
+                "asr_model_id",
+                "asr_provider_label",
+                "language",
+                "diarization_supported",
+                "sync",
+                "audio_path",
+                "audio_encrypted",
+                "storage_mode",
+                "pinned",
+                "summary_history",
+                "remote_recording",
+                "imported_notion_page_id",
+            ],
+        );
+        assert_json_keys(
+            &models::SyncState::default(),
+            &[
+                "status",
+                "last_synced_at",
+                "error",
+                "retry_count",
+                "next_retry_at",
+            ],
+        );
+        assert_json_keys(
+            &models::RemoteRecordingInfo {
+                device_id: "device-1".to_string(),
+                device_name: "Mac".to_string(),
+                note_id: "note-1".to_string(),
+                heartbeat_at: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+            &["device_id", "device_name", "note_id", "heartbeat_at"],
+        );
+    }
+
+    #[test]
+    fn app_settings_json_contract_matches_typescript() {
+        assert_json_keys(
+            &AppSettings::default(),
+            &[
+                "plan_tier",
+                "active_asr_model_id",
+                "active_asr_provider",
+                "language",
+                "ui_language",
+                "allow_cloud_asr",
+                "llm_provider",
+                "llm_model",
+                "llm_endpoint",
+                "record_shortcut",
+                "voice_typing_shortcut",
+                "delete_audio_after_transcribe",
+                "encrypt_retained_audio",
+                "retention_days",
+                "participant_notice_enabled",
+                "participant_notice_text",
+                "admin_enforced_notice",
+                "opt_out_model_training",
+                "org_opt_out_model_training",
+                "copy_format",
+                "sync_provider",
+                "sync_values",
+                "cloud_only_mode",
+                "whisper_cli_path",
+                "parakeet_cli_path",
+                "slack_webhook_configured",
+                "generic_webhook_url",
+                "mcp_enabled",
+                "mcp_scope",
+                "active_template_id",
+                "recording_overlay_x",
+                "recording_overlay_y",
+                "recording_overlay_width",
+                "recording_overlay_height",
+                "recording_overlay_scale",
+                "llm_custom_prompt",
+                "main_window_x",
+                "main_window_y",
+                "main_window_width",
+                "main_window_height",
+                "user_speaker_name",
+                "remote_speaker_name",
+                "calendar_ics_url",
+                "github_repo",
+                "linear_team_id",
+                "jira_base_url",
+                "jira_email",
+                "jira_project_key",
+                "enable_local_diarization",
+                "silence_skip_enabled",
+                "enable_gpu_asr",
+                "summary_presets",
+                "theme",
+                "mic_gain",
+                "system_gain",
+                "auto_share_slack_folder_ids",
+                "calendar_reminder_enabled",
+                "preferred_mic_device_id",
+                "audio_source_mode",
+                "show_transcript_on_lock_screen",
+                "device_id",
+            ],
+        );
+    }
+
+    #[test]
+    fn sync_provider_json_contract_matches_typescript() {
+        assert_json_keys(
+            &crate::sync::ProviderField {
+                key: "account_id".to_string(),
+                label_key: "sync.d1.accountId".to_string(),
+                kind: "text".to_string(),
+                required: true,
+            },
+            &["key", "label_key", "kind", "required"],
+        );
+        assert_json_keys(
+            &crate::sync::ProviderInfo {
+                id: "d1".to_string(),
+                name: "Cloudflare D1".to_string(),
+                fields: Vec::new(),
+            },
+            &["id", "name", "fields"],
+        );
+        assert_json_keys(
+            &crate::sync::engine::SyncConfigResponse {
+                provider: "d1".to_string(),
+                values: BTreeMap::new(),
+                secrets_set: BTreeMap::new(),
+                cloud_only_mode: false,
+                last_sync_at: None,
+                last_error: None,
+            },
+            &[
+                "provider",
+                "values",
+                "secrets_set",
+                "cloud_only_mode",
+                "last_sync_at",
+                "last_error",
+            ],
+        );
+        assert_json_keys(
+            &NotionImportResult {
+                imported: 0,
+                updated: 0,
+                skipped: 0,
+                failed: 0,
+                errors: Vec::new(),
+            },
+            &["imported", "updated", "skipped", "failed", "errors"],
+        );
+    }
+
+    #[test]
+    fn sync_set_config_applies_flat_arguments_to_settings() {
+        let mut settings = AppSettings::default();
+        let mut values = BTreeMap::new();
+        values.insert("account_id".to_string(), "acc-1".to_string());
+
+        let provider_id = apply_sync_settings(&mut settings, "cloudflare_d1", values.clone(), true);
+
+        assert_eq!(provider_id, "d1");
+        assert_eq!(settings.sync_provider, "d1");
+        assert_eq!(settings.sync_values, values);
+        assert!(settings.cloud_only_mode);
+
+        assert_eq!(
+            apply_sync_settings(&mut settings, "none", BTreeMap::new(), false),
+            "none"
+        );
+        assert_eq!(settings.sync_provider, "none");
+        assert!(!settings.cloud_only_mode);
     }
 }
