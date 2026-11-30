@@ -511,6 +511,10 @@
 }
 
 /* Share Pill */
+.note-notion-badge {
+  display: contents;
+}
+
 .note-share-wrap {
   position: relative;
 }
