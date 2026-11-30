@@ -66,14 +66,15 @@ fn assert_japanese(label: &str, text: &str) {
 }
 
 fn base_settings(model_id: &str, whisper_path: &Path) -> AppSettings {
-    let mut settings = AppSettings::default();
-    settings.active_asr_provider = AsrProviderKind::LocalWhisper;
-    settings.active_asr_model_id = model_id.to_string();
-    settings.language = "ja".to_string();
-    settings.allow_cloud_asr = false;
-    settings.enable_gpu_asr = false;
-    settings.whisper_cli_path = whisper_path.to_string_lossy().to_string();
-    settings
+    AppSettings {
+        active_asr_provider: AsrProviderKind::LocalWhisper,
+        active_asr_model_id: model_id.to_string(),
+        language: "ja".to_string(),
+        allow_cloud_asr: false,
+        enable_gpu_asr: false,
+        whisper_cli_path: whisper_path.to_string_lossy().to_string(),
+        ..Default::default()
+    }
 }
 
 #[tokio::test]

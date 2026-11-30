@@ -141,8 +141,8 @@ async fn appimage_update_end_to_end_against_latest_github_release() {
     let mismatch_old = temp.path().join(mismatch_name);
     fs::write(&mismatch_old, b"old").expect("write dummy old AppImage for mismatch test");
 
-    let wrong_sha256 = if expected_sha256.starts_with('0') {
-        format!("1{}", &expected_sha256[1..])
+    let wrong_sha256 = if let Some(rest) = expected_sha256.strip_prefix('0') {
+        format!("1{rest}")
     } else {
         format!("0{}", &expected_sha256[1..])
     };

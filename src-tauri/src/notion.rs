@@ -1611,9 +1611,7 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
             .map(|s| s.as_str())
             .unwrap_or("");
         let ref_ms = parse_rfc3339_millis(reference_ts);
-        let unchanged = if reference_ts == updated_at {
-            true
-        } else if ref_ms > 0 && remote_ms <= ref_ms {
+        let unchanged = if reference_ts == updated_at || (ref_ms > 0 && remote_ms <= ref_ms) {
             true
         } else if let Some(ref rec) = remote_recording {
             known_fingerprints.contains_key(&page_id) && recording_heartbeat_only_edit(reference_ts, &updated_at, rec)

@@ -1336,8 +1336,10 @@ mod migration_tests {
         write_snapshot_to_path(&data_file_path(), &base).unwrap();
         let _ = fs::remove_file(journal_path());
 
-        let mut delta = PendingDelta::default();
-        delta.meta = Some(snapshot_meta(&base));
+        let mut delta = PendingDelta {
+            meta: Some(snapshot_meta(&base)),
+            ..Default::default()
+        };
         delta
             .changed
             .insert("b".to_string(), sample_note("b", "B", "2026-01-02T00:00:00Z"));
