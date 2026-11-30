@@ -64,6 +64,17 @@
   --overlay-wave-paused: #94a3b8;
   --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
 
+  /* Recording widget (theme-following, quiet Granola-style bar) */
+  --recording-overlay-bg: rgba(255, 255, 255, 0.82);
+  --recording-overlay-bg-solid: #ffffff;
+  --recording-overlay-border: rgba(17, 17, 17, 0.1);
+  --recording-overlay-text: #111111;
+  --recording-overlay-muted: #545454;
+  --recording-overlay-hover: rgba(17, 17, 17, 0.06);
+  --recording-overlay-wave: #0f5c6e;
+  --recording-overlay-warning: #9a5b00;
+  --recording-overlay-shadow: 0 4px 18px rgba(17, 17, 17, 0.16);
+
   /* Hairline & Interactive Borders (--border-strong >= 3:1 on canvas) */
   --border-subtle: rgba(17, 17, 17, 0.08);
   --border-default: rgba(17, 17, 17, 0.16);
@@ -165,6 +176,16 @@
   --border-subtle: rgba(255, 255, 255, 0.09);
   --border-default: rgba(255, 255, 255, 0.18);
   --border-strong: rgba(255, 255, 255, 0.36);
+
+  --recording-overlay-bg: rgba(24, 24, 27, 0.72);
+  --recording-overlay-bg-solid: #181b20;
+  --recording-overlay-border: rgba(255, 255, 255, 0.14);
+  --recording-overlay-text: #f1f5f9;
+  --recording-overlay-muted: #cbd5e1;
+  --recording-overlay-hover: rgba(255, 255, 255, 0.1);
+  --recording-overlay-wave: #38bdf8;
+  --recording-overlay-warning: #fbbf24;
+  --recording-overlay-shadow: 0 4px 18px rgba(0, 0, 0, 0.42);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.45);

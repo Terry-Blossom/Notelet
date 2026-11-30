@@ -247,6 +247,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub recording_overlay_y: Option<f64>,
     #[serde(default)]
+    pub recording_overlay_width: Option<f64>,
+    #[serde(default)]
+    pub recording_overlay_height: Option<f64>,
+    #[serde(default)]
+    pub recording_overlay_scale: Option<f64>,
+    #[serde(default)]
     pub llm_custom_prompt: String,
     #[serde(default)]
     pub main_window_x: Option<f64>,
@@ -398,6 +404,9 @@ impl Default for AppSettings {
             active_template_id: "standard".to_string(),
             recording_overlay_x: None,
             recording_overlay_y: None,
+            recording_overlay_width: None,
+            recording_overlay_height: None,
+            recording_overlay_scale: None,
             llm_custom_prompt: String::new(),
             main_window_x: None,
             main_window_y: None,

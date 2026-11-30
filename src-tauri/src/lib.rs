@@ -10,6 +10,7 @@ mod llm;
 pub mod models;
 pub mod net_security;
 mod notion;
+pub mod overlay;
 mod secrets;
 pub mod storage;
 pub mod updater;
@@ -544,23 +545,9 @@ async fn start_recording(
         let _ = notify_win.hide();
     }
 
-    if let Some(win) = app.get_webview_window("recording-overlay") {
-        let (saved_x, saved_y) = {
-            let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-            (data.settings.recording_overlay_x, data.settings.recording_overlay_y)
-        };
-        if let (Some(x), Some(y)) = (saved_x, saved_y) {
-            let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-        } else if let Ok(Some(monitor)) = app.primary_monitor() {
-            let scale = monitor.scale_factor();
-            let sw = monitor.size().width as f64 / scale;
-            let sh = monitor.size().height as f64 / scale;
-            let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
-                ((sw - 276.0) / 2.0).max(16.0),
-                (sh - 96.0).max(16.0),
-            )));
-        }
-        let _ = win.show();
+    if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = overlay::show_overlay_window(&app, &win, &mut data.settings);
     }
 
     let app_handle = app.clone();
@@ -750,15 +737,34 @@ fn resume_recording(state: State<AppState>) -> RecordingStatus {
 }
 
 #[tauri::command]
+fn get_recording_overlay_config(state: State<AppState>) -> overlay::RecordingOverlayConfig {
+    let (theme, locale) = {
+        let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        (data.settings.theme.clone(), data.settings.ui_language.clone())
+    };
+    overlay::overlay_config(&theme, &locale)
+}
+
+#[tauri::command]
+fn resize_recording_overlay(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    width: f64,
+    height: f64,
+) -> Option<overlay::ResolvedOverlayPlacement> {
+    let win = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL)?;
+    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+    overlay::resize_overlay_window(&app, &win, &mut data.settings, width, height)
+}
+
+#[tauri::command]
 fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingStatus {
-    if let Some(win) = app.get_webview_window("recording-overlay") {
-        if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
-            let logical = pos.to_logical::<f64>(scale);
-            let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-            data.settings.recording_overlay_x = Some(logical.x);
-            data.settings.recording_overlay_y = Some(logical.y);
+    if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        if overlay::save_overlay_position_from_window(&app, &win, &mut data.settings) {
             let _ = storage::save_snapshot(&data);
         }
+        drop(data);
         let _ = win.hide();
     }
     state.audio.lock().unwrap_or_else(|e| e.into_inner()).stop()
@@ -2454,6 +2460,10 @@ pub fn run() {
                     }
                 }
 
+                if let Some(overlay_win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
+                    overlay::apply_window_constraints(&overlay_win);
+                }
+
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let mut last_notified: Option<String> = None;
@@ -2538,15 +2548,33 @@ pub fn run() {
                     }
                     _ => {}
                 }
-            } else if window.label() == "recording-overlay" {
-                if let tauri::WindowEvent::Moved(pos) = event {
-                    if let Ok(scale) = window.scale_factor() {
-                        let logical = pos.to_logical::<f64>(scale);
-                        let st = window.app_handle().state::<AppState>();
-                        if let Ok(mut data) = st.data.lock() {
-                            data.settings.recording_overlay_x = Some(logical.x);
-                            data.settings.recording_overlay_y = Some(logical.y);
-                        };
+            } else if window.label() == overlay::OVERLAY_WINDOW_LABEL {
+                let app_handle = window.app_handle();
+                if let Some(win) = app_handle.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
+                    match event {
+                        tauri::WindowEvent::Moved(pos) => {
+                            let st = app_handle.state::<AppState>();
+                            if let Ok(mut data) = st.data.lock() {
+                                overlay::record_overlay_moved(
+                                    app_handle,
+                                    &win,
+                                    *pos,
+                                    &mut data.settings,
+                                );
+                            };
+                        }
+                        tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                            let st = app_handle.state::<AppState>();
+                            if let Ok(mut data) = st.data.lock() {
+                                overlay::handle_overlay_scale_factor_changed(
+                                    app_handle,
+                                    &win,
+                                    *scale_factor,
+                                    &mut data.settings,
+                                );
+                            };
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2570,6 +2598,8 @@ pub fn run() {
             pause_recording,
             resume_recording,
             stop_recording,
+            get_recording_overlay_config,
+            resize_recording_overlay,
             read_note_audio,
             open_external_url,
             get_recording_status,

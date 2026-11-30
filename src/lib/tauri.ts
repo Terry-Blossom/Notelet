@@ -19,7 +19,9 @@ import {
   NotionTarget,
   PopupChatSession,
   Recipe,
+  RecordingOverlayConfig,
   RecordingStatus,
+  ResolvedOverlayPlacement,
   SecretStatus,
   StorageStats,
   TranscriptSegment,
@@ -103,6 +105,17 @@ export async function apiStopRecording(): Promise<RecordingStatus> {
 
 export async function apiGetRecordingStatus(): Promise<RecordingStatus> {
   return invoke<RecordingStatus>('get_recording_status');
+}
+
+export async function apiGetRecordingOverlayConfig(): Promise<RecordingOverlayConfig> {
+  return invoke<RecordingOverlayConfig>('get_recording_overlay_config');
+}
+
+export async function apiResizeRecordingOverlay(
+  width: number,
+  height: number
+): Promise<ResolvedOverlayPlacement | null> {
+  return invoke<ResolvedOverlayPlacement | null>('resize_recording_overlay', { width, height });
 }
 
 export async function apiListAsrModels(): Promise<AsrModelInfo[]> {

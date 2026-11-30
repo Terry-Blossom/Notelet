@@ -9,6 +9,7 @@ import {
   BookOpen,
   Link2,
   Mic,
+  MicOff,
   Pause,
   Play,
   Settings,
@@ -18,7 +19,6 @@ import {
   Search,
   Square,
   Video,
-  GripVertical,
   X,
 } from 'lucide-react';
 import {
@@ -31,6 +31,7 @@ import {
   DictionaryEntry,
   IntegrationAdapterInfo,
   Note,
+  RecordingOverlayConfig,
   RecordingStatus,
   SecretStatus,
   TranscriptSegment,
@@ -48,6 +49,7 @@ import {
   apiDraftFollowup,
   apiExportAllData,
   apiGetMcpConfigPreview,
+  apiGetRecordingOverlayConfig,
   apiGetRecordingStatus,
   apiGetSecretStatus,
   apiGetSnapshot,
@@ -229,6 +231,40 @@ const RecordingOverlay: React.FC = () => {
   useTransparentWindowBackground();
   const [status, setStatus] = useState<RecordingStatus>(INITIAL_RECORDING_STATUS);
   const [liveText, setLiveText] = useState<string>('');
+  const [config, setConfig] = useState<RecordingOverlayConfig | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let removeThemeListener: (() => void) | undefined;
+    void apiGetRecordingOverlayConfig()
+      .then((cfg) => {
+        if (!active) return;
+        const media =
+          typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+            ? window.matchMedia('(prefers-color-scheme: dark)')
+            : null;
+        const applyTheme = () => {
+          const dark = cfg.theme === 'dark' || (cfg.theme === 'system' && Boolean(media?.matches));
+          document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        };
+        applyTheme();
+        if (cfg.theme === 'system' && media) {
+          media.addEventListener?.('change', applyTheme);
+          removeThemeListener = () => media.removeEventListener?.('change', applyTheme);
+        }
+        document.documentElement.classList.toggle('overlay-opaque', !cfg.supports_transparency);
+        setConfig(cfg);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      active = false;
+      removeThemeListener?.();
+      document.documentElement.classList.remove('overlay-opaque');
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -268,73 +304,98 @@ const RecordingOverlay: React.FC = () => {
     };
   }, []);
 
+  const locale = config?.locale === 'en' ? 'en' : 'ja';
+  setLocale(locale);
   const isPaused = status.state === 'paused';
-  const bars = (status.waveform.length > 0 ? status.waveform.slice(-10) : new Array(10).fill(0.15));
+  const isSilent = !isPaused && status.is_silent_warning;
+  const stateLabel = isPaused ? t('一時停止中') : isSilent ? t('無音を検出') : t('録音中');
+  const tooltip = isPaused
+    ? t('Notelet は一時停止中 — クリックで操作')
+    : t('Notelet が録音中 — クリックで操作');
+  const bars = (status.waveform.length > 0 ? status.waveform.slice(-9) : new Array(9).fill(0.15));
+  const barClass = `recording-overlay-bar${isPaused ? ' is-paused' : ''}${
+    isSilent ? ' is-silent' : ''
+  }`;
 
   return (
     <div
       data-tauri-drag-region
       onMouseDown={startWindowDragIfNotInteractive}
-      className="recording-overlay-pill"
+      className="recording-overlay-shell"
     >
-      <div data-tauri-drag-region style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-        <GripVertical size={14} strokeWidth={1.75} className="recording-overlay-grip" />
-        <span className={`recording-overlay-dot ${isPaused ? 'paused' : ''}`} />
-        <div
-          data-tauri-drag-region
-          style={{ display: 'flex', alignItems: 'center', gap: '4px', height: '20px' }}
-          aria-hidden="true"
-        >
-          {bars.map((v, idx) => {
-            const val = Number.isFinite(v) ? v : 0;
-            const h = val >= 0.04 ? Math.max(4, Math.min(18, Math.round(3 + val * 15))) : 4;
-            return (
-              <span
-                key={idx}
-                className={`recording-overlay-wave-bar ${isPaused ? 'paused' : ''}`}
-                style={{ height: `${h}px` }}
-              />
-            );
-          })}
-        </div>
-        <span data-tauri-drag-region className="recording-overlay-timer">
-          {formatMs(status.elapsed_ms)}
-        </span>
-        {liveText && (
-          <span data-tauri-drag-region title={liveText} className="recording-overlay-live">
+      <div
+        data-tauri-drag-region
+        className={barClass}
+        title={tooltip}
+      >
+        <div data-tauri-drag-region aria-hidden="true" className="recording-overlay-main">
+          <div data-tauri-drag-region className="recording-overlay-wave">
+            {isPaused ? (
+              <span className="recording-overlay-state-icon">
+                <Pause size={12} strokeWidth={2} />
+              </span>
+            ) : isSilent ? (
+              <span className="recording-overlay-state-icon">
+                <MicOff size={12} strokeWidth={2} />
+              </span>
+            ) : (
+              bars.map((v, idx) => {
+                const val = Number.isFinite(v) ? v : 0;
+                const height =
+                  val >= 0.04
+                    ? Math.max(4, Math.min(14, Math.round(3 + val * 11)))
+                    : 3;
+                return (
+                  <span
+                    key={idx}
+                    className="recording-overlay-wave-bar"
+                    style={{ height: `${height}px` }}
+                  />
+                );
+              })
+            )}
+          </div>
+          <span data-tauri-drag-region className="recording-overlay-timer">
+            {formatMs(status.elapsed_ms)}
+          </span>
+          <span data-tauri-drag-region title={liveText || undefined} className="recording-overlay-live">
             {liveText}
           </span>
-        )}
-      </div>
+        </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-        <button
-          type="button"
-          aria-label={isPaused ? t('再開') : t('一時停止')}
-          title={isPaused ? t('再開') : t('一時停止')}
-          className="recording-overlay-btn"
-          onClick={async () => {
-            if (!isTauriRuntime()) return;
-            const st = isPaused ? await apiResumeRecording() : await apiPauseRecording();
-            setStatus(st);
-          }}
-        >
-          {isPaused ? <Play size={12} strokeWidth={2} /> : <Pause size={12} strokeWidth={2} />}
-        </button>
-        <button
-          type="button"
-          aria-label={t('録音を停止')}
-          title={t('録音を停止')}
-          className="recording-overlay-btn danger"
-          onClick={async () => {
-            if (isTauriRuntime()) {
-              const { emit } = await import('@tauri-apps/api/event');
-              await emit('overlay-stop-recording');
-            }
-          }}
-        >
-          <Square size={11} strokeWidth={2.2} fill="currentColor" />
-        </button>
+        <div className="recording-overlay-actions">
+          <button
+            type="button"
+            aria-label={isPaused ? t('再開') : t('一時停止')}
+            title={isPaused ? t('再開') : t('一時停止')}
+            className="recording-overlay-btn"
+            onClick={async () => {
+              if (!isTauriRuntime()) return;
+              const st = isPaused ? await apiResumeRecording() : await apiPauseRecording();
+              setStatus(st);
+            }}
+          >
+            {isPaused ? <Play size={12} strokeWidth={2} /> : <Pause size={12} strokeWidth={2} />}
+          </button>
+          <button
+            type="button"
+            aria-label={t('録音を停止')}
+            title={t('録音を停止')}
+            className="recording-overlay-btn"
+            onClick={async () => {
+              if (isTauriRuntime()) {
+                const { emit } = await import('@tauri-apps/api/event');
+                await emit('overlay-stop-recording');
+              }
+            }}
+          >
+            <Square size={10} strokeWidth={2.2} fill="currentColor" />
+          </button>
+        </div>
+
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {stateLabel}
+        </span>
       </div>
     </div>
   );
