@@ -153,6 +153,12 @@ export const dict: Record<string, string> = {
   'カレンダー予定の開始前に録音リマインダーを表示する': 'Show a recording reminder before calendar events start',
   '無音スキップ機能を有効にする（クラウド送信時の無音トリミング・再生時早送り）':
     'Enable silence skipping (trims silence sent to the cloud; fast-forwards during playback)',
+  '録音中の通知': 'Recording notification',
+  '録音中は文字起こしを通知バーに常時表示します。':
+    'While recording, the transcript stays visible in the notification bar.',
+  'ロック画面に文字起こし内容を表示': 'Show transcript on lock screen',
+  'OFF のときはロック画面に「録音中」だけを表示します（既定 OFF）。':
+    'When off, only "Recording" is shown on the lock screen (default off).',
 
   // Storage
   ストレージ管理: 'Storage',

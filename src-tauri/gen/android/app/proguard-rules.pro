@@ -21,3 +21,5 @@
 # Keep JNI entry points invoked from Rust (Android APK updater & file exporter)
 -keep class app.notelet.desktop.ApkInstaller { *; }
 -keep class app.notelet.desktop.FileExporter { *; }
+# Keep JNI entry points invoked from Rust (Android recording notification service)
+-keep class app.notelet.desktop.RecordingNotificationBridge { *; }

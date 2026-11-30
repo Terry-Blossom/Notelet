@@ -11,6 +11,7 @@ pub mod models;
 pub mod net_security;
 mod notion;
 pub mod overlay;
+pub mod recording_notification;
 mod secrets;
 pub mod storage;
 pub mod updater;
@@ -33,6 +34,7 @@ struct AppState {
     audio: Mutex<AudioManager>,
     data: Mutex<AppDataSnapshot>,
     recording_epoch: std::sync::atomic::AtomicU64,
+    recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
 }
 
 fn enforce_always_on_notion_viewer(settings: &mut AppSettings) {
@@ -59,6 +61,11 @@ fn save_settings(
     storage::append_audit(&mut data, "settings_updated", "アプリ設定を更新");
     storage::save_snapshot(&data)?;
     drop(data);
+
+    state.recording_notification.on_settings_updated(
+        &settings.ui_language,
+        settings.show_transcript_on_lock_screen,
+    );
 
     #[cfg(desktop)]
     {
@@ -516,6 +523,10 @@ async fn start_recording(
             settings.system_gain,
         )?
     };
+    state.recording_notification.on_recording_started(
+        &settings.ui_language,
+        settings.show_transcript_on_lock_screen,
+    );
 
     let epoch = state
         .recording_epoch
@@ -536,6 +547,7 @@ async fn start_recording(
             let state_name = status.state.clone();
             let _ = status_emitter.emit("recording-status", status);
             if state_name == "idle" || state_name == "error" {
+                st.recording_notification.on_recording_stopped();
                 break;
             }
         }
@@ -618,8 +630,10 @@ async fn start_recording(
                                     start_ms,
                                     end_ms: job.elapsed_ms,
                                     speaker: String::new(),
-                                    text,
+                                    text: text.clone(),
                                 };
+                                let st_ref = worker_app.state::<AppState>();
+                                st_ref.recording_notification.on_transcript_segment(&text);
                                 let _ = worker_app.emit("live-transcript-segment", seg);
                             }
                         }
@@ -728,12 +742,16 @@ async fn start_recording(
 
 #[tauri::command]
 fn pause_recording(state: State<AppState>) -> RecordingStatus {
-    state.audio.lock().unwrap_or_else(|e| e.into_inner()).pause()
+    let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).pause();
+    state.recording_notification.on_paused_changed(true);
+    status
 }
 
 #[tauri::command]
 fn resume_recording(state: State<AppState>) -> RecordingStatus {
-    state.audio.lock().unwrap_or_else(|e| e.into_inner()).resume()
+    let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).resume();
+    state.recording_notification.on_paused_changed(false);
+    status
 }
 
 #[tauri::command]
@@ -759,6 +777,7 @@ fn resize_recording_overlay(
 
 #[tauri::command]
 fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingStatus {
+    state.recording_notification.on_recording_stopped();
     if let Some(win) = app.get_webview_window(overlay::OVERLAY_WINDOW_LABEL) {
         let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         if overlay::save_overlay_position_from_window(&app, &win, &mut data.settings) {
@@ -2489,6 +2508,9 @@ pub fn run() {
         audio: Mutex::new(AudioManager::new()),
         data: Mutex::new(snapshot),
         recording_epoch: std::sync::atomic::AtomicU64::new(0),
+        recording_notification: std::sync::Arc::new(
+            recording_notification::RecordingNotificationController::new(),
+        ),
     };
 
     let builder = tauri::Builder::default()
@@ -2768,8 +2790,12 @@ pub fn run() {
             ])
         .build(tauri::generate_context!())
         .expect("Notelet のビルド中にエラーが発生しました")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                app_handle
+                    .state::<AppState>()
+                    .recording_notification
+                    .on_recording_stopped();
                 storage::flush_snapshot_sync();
                 #[cfg(desktop)]
                 whisper_server::stop_server_sync();
