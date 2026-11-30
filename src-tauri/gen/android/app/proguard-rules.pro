@@ -18,5 +18,6 @@
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
-# Keep JNI entry points invoked from Rust (Android APK updater)
+# Keep JNI entry points invoked from Rust (Android APK updater & file exporter)
 -keep class app.notelet.desktop.ApkInstaller { *; }
+-keep class app.notelet.desktop.FileExporter { *; }

@@ -91,4 +91,9 @@ export const dict: Record<string, string> = {
   '1. トークンを登録': '1. Register token',
   '2. 同期先選択済み': '2. Target selected',
   '2. 同期先を選択': '2. Select target',
+  '{0} を保存し、共有シートを開きました（保存先: {1}）':
+    'Saved {0} and opened the share sheet (Location: {1})',
+  '{0} を保存しました（保存先: {1}）': 'Saved {0} (Location: {1})',
+  '{0} をエクスポートしました': 'Exported {0}',
+  'エクスポートに失敗しました: {0}': 'Export failed: {0}',
 };
