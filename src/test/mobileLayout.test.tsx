@@ -362,3 +362,35 @@ describe('#112: settings portrait stacked layout, narrow wrapping & safe-area', 
     expect(micSelect.style.maxWidth).toBe('100%');
   });
 });
+
+describe('#123: separate mobile settings header and close button from tab bar', () => {
+  it('renders dedicated mobile header with title and close button outside .settings-sidebar, and closes on click', () => {
+    setMobileViewport(true);
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'その他' }));
+    fireEvent.click(screen.getByRole('button', { name: '設定' }));
+
+    const header = document.querySelector('.settings-mobile-header');
+    const sidebar = document.querySelector('.settings-sidebar');
+    const closeBtn = screen.getByRole('button', { name: '設定を閉じる' });
+
+    expect(header).not.toBeNull();
+    expect(sidebar).not.toBeNull();
+    expect(header?.contains(closeBtn)).toBe(true);
+    expect(sidebar?.contains(closeBtn)).toBe(false);
+    expect(document.querySelector('.settings-close-btn')).toBeNull();
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.settings-mobile-header\s*\{[\s\S]*env\(safe-area-inset-top/);
+
+    fireEvent.click(closeBtn);
+    expect(screen.queryByRole('dialog', { name: '設定' })).not.toBeInTheDocument();
+  });
+
+  it('keeps desktop floating close button without mobile header in landscape', () => {
+    setMobileViewport(false);
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: '設定' }));
+
+    expect(document.querySelector('.settings-mobile-header')).toBeNull();
+    expect(document.querySelector('.settings-close-btn')).not.toBeNull();
+  });
+});

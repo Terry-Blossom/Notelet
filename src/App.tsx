@@ -1445,19 +1445,33 @@ const MainApp: React.FC = () => {
       }}
     >
       <div className="settings-modal-panel">
+        {mobile ? (
+          <div className="settings-mobile-header">
+            <h2 className="settings-mobile-header-title">{t('設定')}</h2>
+            <button
+              type="button"
+              aria-label={t('設定を閉じる')}
+              className="btn btn-ghost btn-icon settings-mobile-close-btn"
+              onClick={() => setSettingsOpen(false)}
+            >
+              <X size={18} strokeWidth={1.75} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-label={t('設定を閉じる')}
+            className="btn btn-ghost settings-close-btn"
+            onClick={() => setSettingsOpen(false)}
+          >
+            <X size={18} strokeWidth={1.75} />
+          </button>
+        )}
         {recordingStartError && (
           <div role="alert" className="settings-error" style={{ margin: '16px 24px 0' }}>
             {recordingStartError}
           </div>
         )}
-        <button
-          type="button"
-          aria-label={t('設定を閉じる')}
-          className="btn btn-ghost settings-close-btn"
-          onClick={() => setSettingsOpen(false)}
-        >
-          <X size={18} strokeWidth={1.75} />
-        </button>
         <SettingsView
           settings={snapshot.settings}
           models={models}
