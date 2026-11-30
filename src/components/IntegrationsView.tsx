@@ -90,7 +90,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       {/* Secondary: Webhook & MCP */}
       <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <h2 className="section-title">{t('Webhook / MCP 連携')}</h2>
-        <div style={{ display: 'flex', gap: '8px' }}>
+        <div className="integration-secret-row" style={{ display: 'flex', gap: '8px' }}>
           <input
             type="password"
             className="input"
@@ -276,7 +276,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       {/* Granola API */}
       <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
         <h2 className="section-title">{t('Granola API キー（インポート用）')}</h2>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+        <div className="integration-secret-row" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
           <input
             type="password"
             className="input"

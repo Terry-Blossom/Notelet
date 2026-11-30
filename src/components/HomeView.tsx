@@ -241,7 +241,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         {/* Main Column: Search + Space Chips + Notes + Quick AI Chat */}
         <div className="home-main-col">
           <div className="stack-md">
-            <div className="row-center">
+            <div className="row-center home-search-row">
               <div className="search-input-wrap">
                 <Search size={15} strokeWidth={1.5} className="search-input-icon" />
                 <input

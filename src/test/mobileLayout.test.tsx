@@ -2,6 +2,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { App } from '../App';
 import { NoteEditorView } from '../components/NoteEditorView';
+import { HomeView } from '../components/HomeView';
+import { IntegrationsView } from '../components/IntegrationsView';
 import { createEmptyNote } from '../lib/format';
 import {
   BREAKPOINT_DESKTOP,
@@ -503,3 +505,61 @@ describe('#121: dismiss note popovers via backdrop, Escape, outside click, and c
     expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.note-popover-backdrop\s*\{[\s\S]*position:\s*fixed/);
   });
 });
+
+describe('#115: narrow portrait home search and integration secret rows', () => {
+  const folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }];
+
+  it('gives the home search field a full row instead of squeezing it next to buttons', () => {
+    setMobileViewport(true);
+    const { container } = render(
+      <div className="app-shell mobile">
+        <HomeView
+          settings={TEST_SETTINGS}
+          notes={[createEmptyNote('personal')]}
+          folders={folders}
+          onOpenNote={vi.fn()}
+          onCreateManualNote={vi.fn()}
+          onSaveFolder={vi.fn().mockResolvedValue(undefined)}
+          onDeleteFolder={vi.fn().mockResolvedValue(undefined)}
+          onChatSpace={vi.fn().mockResolvedValue({ answer: '', citations: [] })}
+          onGoSettings={vi.fn()}
+        />
+      </div>
+    );
+
+    const row = container.querySelector('.home-search-row');
+    expect(row).not.toBeNull();
+    expect(row?.querySelector('.search-input-wrap')).not.toBeNull();
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.home-search-row\s*\{[\s\S]*flex-wrap:\s*wrap/);
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.home-search-row\s+\.search-input-wrap\s*\{[\s\S]*min-width:\s*min\(100%,\s*220px\)/
+    );
+  });
+
+  it('wraps Notion token and integration credential rows on mobile', () => {
+    setMobileViewport(true);
+    const { container } = render(
+      <div className="app-shell mobile">
+        <IntegrationsView
+          settings={TEST_SETTINGS}
+          adapters={[]}
+          secretStatus={null}
+          mcpPreview=""
+          folders={folders}
+          onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+          onSetSecret={vi.fn().mockResolvedValue(undefined)}
+          onNotionSearchTargets={vi.fn().mockResolvedValue([])}
+          onNotionOAuthUrl={vi.fn().mockResolvedValue('')}
+          onNotionExchangeCode={vi.fn().mockResolvedValue('')}
+        />
+      </div>
+    );
+
+    expect(container.querySelectorAll('.integration-secret-row').length).toBeGreaterThanOrEqual(3);
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.integration-secret-row\s*\{[\s\S]*flex-wrap:\s*wrap/);
+    expect(mobileCss).toMatch(
+      /\.app-shell\.mobile\s+\.integration-secret-row\s+\.input\s*\{[\s\S]*flex:\s*1 1 220px/
+    );
+  });
+});
+

@@ -122,7 +122,7 @@ export const NotionSetupSection: React.FC<NotionSetupSectionProps> = ({
         </span>
       </div>
 
-      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+      <div className="integration-secret-row" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
         <input
           type="password"
           className="input"

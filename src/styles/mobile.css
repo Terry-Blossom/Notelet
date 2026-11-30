@@ -88,6 +88,34 @@ html.android-runtime .main-area {
   gap: var(--sp-4);
 }
 
+/* 狭幅ポートレート: 検索欄がボタンに押し潰されないよう 1 行を占有させる */
+.app-shell.mobile .home-search-row {
+  flex-wrap: wrap;
+}
+
+.app-shell.mobile .home-search-row .search-input-wrap {
+  flex: 1 1 100%;
+  min-width: min(100%, 220px);
+}
+
+.app-shell.mobile .home-search-row > .btn {
+  flex: 1 1 auto;
+}
+
+/* 連携画面: トークン入力と保存ボタンを狭幅で折り返す */
+.app-shell.mobile .integration-secret-row {
+  flex-wrap: wrap;
+}
+
+.app-shell.mobile .integration-secret-row .input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.app-shell.mobile .integration-secret-row > .btn {
+  flex-shrink: 0;
+}
+
 .app-shell.mobile .cmd-search-panel {
   width: calc(100vw - 24px);
   max-width: none;
