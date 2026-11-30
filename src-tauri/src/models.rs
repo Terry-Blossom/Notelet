@@ -26,6 +26,13 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioCaptureCapabilities {
+    pub supports_system_audio: bool,
+    pub android_api_level: Option<u32>,
+    pub unsupported_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingStatus {
     pub state: String, // "idle" | "recording" | "paused" | "error"
@@ -38,6 +45,10 @@ pub struct RecordingStatus {
     pub error_message: Option<String>,
     pub recovery_hint: Option<String>,
     pub temp_wav_path: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -321,6 +332,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub preferred_mic_device_id: Option<String>,
     #[serde(default)]
+    pub audio_source_mode: AudioSourceMode,
+    #[serde(default)]
     pub show_transcript_on_lock_screen: bool,
     /// このインストールを識別する UUID（デバイス間の録音状態共有に使用）。
     #[serde(default)]
@@ -456,6 +469,7 @@ impl Default for AppSettings {
             auto_share_slack_folder_ids: Vec::new(),
             calendar_reminder_enabled: false,
             preferred_mic_device_id: None,
+            audio_source_mode: AudioSourceMode::Mic,
             show_transcript_on_lock_screen: false,
             device_id: None,
         }
@@ -507,6 +521,15 @@ mod tests {
             .remove("show_transcript_on_lock_screen");
         let settings: AppSettings = serde_json::from_value(value).unwrap();
         assert!(!settings.show_transcript_on_lock_screen);
+    }
+
+    #[test]
+    fn audio_source_mode_defaults_to_mic_and_remains_backwards_compatible() {
+        assert_eq!(AppSettings::default().audio_source_mode, super::AudioSourceMode::Mic);
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("audio_source_mode");
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(settings.audio_source_mode, super::AudioSourceMode::Mic);
     }
 }
 

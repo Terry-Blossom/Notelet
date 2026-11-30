@@ -2,6 +2,7 @@ import React from 'react';
 import { Pause, Play, Square, AlertTriangle, Copy, Check } from 'lucide-react';
 import { AppSettings, RecordingStatus, TranscriptSegment } from '../types';
 import { formatMs } from '../lib/format';
+import { formatSourceFallbackMessage } from '../lib/audioSourceFallback';
 import { WaveformMeter } from './WaveformMeter';
 import { t } from '../i18n';
 
@@ -90,6 +91,26 @@ export const RecordingView: React.FC<RecordingViewProps> = ({
           levelRms={status.level_rms}
           paused={isPaused || isError}
         />
+
+        {!isError && status.fallback_reason && (
+          <div
+            role="status"
+            className="surface-subtle"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+              backgroundColor: 'var(--warning-bg)',
+              color: 'var(--warning)',
+              borderColor: 'var(--warning-border)',
+            }}
+          >
+            <AlertTriangle size={16} strokeWidth={1.5} />
+            <span style={{ fontSize: '14px' }}>
+              {formatSourceFallbackMessage(status.fallback_reason, status.fallback_detail)}
+            </span>
+          </div>
+        )}
 
         {status.is_silent_warning && !isPaused && !isError && (
           <div

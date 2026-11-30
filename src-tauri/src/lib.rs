@@ -1,6 +1,7 @@
+pub mod android_audio;
 pub mod asr;
 pub mod asr_diarization;
-mod audio;
+pub mod audio;
 mod audio_server;
 mod chat_actions;
 #[cfg(desktop)]
@@ -19,8 +20,8 @@ pub mod whisper_server;
 
 use audio::AudioManager;
 use models::{
-    AppDataSnapshot, AppSettings, AsrModelInfo, AudioDeviceInfo, AudioSourceMode,
-    CalendarEventMock, ChatAnswer, ChatHistoryItem, DictionaryEntry, Folder,
+    AppDataSnapshot, AppSettings, AsrModelInfo, AudioCaptureCapabilities, AudioDeviceInfo,
+    AudioSourceMode, CalendarEventMock, ChatAnswer, ChatHistoryItem, DictionaryEntry, Folder,
     IntegrationAdapterInfo, LiveAssistResult, Note, Recipe, RecordingStatus, StorageStats,
 };
 use notion::NotionTarget;
@@ -695,6 +696,11 @@ mod recording_asr_tests {
 }
 
 #[tauri::command]
+fn get_audio_capture_capabilities() -> AudioCaptureCapabilities {
+    audio::capture_capabilities()
+}
+
+#[tauri::command]
 async fn start_recording(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -708,6 +714,60 @@ async fn start_recording(
     };
     validate_recording_asr(&settings, &asr::list_models(&settings))?;
     audio::stop_mic_test();
+
+    #[cfg(target_os = "android")]
+    let status = {
+        let decision = if source_mode != AudioSourceMode::Mic {
+            {
+                let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+                audio.prepare_android_system_audio_sink();
+            }
+            let include_mic = source_mode == AudioSourceMode::Both;
+            let initial_notif = recording_notification::build_notification_payload(
+                &[],
+                false,
+                &settings.ui_language,
+                settings.show_transcript_on_lock_screen,
+            );
+            let attempt = tokio::task::spawn_blocking(move || {
+                android_audio::start_system_audio_capture(include_mic, &initial_notif)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                audio::SystemAudioCaptureAttempt::CaptureFailed(format!("join_error: {e}"))
+            });
+            let decision = audio::resolve_android_source_fallback(source_mode, attempt);
+            if decision.effective_mode == AudioSourceMode::Mic {
+                android_audio::unregister_sink();
+                android_audio::stop_system_audio_capture(false);
+            }
+            decision
+        } else {
+            audio::FallbackDecision {
+                effective_mode: AudioSourceMode::Mic,
+                fallback_reason_code: None,
+                fallback_detail: None,
+            }
+        };
+        let res = {
+            let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+            audio.start_with_decision(
+                decision,
+                device_id,
+                settings.mic_gain,
+                settings.system_gain,
+            )
+        };
+        match res {
+            Ok(st) => st,
+            Err(err) => {
+                android_audio::unregister_sink();
+                android_audio::stop_system_audio_capture(false);
+                return Err(err);
+            }
+        }
+    };
+    #[cfg(not(target_os = "android"))]
     let status = {
         let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
         audio.start(
@@ -1030,10 +1090,46 @@ fn pause_recording(state: State<AppState>) -> RecordingStatus {
 }
 
 #[tauri::command]
-fn resume_recording(state: State<AppState>) -> RecordingStatus {
+async fn resume_recording(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        let paused_sys_mode = {
+            let audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+            audio.paused_system_audio_mode()
+        };
+        if let Some(sys_mode) = paused_sys_mode {
+            let (ui_language, show_on_lock_screen) = {
+                let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    data.settings.ui_language.clone(),
+                    data.settings.show_transcript_on_lock_screen,
+                )
+            };
+            let include_mic = sys_mode == AudioSourceMode::Both;
+            let notif = recording_notification::build_notification_payload(
+                &[],
+                false,
+                &ui_language,
+                show_on_lock_screen,
+            );
+            let attempt = tokio::task::spawn_blocking(move || {
+                android_audio::start_system_audio_capture(include_mic, &notif)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                audio::SystemAudioCaptureAttempt::CaptureFailed(format!("join_error: {e}"))
+            });
+            let decision = audio::resolve_android_source_fallback(sys_mode, attempt);
+            if decision.effective_mode == AudioSourceMode::Mic {
+                android_audio::stop_system_audio_capture(true);
+                let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+                audio.apply_android_resume_fallback(&decision);
+            }
+        }
+    }
     let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).resume();
     state.recording_notification.on_paused_changed(false);
-    status
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1059,6 +1155,7 @@ fn resize_recording_overlay(
 
 #[tauri::command]
 fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingStatus {
+    let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).stop();
     state.recording_notification.on_recording_stopped();
     let note_id = state
         .active_recording_note_id
@@ -1080,7 +1177,7 @@ fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingSta
         drop(data);
         let _ = win.hide();
     }
-    state.audio.lock().unwrap_or_else(|e| e.into_inner()).stop()
+    status
 }
 
 #[tauri::command]
@@ -3141,6 +3238,7 @@ pub fn run() {
             delete_chat_history_items,
             save_popup_chat_sessions,
             list_audio_devices,
+            get_audio_capture_capabilities,
             start_recording,
             pause_recording,
             resume_recording,

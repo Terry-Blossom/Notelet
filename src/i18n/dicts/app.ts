@@ -100,4 +100,20 @@ export const dict: Record<string, string> = {
   '自動要約を実行できませんでした: LLMが未設定です。設定画面の「エージェント (LLM)」でプロバイダーを設定してください。':
     'Could not auto-generate summary: LLM is not configured. Select a provider under Settings → Agent (LLM).',
   '要約の自動生成に失敗しました: {0}': 'Auto-summary failed: {0}',
+  'Android 9 以下のため本体音声を録音できません。マイク録音に切り替えて継続します。':
+    'System audio capture is not supported on Android 9 or earlier. Continuing with microphone recording.',
+  '本体音声の録音許可が拒否されました。マイク録音に切り替えて継続します。':
+    'System audio capture permission was denied. Continuing with microphone recording.',
+  '本体音声の取得に失敗しました（{0}）。マイク録音に切り替えて継続します。':
+    'Failed to capture system audio ({0}). Continuing with microphone recording.',
+  '本体音声の取得に失敗しました。マイク録音に切り替えて継続します。':
+    'Failed to capture system audio. Continuing with microphone recording.',
+  '本体音声の録音を開始できなかったため、マイク録音に切り替えて継続します。':
+    'Could not start system audio capture. Continuing with microphone recording.',
+  '本体の音・両方の録音は Android 10（API 29）以上で利用できます。現在はマイク録音のみ使用できます。':
+    'System audio and mixed recording require Android 10 (API 29) or later. Only microphone recording is available on this device.',
+  'マイク・本体の音・両方から録音ソースを選べます（Android 10 以上では録音開始時に許可ダイアログが表示されます）':
+    'Choose between microphone, system audio, or both (Android 10+ shows a permission prompt when recording starts)',
+  'マイク・本体の音・両方から録音ソースを選べます':
+    'Choose between microphone, system audio, or both',
 };

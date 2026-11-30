@@ -17,27 +17,56 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RecordingNotificationService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val action = intent?.action
     val state = currentState()
     val notification = buildNotification(this, state)
-    val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-    } else {
-      0
+    val hasRecordAudio = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    val wantMediaProjection = when (action) {
+      ACTION_START_MEDIA_PROJECTION -> true
+      ACTION_DOWNGRADE_MICROPHONE -> false
+      else -> isMediaProjectionActive()
     }
+    val wantMicrophone = when {
+      !wantMediaProjection -> true
+      else -> includeMicrophoneRequested || hasRecordAudio
+    }
+
+    val fgsType = computeForegroundServiceType(
+      sdkInt = Build.VERSION.SDK_INT,
+      includeMediaProjection = wantMediaProjection,
+      includeMicrophone = wantMicrophone && hasRecordAudio,
+    )
+
     try {
       ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+      signalProjectionReady(wantMediaProjection)
     } catch (e: SecurityException) {
-      Log.w(TAG, "Failed to start microphone foreground service", e)
+      Log.w(TAG, "Failed to start recording foreground service (type=$fgsType)", e)
+      signalProjectionReady(false)
+      if (wantMediaProjection) {
+        clearMediaProjectionFlag()
+      }
       active = false
       stopSelf()
       return START_NOT_STICKY
     } catch (e: IllegalStateException) {
       Log.w(TAG, "Foreground service start not allowed in current state", e)
+      signalProjectionReady(false)
+      if (wantMediaProjection) {
+        clearMediaProjectionFlag()
+      }
       active = false
       stopSelf()
       return START_NOT_STICKY
@@ -45,6 +74,7 @@ class RecordingNotificationService : Service() {
 
     // 起動完了前に録音停止が呼ばれていた場合は即座に前景サービスを解除する。
     if (!active) {
+      clearMediaProjectionFlag()
       ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
       stopSelf()
     }
@@ -52,14 +82,16 @@ class RecordingNotificationService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    active = false
+    SystemAudioCaptureBridge.stopCaptureInternal(keepServiceAlive = false)
+    markStopped()
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     stopSelf()
     super.onTaskRemoved(rootIntent)
   }
 
   override fun onDestroy() {
-    active = false
+    SystemAudioCaptureBridge.stopCaptureInternal(keepServiceAlive = false)
+    markStopped()
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     super.onDestroy()
   }
@@ -71,16 +103,35 @@ class RecordingNotificationService : Service() {
     val showOnLockScreen: Boolean,
   )
 
+  private class ProjectionReadySignal {
+    val latch = CountDownLatch(1)
+    val ok = AtomicBoolean(false)
+  }
+
   companion object {
     private const val TAG = "NoteletRecNotify"
     const val CHANNEL_ID = "notelet_recording_transcript"
     const val NOTIFICATION_ID = 41001
     const val ACTION_START = "app.notelet.desktop.action.START_RECORDING_NOTIFICATION"
+    const val ACTION_START_MEDIA_PROJECTION =
+      "app.notelet.desktop.action.START_MEDIA_PROJECTION_SERVICE"
+    const val ACTION_DOWNGRADE_MICROPHONE =
+      "app.notelet.desktop.action.DOWNGRADE_MICROPHONE_SERVICE"
+
+    private const val FOREGROUND_READY_TIMEOUT_MS = 5_000L
 
     private val stateLock = Any()
 
     @Volatile
     private var active = false
+
+    @Volatile
+    private var mediaProjectionActive = false
+
+    @Volatile
+    private var includeMicrophoneRequested = true
+
+    private var pendingProjectionReady: ProjectionReadySignal? = null
 
     private var latestState = NotificationState(
       title = "録音中",
@@ -90,6 +141,14 @@ class RecordingNotificationService : Service() {
     )
 
     internal fun isActive(): Boolean = active
+
+    internal fun isMediaProjectionActive(): Boolean = mediaProjectionActive
+
+    internal fun clearMediaProjectionFlag() {
+      synchronized(stateLock) {
+        mediaProjectionActive = false
+      }
+    }
 
     internal fun updateState(state: NotificationState, markActive: Boolean? = null) {
       synchronized(stateLock) {
@@ -101,12 +160,137 @@ class RecordingNotificationService : Service() {
     }
 
     internal fun markStopped() {
-      synchronized(stateLock) {
+      val signal = synchronized(stateLock) {
         active = false
+        mediaProjectionActive = false
+        val current = pendingProjectionReady
+        pendingProjectionReady = null
+        current
+      }
+      signal?.let {
+        it.ok.set(false)
+        it.latch.countDown()
       }
     }
 
     internal fun currentState(): NotificationState = synchronized(stateLock) { latestState }
+
+    private fun signalProjectionReady(success: Boolean) {
+      val signal = synchronized(stateLock) {
+        val current = pendingProjectionReady
+        pendingProjectionReady = null
+        current
+      }
+      if (signal != null) {
+        signal.ok.set(success)
+        signal.latch.countDown()
+      }
+    }
+
+    internal fun computeForegroundServiceType(
+      sdkInt: Int,
+      includeMediaProjection: Boolean,
+      includeMicrophone: Boolean,
+    ): Int {
+      if (sdkInt >= Build.VERSION_CODES.R) {
+        var type = 0
+        if (includeMicrophone) {
+          type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        if (includeMediaProjection) {
+          type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        }
+        return type
+      }
+      if (sdkInt >= Build.VERSION_CODES.Q && includeMediaProjection) {
+        return ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+      }
+      return 0
+    }
+
+    /**
+     * Android 14+ では MediaProjectionManager.getMediaProjection() を呼ぶ前に
+     * FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION で startForeground() を完了しておく必要がある。
+     */
+    internal fun startWithMediaProjectionAndAwait(
+      context: Context,
+      includeMicrophone: Boolean,
+      initialState: NotificationState,
+    ): Boolean {
+      val appContext = context.applicationContext
+      MainActivity.requestNotificationPermissionIfNeeded()
+
+      val signal = ProjectionReadySignal()
+      synchronized(stateLock) {
+        // 既に録音通知がアクティブな場合（一時停止からの再開など）は最新状態を保つ。
+        if (!active) {
+          latestState = initialState
+        } else {
+          latestState = latestState.copy(
+            title = initialState.title,
+            publicText = initialState.publicText,
+            showOnLockScreen = initialState.showOnLockScreen,
+          )
+        }
+        active = true
+        mediaProjectionActive = true
+        includeMicrophoneRequested = includeMicrophone
+        pendingProjectionReady?.let { stale ->
+          stale.ok.set(false)
+          stale.latch.countDown()
+        }
+        pendingProjectionReady = signal
+      }
+
+      ensureChannel(appContext)
+      val serviceIntent = Intent(appContext, RecordingNotificationService::class.java).apply {
+        action = ACTION_START_MEDIA_PROJECTION
+      }
+      try {
+        ContextCompat.startForegroundService(appContext, serviceIntent)
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to request mediaProjection foreground service", e)
+        signalProjectionReady(false)
+        clearMediaProjectionFlag()
+        return false
+      }
+
+      val completed = try {
+        signal.latch.await(FOREGROUND_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+      }
+      if (!completed || !signal.ok.get()) {
+        clearMediaProjectionFlag()
+        return false
+      }
+      return true
+    }
+
+    /**
+     * 一時停止などで MediaProjection を解放したあと、通知サービス自体は継続しつつ
+     * 前景サービス種別から mediaProjection を外す。
+     */
+    internal fun downgradeToMicrophoneIfActive(context: Context) {
+      val appContext = context.applicationContext
+      val shouldDowngrade = synchronized(stateLock) {
+        val wasProjection = mediaProjectionActive
+        mediaProjectionActive = false
+        active && wasProjection
+      }
+      if (!shouldDowngrade) {
+        return
+      }
+      val serviceIntent = Intent(appContext, RecordingNotificationService::class.java).apply {
+        action = ACTION_DOWNGRADE_MICROPHONE
+      }
+      try {
+        ContextCompat.startForegroundService(appContext, serviceIntent)
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to downgrade foreground service to microphone", e)
+      }
+    }
 
     internal fun ensureChannel(context: Context) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {

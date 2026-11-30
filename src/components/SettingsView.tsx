@@ -15,7 +15,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { AppSettings, AsrModelInfo, AudioDeviceInfo, DEFAULT_SUMMARY_PRESETS, Folder, GpuCapabilities, Note, SecretStatus, StorageStats, SummaryPreset, UpdateCheckResult } from '../types';
+import { AppSettings, AsrModelInfo, AudioCaptureCapabilities, AudioDeviceInfo, AudioSourceMode, DEFAULT_SUMMARY_PRESETS, Folder, GpuCapabilities, Note, SecretStatus, StorageStats, SummaryPreset, UpdateCheckResult } from '../types';
 import { GranolaImportCard } from './GranolaImportCard';
 import { confirmActionDialog } from './ConfirmDialog';
 import { UpdateSettingsPanel } from './settings/UpdateSettingsPanel';
@@ -57,6 +57,7 @@ interface SettingsViewProps {
   onImportNotes?: (notes: Note[]) => Promise<void>;
   onRestoreBackup?: (jsonText: string) => Promise<void>;
   onExportObsidianZip?: () => Promise<string | void> | string | void;
+  audioCaptureCapabilities?: AudioCaptureCapabilities;
 }
 
 type SettingsTab = 'asr' | 'llm' | 'shortcuts' | 'storage' | 'import' | 'update';
@@ -101,9 +102,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onImportNotes,
   onRestoreBackup,
   onExportObsidianZip,
+  audioCaptureCapabilities,
 }) => {
   const mobile = useMobileLayout();
   const android = isAndroidRuntime();
+  const systemAudioDisabled = android && audioCaptureCapabilities?.supports_system_audio === false;
+  const activeSourceMode: AudioSourceMode = systemAudioDisabled
+    ? 'mic'
+    : (settings.audio_source_mode ?? 'mic');
   const [tab, setTab] = useState<SettingsTab>('asr');
   const [asrCategory, setAsrCategory] = useState<AsrCategory>(() => {
     if (isAndroidRuntime()) return 'cloud';
@@ -630,6 +636,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="settings-row">
                   <div className="settings-row-label">
+                    <span className="settings-row-title">{t('録音ソース')}</span>
+                    <span className="text-muted">
+                      {systemAudioDisabled
+                        ? t('本体の音・両方の録音は Android 10（API 29）以上で利用できます。現在はマイク録音のみ使用できます。')
+                        : android
+                          ? t('マイク・本体の音・両方から録音ソースを選べます（Android 10 以上では録音開始時に許可ダイアログが表示されます）')
+                          : t('マイク・本体の音・両方から録音ソースを選べます')}
+                    </span>
+                  </div>
+                  <div className="settings-row-control" style={{ gap: '4px' }}>
+                    {(
+                      [
+                        { id: 'mic', label: t('マイク') },
+                        { id: 'system', label: t('本体音声') },
+                        { id: 'both', label: t('両方') },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`tab-btn ${activeSourceMode === opt.id ? 'active' : ''}`}
+                        style={{ height: '32px', padding: '0 12px', fontSize: '12px' }}
+                        disabled={opt.id !== 'mic' && systemAudioDisabled}
+                        onClick={() => update({ audio_source_mode: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-row-label">
                     <span className="settings-row-title">{t('マイク入力元')}</span>
                     <span className="text-muted">
                       {t('録音前にマイクの反応と、マイク／PC音声（両方録音時）の音量倍率を確認・調整できます')}
@@ -937,7 +976,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {t('高度な音声・認識設定（音量倍率・GPU・話者分離・手動パス）')}
               </summary>
               <div className="settings-advanced-body">
-                <div style={{ display: 'grid', gridTemplateColumns: mobile || android ? '1fr' : '1fr 1fr', gap: '12px', fontSize: '12px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: mobile || systemAudioDisabled ? '1fr' : '1fr 1fr', gap: '12px', fontSize: '12px' }}>
                   <label className="stack-xs">
                     <span className="settings-row-title">{t('マイク音量倍率: {0}x', [(settings.mic_gain ?? 1.0).toFixed(1)])}</span>
                     <input
@@ -949,7 +988,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onChange={(e) => update({ mic_gain: Number(e.target.value) })}
                     />
                   </label>
-                  {!android && (
+                  {!systemAudioDisabled && (
                     <label className="stack-xs">
                       <span className="settings-row-title">{t('システム音声倍率: {0}x', [(settings.system_gain ?? 1.0).toFixed(1)])}</span>
                       <input

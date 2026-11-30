@@ -25,6 +25,7 @@ import {
   AppDataSnapshot,
   AppSettings,
   AsrModelInfo,
+  AudioCaptureCapabilities,
   AudioDeviceInfo,
   AudioSourceMode,
   ChatAnswer,
@@ -56,6 +57,7 @@ import {
   apiGetSnapshot,
   apiListAsrModels,
   apiListAudioDevices,
+  apiGetAudioCaptureCapabilities,
   apiListIntegrationAdapters,
   apiNotionExchangeCode,
   apiNotionOAuthUrl,
@@ -97,6 +99,7 @@ import {
   sanitizeUserErrorText,
 } from './lib/format';
 import { isAndroidRuntime, useMobileLayout } from './lib/platform';
+import { formatSourceFallbackMessage } from './lib/audioSourceFallback';
 import { setLocale, t } from './i18n';
 import { useTauriEvent } from './lib/tauriEvents';
 import { exportNotesAsObsidianZipBytes, mergeNoteletBackupJson } from './lib/noteExportImport';
@@ -171,6 +174,13 @@ const FALLBACK_SETTINGS: AppSettings = {
   enable_gpu_asr: true,
   summary_presets: DEFAULT_SUMMARY_PRESETS,
   preferred_mic_device_id: null,
+  audio_source_mode: 'mic',
+};
+
+const DEFAULT_AUDIO_CAPTURE_CAPABILITIES: AudioCaptureCapabilities = {
+  supports_system_audio: true,
+  android_api_level: null,
+  unsupported_reason: null,
 };
 
 const INITIAL_RECORDING_STATUS: RecordingStatus = {
@@ -645,6 +655,9 @@ const MainApp: React.FC = () => {
   });
   const [models, setModels] = useState<AsrModelInfo[]>([]);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  const [audioCaptureCaps, setAudioCaptureCaps] = useState<AudioCaptureCapabilities>(
+    DEFAULT_AUDIO_CAPTURE_CAPABILITIES
+  );
   const [adapters, setAdapters] = useState<IntegrationAdapterInfo[]>([]);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
   const [mcpPreview, setMcpPreview] = useState('');
@@ -652,16 +665,21 @@ const MainApp: React.FC = () => {
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [recordOptionsOpen, setRecordOptionsOpen] = useState(false);
 
+  const systemAudioDisabled = android && !audioCaptureCaps.supports_system_audio;
+  const effectiveSourceMode: AudioSourceMode = systemAudioDisabled ? 'mic' : sourceMode;
+
   useEffect(() => {
-    if (sourceMode !== 'system') {
+    const saved = snapshot.settings.audio_source_mode;
+    if (saved === 'mic' || saved === 'system' || saved === 'both') {
+      setSourceMode(saved);
+    }
+  }, [snapshot.settings.audio_source_mode]);
+
+  useEffect(() => {
+    if (effectiveSourceMode !== 'system') {
       setSelectedDeviceId(snapshot.settings.preferred_mic_device_id ?? '');
     }
-  }, [snapshot.settings.preferred_mic_device_id, sourceMode]);
-
-  // Android はマイク録音のみ対応。
-  useEffect(() => {
-    if (android && sourceMode !== 'mic') setSourceMode('mic');
-  }, [android, sourceMode]);
+  }, [snapshot.settings.preferred_mic_device_id, effectiveSourceMode]);
 
   useEffect(() => {
     if (!recordOptionsOpen) return;
@@ -819,6 +837,43 @@ const MainApp: React.FC = () => {
   const summarizingInFlightRef = React.useRef<Set<string>>(new Set());
   const settingsRef = React.useRef(snapshot.settings);
   settingsRef.current = snapshot.settings;
+  const lastFallbackNoticeRef = React.useRef<string | null>(null);
+  const maybeShowFallbackNotice = useCallback(
+    (status: RecordingStatus | null | undefined) => {
+      if (!status?.fallback_reason) return;
+      const key = `${status.fallback_reason}:${status.fallback_detail ?? ''}`;
+      if (lastFallbackNoticeRef.current === key) return;
+      lastFallbackNoticeRef.current = key;
+      const msg = formatSourceFallbackMessage(status.fallback_reason, status.fallback_detail);
+      if (msg) setBannerMessage(msg, 'info');
+    },
+    [setBannerMessage]
+  );
+  const handleSelectSourceMode = useCallback(
+    (nextMode: AudioSourceMode) => {
+      if (nextMode !== 'mic' && systemAudioDisabled) return;
+      setSourceMode((prevMode) => {
+        if (prevMode !== nextMode && (prevMode === 'system' || nextMode === 'system')) {
+          setSelectedDeviceId('');
+        }
+        return nextMode;
+      });
+      const nextSettings: AppSettings = {
+        ...settingsRef.current,
+        audio_source_mode: nextMode,
+      };
+      settingsRef.current = nextSettings;
+      setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
+      if (isTauriRuntime()) {
+        void apiSaveSettings(nextSettings)
+          .then((nextSnap) => {
+            if (nextSnap?.settings) setSnapshot(nextSnap);
+          })
+          .catch((error) => setBannerMessage(String(error)));
+      }
+    },
+    [setBannerMessage, systemAudioDisabled]
+  );
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const notionDebounceTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const notionSyncInFlightRef = React.useRef<Set<string>>(new Set());
@@ -1122,10 +1177,11 @@ const MainApp: React.FC = () => {
       return;
     }
     try {
-      const [snapRes, mdlRes, devsRes, secRes, adpRes, mcpRes] = await Promise.allSettled([
+      const [snapRes, mdlRes, devsRes, capsRes, secRes, adpRes, mcpRes] = await Promise.allSettled([
         apiGetSnapshot(),
         apiListAsrModels(),
         apiListAudioDevices(),
+        apiGetAudioCaptureCapabilities(),
         apiGetSecretStatus(),
         apiListIntegrationAdapters(),
         apiGetMcpConfigPreview(),
@@ -1133,6 +1189,13 @@ const MainApp: React.FC = () => {
       if (snapRes.status === 'fulfilled' && snapRes.value) setSnapshot(snapRes.value);
       if (mdlRes.status === 'fulfilled' && Array.isArray(mdlRes.value)) setModels(mdlRes.value);
       if (devsRes.status === 'fulfilled' && Array.isArray(devsRes.value)) setDevices(devsRes.value);
+      if (
+        capsRes.status === 'fulfilled' &&
+        capsRes.value &&
+        typeof capsRes.value.supports_system_audio === 'boolean'
+      ) {
+        setAudioCaptureCaps(capsRes.value);
+      }
       if (secRes.status === 'fulfilled') setSecretStatus(secRes.value ?? null);
       if (adpRes.status === 'fulfilled' && Array.isArray(adpRes.value)) setAdapters(adpRes.value);
       if (mcpRes.status === 'fulfilled' && typeof mcpRes.value === 'string') setMcpPreview(mcpRes.value);
@@ -1301,8 +1364,11 @@ const MainApp: React.FC = () => {
   }, []);
 
   useTauriEvent<RecordingStatus>('recording-status', (status) => {
-    if (status && status.state) setRecStatus(status);
-  }, []);
+    if (status && status.state) {
+      setRecStatus(status);
+      maybeShowFallbackNotice(status);
+    }
+  }, [maybeShowFallbackNotice]);
 
   const uiLanguage = snapshot.settings.ui_language === 'en' ? 'en' : 'ja';
   setLocale(uiLanguage);
@@ -1369,8 +1435,10 @@ const MainApp: React.FC = () => {
         setActiveNoteId(note.id);
         setView('editor');
       }
-      const st = await apiStartRecording(sourceMode, selectedDeviceId || null, note.id);
+      lastFallbackNoticeRef.current = null;
+      const st = await apiStartRecording(effectiveSourceMode, selectedDeviceId || null, note.id);
       setRecStatus(st);
+      maybeShowFallbackNotice(st);
     } catch (e) {
       voiceTypingRef.current = false;
       setBannerMessage(String(e));
@@ -1385,18 +1453,21 @@ const MainApp: React.FC = () => {
     setRecordingNoteId(activeNote?.id || activeNoteId);
     if (!isTauriRuntime()) return;
     try {
+      lastFallbackNoticeRef.current = null;
       const st = await apiStartRecording(
-        sourceMode,
+        effectiveSourceMode,
         selectedDeviceId || null,
         activeNote?.id || activeNoteId
       );
       setRecStatus(st);
+      maybeShowFallbackNotice(st);
     } catch (e) {
       setBannerMessage(String(e));
     }
   };
 
   const handleStopAndFinish = async () => {
+    lastFallbackNoticeRef.current = null;
     const isVoiceTyping = voiceTypingRef.current;
     const finalStatus = isTauriRuntime() ? await apiStopRecording() : recStatus;
     setRecStatus(INITIAL_RECORDING_STATUS);
@@ -1835,6 +1906,7 @@ const MainApp: React.FC = () => {
           secretStatus={secretStatus}
           downloadProgress={downloadProgress}
           updateProgress={updateProgress}
+          audioCaptureCapabilities={audioCaptureCaps}
           onSaveSettings={async (next) => {
             if (isTauriRuntime()) {
               setSnapshot(await apiSaveSettings(next));
@@ -2137,31 +2209,27 @@ const MainApp: React.FC = () => {
                       { id: 'system', label: t('本体音声') },
                       { id: 'both', label: t('両方') },
                     ] as const
-                  )
-                    .filter((opt) => !android || opt.id === 'mic')
-                    .map((opt) => (
+                  ).map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
-                      className={`tab-btn ${sourceMode === opt.id ? 'active' : ''}`}
+                      className={`tab-btn ${effectiveSourceMode === opt.id ? 'active' : ''}`}
                       style={{ flex: 1, height: '28px', padding: '0 8px', fontSize: '12px' }}
-                      onClick={() => {
-                        if (
-                          sourceMode !== opt.id &&
-                          (sourceMode === 'system' || opt.id === 'system')
-                        ) {
-                          setSelectedDeviceId('');
-                        }
-                        setSourceMode(opt.id);
-                      }}
+                      disabled={opt.id !== 'mic' && systemAudioDisabled}
+                      onClick={() => handleSelectSourceMode(opt.id)}
                     >
                       {opt.label}
                     </button>
                   ))}
                 </div>
+                {systemAudioDisabled && (
+                  <p className="text-muted" style={{ margin: '2px 0 0', fontSize: '11px', lineHeight: 1.4 }}>
+                    {t('本体の音・両方の録音は Android 10（API 29）以上で利用できます。現在はマイク録音のみ使用できます。')}
+                  </p>
+                )}
               </div>
 
-              {sourceMode !== 'system' && (
+              {effectiveSourceMode !== 'system' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   <span className="popover-field-label">
                     {t('マイク')}
@@ -2199,7 +2267,7 @@ const MainApp: React.FC = () => {
                 </div>
               )}
 
-              {sourceMode === 'system' && devices.some((d) => d.kind === 'loopback') && (
+              {effectiveSourceMode === 'system' && devices.some((d) => d.kind === 'loopback') && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   <span className="popover-field-label">
                     {t('システム音声')}
@@ -2645,7 +2713,11 @@ const MainApp: React.FC = () => {
               if (isTauriRuntime()) setRecStatus(await apiPauseRecording());
             }}
             onResume={async () => {
-              if (isTauriRuntime()) setRecStatus(await apiResumeRecording());
+              if (isTauriRuntime()) {
+                const st = await apiResumeRecording();
+                setRecStatus(st);
+                maybeShowFallbackNotice(st);
+              }
             }}
             onStopAndFinish={handleStopAndFinish}
             onCopyNotice={async (text) => {
@@ -2977,35 +3049,34 @@ const MainApp: React.FC = () => {
                 ))}
               </select>
             </div>
-            {!android && (
-              <div className="mobile-more-row">
-                <span className="mobile-more-label">{t('録音ソース')}</span>
-                <div style={{ display: 'flex', gap: '4px' }}>
-                  {(
-                    [
-                      { id: 'mic', label: t('マイク') },
-                      { id: 'system', label: t('本体音声') },
-                      { id: 'both', label: t('両方') },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`tab-btn ${sourceMode === opt.id ? 'active' : ''}`}
-                      style={{ height: '32px', padding: '0 12px', fontSize: '12px' }}
-                      onClick={() => {
-                        if (sourceMode !== opt.id && (sourceMode === 'system' || opt.id === 'system')) {
-                          setSelectedDeviceId('');
-                        }
-                        setSourceMode(opt.id);
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+            <div className="mobile-more-row">
+              <span className="mobile-more-label">{t('録音ソース')}</span>
+              <div style={{ display: 'flex', gap: '4px' }}>
+                {(
+                  [
+                    { id: 'mic', label: t('マイク') },
+                    { id: 'system', label: t('本体音声') },
+                    { id: 'both', label: t('両方') },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`tab-btn ${effectiveSourceMode === opt.id ? 'active' : ''}`}
+                    style={{ height: '32px', padding: '0 12px', fontSize: '12px' }}
+                    disabled={opt.id !== 'mic' && systemAudioDisabled}
+                    onClick={() => handleSelectSourceMode(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
-            )}
+              {systemAudioDisabled && (
+                <p className="text-muted" style={{ margin: '4px 0 0', fontSize: '11px', lineHeight: 1.4 }}>
+                  {t('本体の音・両方の録音は Android 10（API 29）以上で利用できます。現在はマイク録音のみ使用できます。')}
+                </p>
+              )}
+            </div>
           </div>
         </div>
       )}

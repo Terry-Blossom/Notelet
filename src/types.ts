@@ -17,6 +17,12 @@ export interface AudioDeviceInfo {
   is_default: boolean;
 }
 
+export interface AudioCaptureCapabilities {
+  supports_system_audio: boolean;
+  android_api_level: number | null;
+  unsupported_reason: string | null;
+}
+
 export interface RecordingStatus {
   state: 'idle' | 'recording' | 'paused' | 'error';
   elapsed_ms: number;
@@ -28,6 +34,8 @@ export interface RecordingStatus {
   error_message: string | null;
   recovery_hint: string | null;
   temp_wav_path: string | null;
+  fallback_reason?: string | null;
+  fallback_detail?: string | null;
 }
 
 export interface AsrModelInfo {
@@ -210,6 +218,7 @@ export interface AppSettings {
   auto_share_slack_folder_ids?: string[];
   calendar_reminder_enabled?: boolean;
   preferred_mic_device_id?: string | null;
+  audio_source_mode?: AudioSourceMode;
   /** Android: 録音中の常時通知にロック画面でも文字起こし内容を表示する（既定 OFF）。 */
   show_transcript_on_lock_screen?: boolean;
   device_id?: string | null;

@@ -3,6 +3,7 @@ import {
   AppDataSnapshot,
   AppSettings,
   AsrModelInfo,
+  AudioCaptureCapabilities,
   AudioDeviceInfo,
   AudioSourceMode,
   CalendarEventItem,
@@ -82,6 +83,10 @@ export async function apiDeleteChatHistoryItems(itemIds: string[]): Promise<AppD
 
 export async function apiListAudioDevices(): Promise<AudioDeviceInfo[]> {
   return invoke<AudioDeviceInfo[]>('list_audio_devices');
+}
+
+export async function apiGetAudioCaptureCapabilities(): Promise<AudioCaptureCapabilities> {
+  return invoke<AudioCaptureCapabilities>('get_audio_capture_capabilities');
 }
 
 export async function apiStartRecording(
