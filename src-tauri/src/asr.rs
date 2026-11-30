@@ -12,14 +12,18 @@ use tauri::Emitter;
 use uuid::Uuid;
 
 mod cloud;
+mod stepfun;
 
 pub use cloud::test_cloud_asr_connection;
+pub(crate) use stepfun::{
+    classify_live_transcribe_error, LiveChunkQueue, PendingLiveChunk,
+};
 
 static STEPFUN_USE_CN_ENDPOINT: AtomicBool = AtomicBool::new(false);
 
 fn cloud_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
+    CLIENT.get_or_init(stepfun::build_cloud_http_client)
 }
 
 fn configure_bg_command(cmd: &mut Command) {
@@ -1823,141 +1827,8 @@ pub async fn transcribe_wav_with_progress(
             Ok((segs, false, model.name))
         }
         AsrProviderKind::CloudStepFun => {
-            let api_key = secrets::get_secret("stepfun_api_key")?
-                .ok_or_else(|| "StepFun APIキーが設定されていません。設定＞音声認識＞クラウド API から登録してください。".to_string())?;
-            let api_key = api_key.trim().to_string();
-            let (local_wav, should_cleanup) = ensure_local_wav(wav_path).await?;
-            let bytes_res = fs::read(&local_wav);
-            if should_cleanup {
-                let _ = fs::remove_file(&local_wav);
-            }
-            let bytes = bytes_res.map_err(|e| format!("音声読み込み失敗: {e}"))?;
-            let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-
-            // stepaudio-2.5-asr officially only supports Chinese & English, which causes
-            // Japanese speech to be transcribed into Chinese characters.
-            // Use stepaudio-3-asr-max (StepFun's multilingual ASR model) whenever Japanese
-            // or auto-detect is selected, or when explicitly chosen.
-            let is_ja_or_multilingual = settings.language.is_empty()
-                || settings.language == "ja"
-                || settings.language == "auto";
-            let candidate_models: Vec<&str> = if model.id == "stepfun-stepaudio-3-asr-max" {
-                vec!["stepaudio-3-asr-max"]
-            } else if is_ja_or_multilingual {
-                vec!["stepaudio-3-asr-max", "stepaudio-2.5-asr"]
-            } else {
-                vec!["stepaudio-2.5-asr"]
-            };
-
-            let client = cloud_http_client();
-            let endpoints = if STEPFUN_USE_CN_ENDPOINT.load(Ordering::Relaxed) {
-                [
-                    ("https://api.stepfun.com/v1/audio/asr/sse", true),
-                    ("https://api.stepfun.ai/v1/audio/asr/sse", false),
-                    ("https://api.stepfun.ai/step_plan/v1/audio/asr/sse", false),
-                ]
-            } else {
-                [
-                    ("https://api.stepfun.ai/v1/audio/asr/sse", false),
-                    ("https://api.stepfun.com/v1/audio/asr/sse", true),
-                    ("https://api.stepfun.ai/step_plan/v1/audio/asr/sse", false),
-                ]
-            };
-            let mut last_status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
-            let mut last_body = String::new();
-            let mut success_body: Option<String> = None;
-
-            'model_loop: for api_model in &candidate_models {
-                let mut transcription = serde_json::json!({
-                    "model": api_model,
-                    "enable_itn": true,
-                });
-                if settings.language != "auto" {
-                    let lang = if settings.language.is_empty() {
-                        "ja"
-                    } else {
-                        settings.language.as_str()
-                    };
-                    transcription["language"] = serde_json::json!(lang);
-                }
-
-                let payload = serde_json::json!({
-                    "audio": {
-                        "data": &audio_b64,
-                        "input": {
-                            "transcription": transcription,
-                            "format": {
-                                "type": "wav"
-                            }
-                        }
-                    }
-                });
-
-                for (endpoint, is_cn) in &endpoints {
-                    let resp = client
-                        .post(*endpoint)
-                        .bearer_auth(&api_key)
-                        .header("Accept", "text/event-stream")
-                        .json(&payload)
-                        .send()
-                        .await
-                        .map_err(|e| format!("StepFun ASR 通信エラー: {e}"))?;
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    if status.is_success() {
-                        STEPFUN_USE_CN_ENDPOINT.store(*is_cn, Ordering::Relaxed);
-                        success_body = Some(body);
-                        break 'model_loop;
-                    }
-                    last_status = status;
-                    last_body = body;
-                    if status == reqwest::StatusCode::UNAUTHORIZED
-                        || status == reqwest::StatusCode::FORBIDDEN
-                    {
-                        continue;
-                    }
-                    // If the model itself isn't enabled (400/404), try fallback model
-                    if status == reqwest::StatusCode::BAD_REQUEST
-                        || status == reqwest::StatusCode::NOT_FOUND
-                    {
-                        continue 'model_loop;
-                    }
-                    break 'model_loop;
-                }
-            }
-
-            let body = match success_body {
-                Some(b) => b,
-                None => {
-                    if last_status == reqwest::StatusCode::UNAUTHORIZED
-                        || last_status == reqwest::StatusCode::FORBIDDEN
-                    {
-                        return Err(format!(
-                            "StepFun ASR API エラー ({last_status}): StepFun APIキーが正しいか確認し、設定＞音声認識＞クラウド API で再保存してください。({last_body})"
-                        ));
-                    }
-                    return Err(format!("StepFun ASR API エラー ({last_status}): {last_body}"));
-                }
-            };
-
-            let mut segs = parse_stepfun_sse_response(&body)?;
-            let force_jp_kanji = settings.language.is_empty() || settings.language == "ja";
-            if force_jp_kanji {
-                segs.retain(|seg| {
-                    let t = seg.text.trim();
-                    !t.is_empty()
-                        && !is_silence_hallucination(t)
-                        && !is_likely_chinese_misrecognition(t)
-                });
-            }
-            for seg in &mut segs {
-                if force_jp_kanji
-                    || (settings.language == "auto" && contains_japanese_kana(&seg.text))
-                {
-                    seg.text = normalize_simplified_to_jp_shinjitai(&seg.text);
-                }
-            }
-            Ok((segs, false, model.name))
+            stepfun::transcribe_stepfun_wav(cloud_http_client(), wav_path, settings, &model, None)
+                .await
         }
         AsrProviderKind::CloudDeepgram => {
             let api_key = secrets::get_secret("deepgram_api_key")?
@@ -2157,85 +2028,6 @@ pub async fn transcribe_wav_with_progress(
             Ok((segs, false, model.name))
         }
     }
-}
-
-fn parse_stepfun_sse_response(body: &str) -> Result<Vec<TranscriptSegment>, String> {
-    let mut done_text: Option<String> = None;
-    let mut delta_acc = String::new();
-
-    for line in body.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let data = rest.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(data) {
-            let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if ev_type == "error" || v.get("error").is_some() {
-                let msg = v
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .or_else(|| {
-                        v.get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(|m| m.as_str())
-                    })
-                    .unwrap_or(data);
-                return Err(format!("StepFun ASR エラー: {msg}"));
-            }
-            if ev_type == "transcript.text.done" {
-                if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
-                    let t = t.trim();
-                    if !t.is_empty() {
-                        done_text = Some(t.to_string());
-                    }
-                }
-            } else if ev_type == "transcript.text.delta" {
-                if let Some(d) = v.get("delta").and_then(|t| t.as_str()) {
-                    delta_acc.push_str(d);
-                }
-            } else if done_text.is_none() {
-                if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
-                    let t = t.trim();
-                    if !t.is_empty() {
-                        done_text = Some(t.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut final_text = done_text.unwrap_or_else(|| delta_acc.trim().to_string());
-    if final_text.is_empty() {
-        if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-            if v.get("error").is_some() {
-                let msg = v
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or(body.trim());
-                return Err(format!("StepFun ASR エラー: {msg}"));
-            }
-            if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
-                final_text = t.trim().to_string();
-            }
-        }
-    }
-
-    let final_text = final_text.trim();
-    if final_text.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(vec![TranscriptSegment {
-        id: Uuid::new_v4().to_string(),
-        start_ms: 0,
-        end_ms: 1000,
-        speaker: String::new(),
-        text: final_text.to_string(),
-    }])
 }
 
 fn contains_japanese_kana(text: &str) -> bool {
