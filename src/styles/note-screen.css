@@ -168,6 +168,7 @@
 }
 
 .note-title-input {
+  display: block;
   width: 100%;
   border: none;
   background: transparent;
@@ -178,6 +179,10 @@
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ns-text-primary);
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .note-title-input::placeholder {

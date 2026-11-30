@@ -808,4 +808,75 @@ describe('Regression fixes for #25-#31', () => {
       expect(onSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ ui_language: 'ja' }));
     });
   });
+
+  it('#124: note title uses auto-resizing textarea, confirms on Enter, and ignores Enter during IME composition', () => {
+    const note = makeNote({ title: '初期タイトル' });
+    const onUpdateNote = vi.fn();
+
+    render(
+      <NoteEditorView
+        note={note}
+        allNotes={[note]}
+        folders={[{ id: 'personal', name: '個人', is_shared: false, permission: 'owner' }]}
+        settings={baseSettings}
+        recipes={[]}
+        secretStatus={null}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSaveToNotion={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText('ノートタイトル') as HTMLTextAreaElement;
+    expect(textarea.tagName).toBe('TEXTAREA');
+    expect(textarea.rows).toBe(1);
+    expect(textarea).toHaveClass('note-title-input');
+
+    // scrollHeight に合わせて高さが自動調整されること
+    Object.defineProperty(textarea, 'scrollHeight', { configurable: true, value: 84 });
+    fireEvent.input(textarea);
+    expect(textarea.style.height).toBe('84px');
+
+    const blurSpy = vi.spyOn(textarea, 'blur');
+    fireEvent.focus(textarea);
+    fireEvent.change(textarea, { target: { value: '  2026年Q4 プロダクト定例ミーティング  ' } });
+    onUpdateNote.mockClear();
+
+    // IME 変換中の Enter では確定・blur しないこと
+    const composingEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(composingEvent, 'isComposing', { value: true });
+    textarea.dispatchEvent(composingEvent);
+    expect(composingEvent.defaultPrevented).toBe(false);
+    expect(blurSpy).not.toHaveBeenCalled();
+    expect(onUpdateNote).not.toHaveBeenCalled();
+
+    // 通常の Enter では改行抑止して確定・blur すること
+    const confirmEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    textarea.dispatchEvent(confirmEvent);
+    expect(confirmEvent.defaultPrevented).toBe(true);
+    expect(blurSpy).toHaveBeenCalledTimes(1);
+    expect(onUpdateNote).toHaveBeenCalledWith(
+      expect.objectContaining({ title: '2026年Q4 プロダクト定例ミーティング' })
+    );
+  });
 });

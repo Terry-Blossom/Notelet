@@ -337,6 +337,7 @@ html.android-runtime .main-area {
 
 .app-shell.mobile .note-title-input {
   font-size: 20px;
+  line-height: 1.35;
 }
 
 .app-shell.mobile .note-meta-pills {

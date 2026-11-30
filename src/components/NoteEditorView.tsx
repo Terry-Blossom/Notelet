@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -232,8 +232,23 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   // Inline title editing with Enter confirm / Esc cancel
   const [titleDraft, setTitleDraft] = useState(note.title);
   const titleSnapshotRef = useRef(note.title);
-  const titleInputRef = useRef<HTMLInputElement>(null);
+  const titleInputRef = useRef<HTMLTextAreaElement>(null);
   const skipTitleBlurSaveRef = useRef(false);
+
+  const adjustTitleHeight = useCallback(() => {
+    const el = titleInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    if (el.scrollHeight > 0) {
+      el.style.height = `${el.scrollHeight}px`;
+    }
+  }, []);
+
+  useEffect(() => {
+    adjustTitleHeight();
+    window.addEventListener('resize', adjustTitleHeight);
+    return () => window.removeEventListener('resize', adjustTitleHeight);
+  }, [titleDraft, note.id, viewingFolderId, adjustTitleHeight]);
 
   useEffect(() => {
     setViewingFolderId(null);
@@ -1014,8 +1029,11 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
   };
 
-  const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter') {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
       e.preventDefault();
       const trimmed = titleDraft.trim();
       titleSnapshotRef.current = trimmed;
@@ -2107,13 +2125,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           <>
         {/* Header */}
         <header className="note-header">
-          <input
+          <textarea
             ref={titleInputRef}
-            type="text"
+            rows={1}
             aria-label={t('ノートタイトル')}
             className="note-title-input"
             value={titleDraft}
             placeholder={t('無題のノート')}
+            onInput={adjustTitleHeight}
             onFocus={() => {
               titleSnapshotRef.current = titleDraft;
             }}
