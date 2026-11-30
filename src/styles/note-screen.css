@@ -514,6 +514,14 @@
   min-width: 210px;
 }
 
+.note-popover-backdrop {
+  display: none;
+}
+
+.note-popover-header {
+  display: none;
+}
+
 /* Body Scroll Region */
 .note-body-area {
   flex: 1;

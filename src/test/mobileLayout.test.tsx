@@ -414,3 +414,92 @@ describe('#114: note detail portrait reading area, dvh & drawer safe-area', () =
     expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.note-sidebar\s*\{[\s\S]*env\(safe-area-inset-top[\s\S]*env\(safe-area-inset-bottom/);
   });
 });
+
+describe('#121: dismiss note popovers via backdrop, Escape, outside click, and close button', () => {
+  const renderMobileNoteEditor = () => {
+    setMobileViewport(true);
+    const folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }];
+    const note: Note = {
+      ...createEmptyNote('personal'),
+      id: 'n-pop-1',
+      title: '共有テスト',
+      segments: [{ id: 's1', start_ms: 0, end_ms: 2000, text: 'テスト発言', speaker: '' }],
+    };
+    return render(
+      <div className="app-shell mobile">
+        <NoteEditorView
+          note={note}
+          folders={folders}
+          settings={TEST_SETTINGS}
+          recipes={[]}
+          secretStatus={null}
+          transcribing={false}
+          transcribeError={null}
+          onUpdateNote={vi.fn()}
+          onCopyText={vi.fn().mockResolvedValue(undefined)}
+          onPastePrepare={vi.fn().mockResolvedValue(undefined)}
+          onSaveToNotion={vi.fn().mockResolvedValue(undefined)}
+          onSummarize={vi.fn().mockResolvedValue(undefined)}
+          onDraftFollowup={vi.fn().mockResolvedValue('')}
+          onRunRecipe={vi.fn().mockResolvedValue('')}
+          onSaveRecipe={vi.fn().mockResolvedValue(undefined)}
+          onChatNote={vi.fn().mockResolvedValue({ answer: '', citations: [] })}
+          onShareSlack={vi.fn().mockResolvedValue(undefined)}
+          onSendWebhook={vi.fn().mockResolvedValue(undefined)}
+          onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
+          onGoSettings={vi.fn()}
+        />
+      </div>
+    );
+  };
+
+  it('closes share popover by backdrop click, Escape key, outside pointer, and header close button', () => {
+    const { container } = renderMobileNoteEditor();
+    const shareBtn = screen.getByRole('button', { name: '共有' });
+
+    // 1. Backdrop click closes share popover
+    fireEvent.click(shareBtn);
+    expect(screen.getByRole('dialog', { name: '共有オプション' })).toBeInTheDocument();
+    const backdrop = container.querySelector('.note-popover-backdrop') as HTMLElement;
+    expect(backdrop).not.toBeNull();
+    fireEvent.click(backdrop);
+    expect(screen.queryByRole('dialog', { name: '共有オプション' })).not.toBeInTheDocument();
+
+    // 2. Escape key closes share popover
+    fireEvent.click(shareBtn);
+    expect(screen.getByRole('dialog', { name: '共有オプション' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '共有オプション' })).not.toBeInTheDocument();
+
+    // 3. Header close button closes share popover
+    fireEvent.click(shareBtn);
+    const dialog = screen.getByRole('dialog', { name: '共有オプション' });
+    const closeBtn = dialog.querySelector('.note-popover-header button[aria-label="閉じる"]') as HTMLButtonElement;
+    expect(closeBtn).not.toBeNull();
+    fireEvent.click(closeBtn);
+    expect(screen.queryByRole('dialog', { name: '共有オプション' })).not.toBeInTheDocument();
+
+    // 4. Outside mousedown closes folder popover
+    const folderBtn = container.querySelector('.note-meta-pill-wrap button') as HTMLButtonElement;
+    fireEvent.click(folderBtn);
+    expect(screen.getByRole('menu', { name: 'フォルダ選択' })).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('menu', { name: 'フォルダ選択' })).not.toBeInTheDocument();
+  });
+
+  it('closes calendar and export popovers with Escape and renders mobile backdrop CSS', () => {
+    renderMobileNoteEditor();
+    fireEvent.click(screen.getByRole('button', { name: '詳細' }));
+    fireEvent.click(screen.getByRole('button', { name: '予定紐付け' }));
+    expect(screen.getByRole('menu', { name: 'カレンダー予定を選択' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: 'カレンダー予定を選択' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '文字起こしをエクスポート' }));
+    expect(screen.getByRole('menu', { name: '文字起こしをエクスポート' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: '文字起こしをエクスポート' })).not.toBeInTheDocument();
+
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.note-popover-backdrop\s*\{[\s\S]*position:\s*fixed/);
+  });
+});

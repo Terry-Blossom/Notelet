@@ -286,6 +286,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [notionPreviewOpen, setNotionPreviewOpen] = useState(false);
+  const folderMenuWrapRef = useRef<HTMLDivElement>(null);
+  const calendarMenuWrapRef = useRef<HTMLDivElement>(null);
+  const shareWrapRef = useRef<HTMLDivElement>(null);
+  const exportWrapRef = useRef<HTMLDivElement>(null);
   const [notionBusy, setNotionBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   // Recording / processing / playback state
@@ -322,6 +326,44 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [summaryPresets, selectedTemplateId]);
   const [calendarMenuOpen, setCalendarMenuOpen] = useState<boolean>(false);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventItem[]>([]);
+
+  const anyPopoverOpen = shareOpen || folderMenuOpen || calendarMenuOpen || exportMenuOpen;
+  const closeAllPopovers = () => {
+    setShareOpen(false);
+    setFolderMenuOpen(false);
+    setCalendarMenuOpen(false);
+    setExportMenuOpen(false);
+  };
+
+  useEffect(() => {
+    if (!anyPopoverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeAllPopovers();
+      }
+    };
+    const onOutsidePointer = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        folderMenuWrapRef.current?.contains(target) ||
+        calendarMenuWrapRef.current?.contains(target) ||
+        shareWrapRef.current?.contains(target) ||
+        exportWrapRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeAllPopovers();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onOutsidePointer);
+    document.addEventListener('touchstart', onOutsidePointer, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onOutsidePointer);
+      document.removeEventListener('touchstart', onOutsidePointer);
+    };
+  }, [anyPopoverOpen]);
   const [streamingChatText, setStreamingChatText] = useState<string>('');
   const [viewerNote, setViewerNote] = useState<Note | null>(null);
   const [viewerLoading, setViewerLoading] = useState<boolean>(false);
@@ -2208,13 +2250,15 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               />
             </label>
 
-            <div className="note-meta-pill-wrap">
+            <div ref={folderMenuWrapRef} className="note-meta-pill-wrap">
               <button
                 type="button"
                 className="note-meta-pill"
                 aria-expanded={folderMenuOpen}
                 onClick={() => {
-                  setFolderMenuOpen((o) => !o);
+                  const next = !folderMenuOpen;
+                  closeAllPopovers();
+                  setFolderMenuOpen(next);
                 }}
               >
                 <FolderIcon size={15} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
@@ -2223,6 +2267,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
               {folderMenuOpen && folders.length > 0 && (
                 <div className="note-popover compact" role="menu" aria-label={t('フォルダ選択')}>
+                  <div className="note-popover-header">
+                    <span className="note-popover-title">{t('フォルダ選択')}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      aria-label={t('閉じる')}
+                      onClick={() => setFolderMenuOpen(false)}
+                    >
+                      <X size={16} strokeWidth={1.75} />
+                    </button>
+                  </div>
                   {folders.map((f) => (
                     <button
                       key={f.id}
@@ -2462,7 +2517,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               )}
 
               {/* Calendar Event Linking Pill */}
-              <div className="note-meta-pill-wrap">
+              <div ref={calendarMenuWrapRef} className="note-meta-pill-wrap">
                 <button
                   type="button"
                   className="note-meta-pill"
@@ -2470,6 +2525,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   aria-expanded={calendarMenuOpen}
                   onClick={async () => {
                     const nextOpen = !calendarMenuOpen;
+                    closeAllPopovers();
                     setCalendarMenuOpen(nextOpen);
                     if (nextOpen) {
                       if (isTauriRuntime()) {
@@ -2495,6 +2551,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     role="menu"
                     aria-label={t('カレンダー予定を選択')}
                   >
+                    <div className="note-popover-header">
+                      <span className="note-popover-title">{t('カレンダー予定を選択')}</span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        aria-label={t('閉じる')}
+                        onClick={() => setCalendarMenuOpen(false)}
+                      >
+                        <X size={16} strokeWidth={1.75} />
+                      </button>
+                    </div>
                     <div style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600, color: 'var(--ns-text-muted)' }}>
                       {t('現在の会議・予定から自動セット')}
                     </div>
@@ -2707,7 +2774,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
 
             {/* Share Pill */}
-            <div className="note-share-wrap">
+            <div ref={shareWrapRef} className="note-share-wrap">
               <div className="note-share-pill">
                 <button
                   type="button"
@@ -2715,7 +2782,11 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   aria-expanded={shareOpen}
                   aria-label={t('共有')}
                   title={t('共有')}
-                  onClick={() => setShareOpen((o) => !o)}
+                  onClick={() => {
+                    const next = !shareOpen;
+                    closeAllPopovers();
+                    setShareOpen(next);
+                  }}
                 >
                   <Upload size={15} strokeWidth={1.75} aria-hidden="true" />
                 </button>
@@ -2723,6 +2794,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
               {shareOpen && (
                 <div className="note-popover right" role="dialog" aria-label={t('共有オプション')}>
+                  <div className="note-popover-header">
+                    <span className="note-popover-title">{t('共有オプション')}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      aria-label={t('閉じる')}
+                      onClick={() => setShareOpen(false)}
+                    >
+                      <X size={16} strokeWidth={1.75} />
+                    </button>
+                  </div>
                   <button
                     type="button"
                     className="note-sidebar-item"
@@ -3050,14 +3132,18 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                         )}
                       </div>
                       {displayedSegments.length > 0 && (
-                        <div className="note-export-wrap">
+                        <div ref={exportWrapRef} className="note-export-wrap">
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
                             aria-expanded={exportMenuOpen}
                             aria-haspopup="menu"
                             aria-label={t('文字起こしをエクスポート')}
-                            onClick={() => setExportMenuOpen((open) => !open)}
+                            onClick={() => {
+                              const next = !exportMenuOpen;
+                              closeAllPopovers();
+                              setExportMenuOpen(next);
+                            }}
                           >
                             <Download size={13} strokeWidth={1.75} aria-hidden="true" />
                             <span>{t('エクスポート')}</span>
@@ -3069,6 +3155,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                               role="menu"
                               aria-label={t('文字起こしをエクスポート')}
                             >
+                              <div className="note-popover-header">
+                                <span className="note-popover-title">{t('文字起こしをエクスポート')}</span>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-icon"
+                                  aria-label={t('閉じる')}
+                                  onClick={() => setExportMenuOpen(false)}
+                                >
+                                  <X size={16} strokeWidth={1.75} />
+                                </button>
+                              </div>
                               {(
                                 [
                                   { fmt: 'srt', label: t('SRT 字幕 (.srt)') },
@@ -3285,6 +3382,15 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         </>
         )}
       </div>
+
+      {/* Mobile Popover Backdrop */}
+      {anyPopoverOpen && (
+        <div
+          className="note-popover-backdrop"
+          aria-hidden="true"
+          onClick={closeAllPopovers}
+        />
+      )}
 
       {/* Notion Duplicate-Prevention Preview Dialog */}
       {notionPreviewOpen && (
