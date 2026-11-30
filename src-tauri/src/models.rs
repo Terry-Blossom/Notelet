@@ -102,6 +102,16 @@ pub struct NotionSyncState {
     pub last_synced_at: Option<String>,
     pub status: String, // "not_synced" | "syncing" | "synced" | "failed"
     pub last_error: Option<String>,
+    /// 最後に Notion へ正常保存したときの内容フィンガープリント。
+    /// 変更が無いノートを再同期しないために使う。
+    #[serde(default)]
+    pub last_synced_fingerprint: Option<String>,
+    /// 連続失敗回数。指数バックオフの計算に使う。
+    #[serde(default)]
+    pub retry_count: u32,
+    /// 次に自動再試行してよい時刻（RFC3339）。
+    #[serde(default)]
+    pub next_retry_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

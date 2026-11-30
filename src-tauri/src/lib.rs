@@ -112,18 +112,12 @@ fn persist_note(state: &State<AppState>, mut note: Note) -> Result<Note, String>
     }
 
     if let Some(existing) = data.notes.iter().find(|n| n.id == id) {
-        let content_changed = existing.title != note.title
-            || existing.folder_id != note.folder_id
-            || existing.tags != note.tags
-            || existing.participants != note.participants
-            || existing.manual_notes != note.manual_notes
-            || existing.segments != note.segments
-            || existing.summary != note.summary
-            || existing.decisions != note.decisions
-            || existing.action_items != note.action_items
-            || existing.follow_up_draft != note.follow_up_draft;
-        if content_changed && note.notion_sync.status == "synced" {
-            note.notion_sync.status = "not_synced".to_string();
+        if notion_synced_content_changed(existing, &note) {
+            if note.notion_sync.status == "synced" {
+                mark_notion_pending(&mut note);
+            } else {
+                clear_notion_retry(&mut note);
+            }
         }
     }
 
@@ -304,6 +298,73 @@ fn merge_note_chat_sessions(
     changed
 }
 
+const NOTION_RETRY_BASE_MS: i64 = 5_000;
+const NOTION_RETRY_MAX_MS: i64 = 300_000;
+
+fn notion_retry_delay_ms(retry_count: u32) -> i64 {
+    let exponent = retry_count.saturating_sub(1).min(6);
+    NOTION_RETRY_BASE_MS
+        .saturating_mul(1i64 << exponent)
+        .min(NOTION_RETRY_MAX_MS)
+}
+
+fn clear_notion_retry(note: &mut Note) {
+    note.notion_sync.retry_count = 0;
+    note.notion_sync.next_retry_at = None;
+}
+
+fn mark_notion_pending(note: &mut Note) {
+    note.notion_sync.status = "not_synced".to_string();
+    clear_notion_retry(note);
+}
+
+fn mark_notion_sync_failed(note: &mut Note, error: String) {
+    let attempts = note.notion_sync.retry_count.saturating_add(1);
+    let next_at = chrono::Utc::now()
+        + chrono::Duration::milliseconds(notion_retry_delay_ms(attempts));
+    note.notion_sync.status = "failed".to_string();
+    note.notion_sync.last_error = Some(error);
+    note.notion_sync.retry_count = attempts;
+    note.notion_sync.next_retry_at = Some(next_at.to_rfc3339());
+}
+
+fn notion_retry_is_due(note: &Note) -> bool {
+    let Some(ref next_at) = note.notion_sync.next_retry_at else {
+        return true;
+    };
+    chrono::DateTime::parse_from_rfc3339(next_at)
+        .map(|dt| dt <= chrono::Utc::now())
+        .unwrap_or(true)
+}
+
+fn notion_synced_content_changed(existing: &Note, incoming: &Note) -> bool {
+    // Notion に実際に書き出される内容だけを比較する。
+    // タグ・参加者・ピン留めなどのメタデータ変更で不要な再同期を起こさない。
+    existing.title != incoming.title
+        || existing.created_at != incoming.created_at
+        || existing.folder_id != incoming.folder_id
+        || existing.manual_notes != incoming.manual_notes
+        || existing.segments != incoming.segments
+        || existing.summary != incoming.summary
+}
+
+fn notion_pull_reference_timestamp(note: &Note) -> String {
+    if note.notion_sync.status == "synced" {
+        if let Some(ref synced_at) = note.notion_sync.last_synced_at {
+            let synced_ms = parse_rfc3339_millis(synced_at);
+            if synced_ms > 0 && synced_ms >= parse_rfc3339_millis(&note.updated_at) {
+                return synced_at.clone();
+            }
+        }
+    }
+    note.updated_at.clone()
+}
+
+fn notion_push_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
 type NormalizedChatSession = (String, String, Vec<(String, String, String)>);
 
 fn sessions_equal_for_sync(
@@ -356,7 +417,10 @@ fn apply_popup_chat_sessions_update(
     for nid in &dirty_note_ids {
         if let Some(note) = data.notes.iter_mut().find(|n| n.id == *nid) {
             if note.notion_sync.status == "synced" {
-                note.notion_sync.status = "not_synced".to_string();
+                mark_notion_pending(note);
+            } else {
+                // 新しいチャット内容はバックオフ待ちを解除してよい。
+                clear_notion_retry(note);
             }
             note.updated_at = now.clone();
         }
@@ -1603,28 +1667,28 @@ fn strip_local_note_body(note: &mut Note) {
     note.storage_mode = "notion_only".to_string();
 }
 
-async fn hydrate_notion_only_body_before_push(note: &mut Note) {
+async fn hydrate_notion_only_body_before_push(note: &mut Note) -> Result<(), String> {
     if note.storage_mode != "notion_only" {
-        return;
+        return Ok(());
     }
     if !note.summary.is_empty() || !note.manual_notes.is_empty() || !note.segments.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(ref page_id) = note.notion_sync.page_id else {
-        return;
+        return Ok(());
     };
-    if let Ok(page) = notion::fetch_notion_page_for_viewer(page_id).await {
-        if note.title.trim().is_empty() && !page.title.trim().is_empty() {
-            note.title = page.title;
-        }
-        note.summary = page.summary;
-        note.manual_notes = page.manual_notes;
-        note.segments = page.segments;
+    // 本文の取得に失敗したまま空の本文を書き込むと、Notion 側の内容を消してしまう。
+    let page = notion::fetch_notion_page_for_viewer(page_id).await?;
+    if note.title.trim().is_empty() && !page.title.trim().is_empty() {
+        note.title = page.title;
     }
+    note.summary = page.summary;
+    note.manual_notes = page.manual_notes;
+    note.segments = page.segments;
+    Ok(())
 }
 
-#[tauri::command]
-async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result<Note, String> {
+async fn push_note_to_notion_locked(state: &AppState, note_id: &str) -> Result<Note, String> {
     let (settings, mut note, folder_name, chat_sessions) = {
         let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         let n = data
@@ -1643,7 +1707,42 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
         (data.settings.clone(), n, fname, chats)
     };
 
-    hydrate_notion_only_body_before_push(&mut note).await;
+    // 前回成功時から変更が無ければ、Notion への通信を一切行わない。
+    if note.notion_sync.status == "synced"
+        && note.notion_sync.page_id.is_some()
+        && note.notion_sync.last_synced_fingerprint.is_some()
+    {
+        return Ok(note);
+    }
+
+    if let Err(err) = hydrate_notion_only_body_before_push(&mut note).await {
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
+            mark_notion_sync_failed(latest, err.clone());
+        }
+        let _ = storage::save_snapshot(&data);
+        return Err(err);
+    }
+
+    let fingerprint = notion::note_sync_fingerprint(&note, &folder_name, &chat_sessions);
+    if notion::note_content_matches_last_sync(&note, &folder_name, &chat_sessions) {
+        // 状態だけが not_synced / failed に戻っている場合は、再送せず状態を揃える。
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        let result_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
+            latest.notion_sync.status = "synced".to_string();
+            latest.notion_sync.last_error = None;
+            clear_notion_retry(latest);
+            latest.clone()
+        } else {
+            note.notion_sync.status = "synced".to_string();
+            note.notion_sync.last_error = None;
+            clear_notion_retry(&mut note);
+            storage::upsert_note(&mut data, note.clone());
+            note
+        };
+        storage::save_snapshot(&data)?;
+        return Ok(result_note);
+    }
 
     match notion::save_note_to_notion(&note, &folder_name, &chat_sessions, &settings).await {
         Ok((page_id, page_url, synced_at)) => {
@@ -1657,10 +1756,13 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
                 latest.notion_sync.database_id = Some(settings.notion_target_id.clone());
                 latest.notion_sync.last_synced_at = Some(synced_at);
                 latest.notion_sync.last_error = None;
+                latest.notion_sync.last_synced_fingerprint = Some(fingerprint);
                 if locally_edited_during_sync {
-                    latest.notion_sync.status = "not_synced".to_string();
+                    // 同期中にローカル編集された内容は未同期のまま残す。
+                    mark_notion_pending(latest);
                 } else {
                     latest.notion_sync.status = "synced".to_string();
+                    clear_notion_retry(latest);
                     strip_local_note_body(latest);
                 }
                 latest.clone()
@@ -1671,6 +1773,8 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
                 note.notion_sync.last_synced_at = Some(synced_at);
                 note.notion_sync.status = "synced".to_string();
                 note.notion_sync.last_error = None;
+                note.notion_sync.last_synced_fingerprint = Some(fingerprint);
+                clear_notion_retry(&mut note);
                 strip_local_note_body(&mut note);
                 storage::upsert_note(&mut data, note.clone());
                 note
@@ -1682,17 +1786,27 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
         Err(err) => {
             let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
-                latest.notion_sync.status = "failed".to_string();
-                latest.notion_sync.last_error = Some(err.clone());
+                mark_notion_sync_failed(latest, err.clone());
             } else {
-                note.notion_sync.status = "failed".to_string();
-                note.notion_sync.last_error = Some(err.clone());
+                mark_notion_sync_failed(&mut note, err.clone());
                 storage::upsert_note(&mut data, note);
             }
             let _ = storage::save_snapshot(&data);
             Err(err)
         }
     }
+}
+
+async fn push_note_to_notion(state: &AppState, note_id: &str) -> Result<Note, String> {
+    // 同じノート（および他のノート）への Notion 書き込みを直列化し、
+    // 新規ページの二重作成やブロック更新の競合を防ぐ。
+    let _guard = notion_push_lock().lock().await;
+    push_note_to_notion_locked(state, note_id).await
+}
+
+#[tauri::command]
+async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result<Note, String> {
+    push_note_to_notion(state.inner(), &note_id).await
 }
 
 #[tauri::command]
@@ -1752,6 +1866,8 @@ async fn set_note_storage_mode(
         (data.settings.clone(), n, fname, chats)
     };
 
+    let _notion_guard = notion_push_lock().lock().await;
+    let notion_fingerprint = notion::note_sync_fingerprint(&note, &folder_name, &chat_sessions);
     let notion_sync_update = if notion_only {
         if note.notion_sync.page_id.is_none() || note.notion_sync.status != "synced" {
             let (page_id, page_url, synced_at) =
@@ -1791,6 +1907,8 @@ async fn set_note_storage_mode(
             "synced".to_string()
         };
         latest.notion_sync.last_error = None;
+        latest.notion_sync.last_synced_fingerprint = Some(notion_fingerprint);
+        clear_notion_retry(latest);
     }
     if notion_only {
         if locally_edited {
@@ -1839,7 +1957,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
         let mut map = std::collections::HashMap::new();
         for n in &data.notes {
             if let Some(ref pid) = n.notion_sync.page_id {
-                map.insert(pid.clone(), n.updated_at.clone());
+                map.insert(pid.clone(), notion_pull_reference_timestamp(n));
             }
         }
         (data.settings.clone(), map)
@@ -1862,7 +1980,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                 let pid = n.notion_sync.page_id.as_ref()?;
                 let db_matches = n.notion_sync.database_id.as_deref() == Some(settings.notion_target_id.as_str());
                 if db_matches && n.notion_sync.status == "synced" && !pulled_page_ids.contains(pid) {
-                    Some((n.id.clone(), pid.clone(), n.updated_at.clone()))
+                    Some((n.id.clone(), pid.clone(), notion_pull_reference_timestamp(n)))
                 } else {
                     None
                 }
@@ -1880,7 +1998,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
     }
 
     let mut pages_to_archive_in_notion: Vec<String> = Vec::new();
-    let mut notes_to_push_to_notion: Vec<(Note, String, Vec<models::PopupChatSession>)> = Vec::new();
+    let mut notes_to_push_to_notion: Vec<String> = Vec::new();
 
     {
         let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -1939,7 +2057,18 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                                 .map(|f| f.name.clone())
                                 .unwrap_or_else(|| "一般".to_string());
                             let chats = note_chat_sessions_for(&data.popup_chat_sessions, &existing_clone.id);
-                            notes_to_push_to_notion.push((existing_clone, folder_name, chats));
+                            if notion::note_content_matches_last_sync(
+                                &existing_clone,
+                                &folder_name,
+                                &chats,
+                            ) {
+                                let n = &mut data.notes[idx];
+                                n.notion_sync.status = "synced".to_string();
+                                n.notion_sync.last_error = None;
+                                clear_notion_retry(n);
+                            } else if notion_retry_is_due(&existing_clone) {
+                                notes_to_push_to_notion.push(existing_clone.id);
+                            }
                         }
                         continue;
                     }
@@ -1958,6 +2087,8 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                         id
                     };
                     let existing_note_id = data.notes[idx].id.clone();
+                    let fingerprint =
+                        notion::note_sync_fingerprint(&note, &space_name, &pulled_chats);
                     let existing_n = &mut data.notes[idx];
                     existing_n.title = note.title;
                     existing_n.folder_id = resolved_folder_id;
@@ -1965,6 +2096,9 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                     strip_local_note_body(existing_n);
                     existing_n.notion_sync.status = "synced".to_string();
                     existing_n.notion_sync.last_error = None;
+                    existing_n.notion_sync.last_synced_at = Some(existing_n.updated_at.clone());
+                    existing_n.notion_sync.last_synced_fingerprint = Some(fingerprint);
+                    clear_notion_retry(existing_n);
                     merge_note_chat_sessions(&mut data.popup_chat_sessions, &existing_note_id, pulled_chats);
                     continue;
                 }
@@ -1997,23 +2131,10 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
     for pid in pages_to_archive_in_notion {
         let _ = notion::archive_notion_page(&pid).await;
     }
-    for (mut local_note, folder_name, chats) in notes_to_push_to_notion {
-        hydrate_notion_only_body_before_push(&mut local_note).await;
-        if let Ok((page_id, page_url, synced_at)) =
-            notion::save_note_to_notion(&local_note, &folder_name, &chats, &settings).await
-        {
-            let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = data.notes.iter_mut().find(|n| n.id == local_note.id) {
-                n.notion_sync.page_id = Some(page_id);
-                n.notion_sync.page_url = Some(page_url);
-                n.notion_sync.database_id = Some(settings.notion_target_id.clone());
-                n.notion_sync.last_synced_at = Some(synced_at);
-                n.notion_sync.status = "synced".to_string();
-                n.notion_sync.last_error = None;
-                strip_local_note_body(n);
-            }
-            let _ = storage::save_snapshot(&data);
-        }
+    for note_id in notes_to_push_to_notion {
+        // 既に UI 側の同期が完了している場合も含め、push_note_to_notion が
+        // 最新状態を読み直して「変更なし」なら通信せずに終了する。
+        let _ = push_note_to_notion(&state, &note_id).await;
     }
 
     let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -2860,6 +2981,72 @@ mod tests {
         assert_eq!(existing.len(), 1);
         assert_eq!(existing[0].scope_key, "note:note-1");
         assert_eq!(existing[0].messages.len(), 2);
+    }
+
+    #[test]
+    fn notion_retry_backoff_is_exponential_and_capped() {
+        assert_eq!(notion_retry_delay_ms(1), 5_000);
+        assert_eq!(notion_retry_delay_ms(2), 10_000);
+        assert_eq!(notion_retry_delay_ms(3), 20_000);
+        assert_eq!(notion_retry_delay_ms(4), 40_000);
+        assert_eq!(notion_retry_delay_ms(20), NOTION_RETRY_MAX_MS);
+    }
+
+    #[test]
+    fn notion_failure_waits_for_backoff_and_new_content_clears_it() {
+        let mut note = test_note();
+        mark_notion_sync_failed(&mut note, "temporary failure".to_string());
+
+        assert_eq!(note.notion_sync.status, "failed");
+        assert_eq!(note.notion_sync.retry_count, 1);
+        assert!(note.notion_sync.next_retry_at.is_some());
+        assert!(!notion_retry_is_due(&note));
+
+        note.notion_sync.next_retry_at = Some("2000-01-01T00:00:00Z".to_string());
+        assert!(notion_retry_is_due(&note));
+
+        clear_notion_retry(&mut note);
+        assert_eq!(note.notion_sync.retry_count, 0);
+        assert!(note.notion_sync.next_retry_at.is_none());
+    }
+
+    #[test]
+    fn notion_content_change_ignores_metadata_only_edits() {
+        let previous = test_note();
+        let mut next = previous.clone();
+        next.tags.push("new-tag".to_string());
+        next.participants.push("new-participant".to_string());
+        next.pinned = true;
+        next.follow_up_draft = "changed draft".to_string();
+        next.updated_at = "later".to_string();
+        assert!(!notion_synced_content_changed(&previous, &next));
+
+        next.summary = "new summary".to_string();
+        assert!(notion_synced_content_changed(&previous, &next));
+    }
+
+    #[test]
+    fn pull_reference_uses_last_synced_time_for_synced_notes() {
+        let mut note = test_note();
+        note.updated_at = "2026-01-01T00:00:00Z".to_string();
+        note.notion_sync.status = "synced".to_string();
+        note.notion_sync.last_synced_at = Some("2026-01-01T00:10:00Z".to_string());
+        assert_eq!(
+            notion_pull_reference_timestamp(&note),
+            "2026-01-01T00:10:00Z"
+        );
+
+        note.updated_at = "2026-01-01T00:20:00Z".to_string();
+        assert_eq!(
+            notion_pull_reference_timestamp(&note),
+            "2026-01-01T00:20:00Z"
+        );
+
+        note.notion_sync.status = "not_synced".to_string();
+        assert_eq!(
+            notion_pull_reference_timestamp(&note),
+            "2026-01-01T00:20:00Z"
+        );
     }
 
     #[test]

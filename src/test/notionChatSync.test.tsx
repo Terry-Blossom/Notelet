@@ -16,7 +16,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => () => {}),
 }));
 
-import { App, mergePulledNotionSnapshot } from '../App';
+import { App, mergePulledNotionSnapshot, notionSyncedContentChanged } from '../App';
 
 const makeSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   plan_tier: 'enterprise',
@@ -158,6 +158,177 @@ describe('#106: Notion chat sync', () => {
     // 同じ内容をもう一度マージしても増えない（重複しない）
     const mergedAgain = mergePulledNotionSnapshot(merged, incoming);
     expect(mergedAgain).toBe(merged);
+  });
+
+  it('keeps a successful sync state when a stale pull with the same updated_at arrives', () => {
+    const syncedNote: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-race',
+      title: '競合テスト',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      notion_sync: {
+        page_id: 'page-race-1',
+        page_url: 'https://notion.so/page-race-1',
+        database_id: 'db-123',
+        last_synced_at: '2026-01-01T00:05:00.000Z',
+        status: 'synced',
+        last_error: null,
+        last_synced_fingerprint: 'fp-1',
+        retry_count: 0,
+        next_retry_at: null,
+      },
+    };
+    const prev: AppDataSnapshot = {
+      notes: [syncedNote],
+      folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }],
+      dictionary: [],
+      recipes: [],
+      settings: makeSettings(),
+      audit_logs: [],
+      chat_history: [],
+      popup_chat_sessions: [],
+    };
+    const stalePull: AppDataSnapshot = {
+      ...prev,
+      notes: [
+        {
+          ...syncedNote,
+          notion_sync: {
+            ...syncedNote.notion_sync,
+            status: 'not_synced',
+            last_synced_at: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      ],
+    };
+
+    expect(mergePulledNotionSnapshot(prev, stalePull)).toBe(prev);
+
+    const newerSync: AppDataSnapshot = {
+      ...prev,
+      notes: [
+        {
+          ...syncedNote,
+          notion_sync: {
+            ...syncedNote.notion_sync,
+            last_synced_at: '2026-01-01T00:10:00.000Z',
+          },
+        },
+      ],
+    };
+    const merged = mergePulledNotionSnapshot(prev, newerSync);
+    expect(merged.notes[0].notion_sync.last_synced_at).toBe(
+      '2026-01-01T00:10:00.000Z'
+    );
+  });
+
+  it('ignores metadata-only edits when deciding whether to re-sync', () => {
+    const note: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-metadata',
+      title: 'メタデータ変更',
+      summary: '要約',
+      tags: ['tag-1'],
+      pinned: false,
+    };
+    const metadataOnly: Note = {
+      ...note,
+      tags: ['tag-1', 'tag-2'],
+      pinned: true,
+      updated_at: '2026-01-02T00:00:00.000Z',
+    };
+    expect(notionSyncedContentChanged(note, metadataOnly)).toBe(false);
+
+    expect(
+      notionSyncedContentChanged(note, { ...note, summary: '新しい要約' })
+    ).toBe(true);
+  });
+
+  it('does not re-sync after success and keeps the pending count at zero', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const note: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-no-resync',
+      title: '再同期しないノート',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      notion_sync: {
+        page_id: null,
+        page_url: null,
+        database_id: null,
+        last_synced_at: null,
+        status: 'not_synced',
+        last_error: null,
+        retry_count: 0,
+        next_retry_at: null,
+      },
+    };
+    let currentSnap: AppDataSnapshot = {
+      notes: [note],
+      folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }],
+      dictionary: [],
+      recipes: [],
+      settings: makeSettings(),
+      audit_logs: [],
+      chat_history: [],
+      popup_chat_sessions: [],
+    };
+    const staleSnap = currentSnap;
+    const syncedNote: Note = {
+      ...note,
+      notion_sync: {
+        ...note.notion_sync,
+        page_id: 'page-no-resync',
+        page_url: 'https://notion.so/page-no-resync',
+        database_id: 'db-123',
+        last_synced_at: '2026-01-01T00:05:00.000Z',
+        status: 'synced',
+        last_synced_fingerprint: 'fp-no-resync',
+      },
+    };
+    const saveCalls: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'get_snapshot':
+          return currentSnap;
+        case 'notion_pull_notes':
+          // 同期開始後に古い状態の Pull 結果が返る競合を再現する。
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return staleSnap;
+        case 'get_secret_status_cmd':
+          return readySecrets;
+        case 'list_asr_models':
+        case 'list_audio_devices':
+        case 'list_integration_adapters':
+          return [];
+        case 'get_mcp_config_preview':
+          return '';
+        case 'notion_save_note': {
+          saveCalls.push(args?.noteId as string);
+          currentSnap = { ...currentSnap, notes: [syncedNote] };
+          return syncedNote;
+        }
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    expect(await screen.findByText('再同期しないノート')).toBeInTheDocument();
+    expect(await screen.findByText('同期待ち 1件')).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(saveCalls).toEqual(['note-no-resync']);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('同期待ち 1件')).not.toBeInTheDocument();
+    });
+
+    // 30 秒タイマーより前に余分な同期が積まれていないこと。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(saveCalls).toEqual(['note-no-resync']);
   });
 
   it('triggers Notion sync automatically when a note chat session is saved', async () => {

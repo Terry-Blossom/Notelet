@@ -288,7 +288,7 @@ pub fn load_snapshot() -> AppDataSnapshot {
         let mut last = w.last_saved.lock().unwrap_or_else(|e| e.into_inner());
         last.clear();
         for note in &snap.notes {
-            last.insert(note.id.clone(), note.updated_at.clone());
+            last.insert(note.id.clone(), note_persistence_version(note));
         }
     }
     snap
@@ -546,26 +546,41 @@ fn snapshot_writer() -> &'static SnapshotWriter {
     })
 }
 
-pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
-    let path = data_file_path();
-    if cfg!(test) {
-        return write_snapshot_to_path(&path, snapshot);
-    }
-    let w = snapshot_writer();
-    let mut last = w.last_saved.lock().unwrap_or_else(|e| e.into_inner());
-    let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
-    let delta = guard.delta.get_or_insert_with(PendingDelta::default);
+fn note_persistence_version(note: &Note) -> String {
+    // WAL は updated_at をバージョンとして差分保存するが、Notion 同期状態や
+    // storage_mode は updated_at を変えずに更新される。それらも差分判定に含め、
+    // 同期成功（page_id / status / last_synced_at）が再起動後に失われないようにする。
+    serde_json::json!([
+        note.updated_at,
+        note.storage_mode,
+        note.notion_sync.status,
+        note.notion_sync.page_id,
+        note.notion_sync.page_url,
+        note.notion_sync.database_id,
+        note.notion_sync.last_synced_at,
+        note.notion_sync.last_error,
+        note.notion_sync.last_synced_fingerprint,
+        note.notion_sync.retry_count,
+        note.notion_sync.next_retry_at,
+    ])
+    .to_string()
+}
+
+fn queue_snapshot_delta(
+    snapshot: &AppDataSnapshot,
+    last: &mut std::collections::HashMap<String, String>,
+    delta: &mut PendingDelta,
+) {
     delta.meta = Some(snapshot_meta(snapshot));
 
     let current_ids: std::collections::HashSet<&str> =
         snapshot.notes.iter().map(|n| n.id.as_str()).collect();
     for note in &snapshot.notes {
-        if last.get(&note.id) != Some(&note.updated_at) {
+        let version = note_persistence_version(note);
+        if last.get(&note.id) != Some(&version) {
             delta.changed.insert(note.id.clone(), note.clone());
             delta.removed.remove(&note.id);
-            delta
-                .versions
-                .insert(note.id.clone(), note.updated_at.clone());
+            delta.versions.insert(note.id.clone(), version);
         }
     }
     let removed_ids: Vec<String> = last
@@ -585,6 +600,18 @@ pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
             last.insert(id.clone(), version.clone());
         }
     }
+}
+
+pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
+    let path = data_file_path();
+    if cfg!(test) {
+        return write_snapshot_to_path(&path, snapshot);
+    }
+    let w = snapshot_writer();
+    let mut last = w.last_saved.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+    let delta = guard.delta.get_or_insert_with(PendingDelta::default);
+    queue_snapshot_delta(snapshot, &mut last, delta);
     guard.seq = guard.seq.wrapping_add(1);    w.cv.notify_all();
     Ok(())
 }
@@ -1130,6 +1157,7 @@ mod migration_tests {
                 last_synced_at: None,
                 status: "not_synced".to_string(),
                 last_error: None,
+                ..Default::default()
             },
             audio_path: None,
             audio_encrypted: false,
@@ -1170,6 +1198,47 @@ mod migration_tests {
 
         std::env::remove_var("NOTELET_DATA_DIR");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notion_sync_state_changes_are_queued_without_updated_at_change() {
+        let mut note = sample_note("a", "A", "2026-01-01T00:00:00Z");
+        let original = note_persistence_version(&note);
+        let mut last = std::collections::HashMap::new();
+        last.insert(note.id.clone(), original);
+
+        let mut delta = PendingDelta::default();
+        queue_snapshot_delta(
+            &AppDataSnapshot {
+                notes: vec![note.clone()],
+                ..default_snapshot()
+            },
+            &mut last,
+            &mut delta,
+        );
+        assert!(!delta.changed.contains_key("a"));
+
+        // updated_at を変えずに同期成功状態だけを更新する。
+        note.notion_sync.page_id = Some("page-1".to_string());
+        note.notion_sync.last_synced_at = Some("2026-01-01T00:05:00Z".to_string());
+        note.notion_sync.status = "synced".to_string();
+        note.notion_sync.last_synced_fingerprint = Some("fingerprint-1".to_string());
+        note.storage_mode = "notion_only".to_string();
+
+        let mut delta = PendingDelta::default();
+        queue_snapshot_delta(
+            &AppDataSnapshot {
+                notes: vec![note.clone()],
+                ..default_snapshot()
+            },
+            &mut last,
+            &mut delta,
+        );
+
+        let queued = delta.changed.get("a").expect("synced note must be journaled");
+        assert_eq!(queued.notion_sync.status, "synced");
+        assert_eq!(queued.notion_sync.page_id.as_deref(), Some("page-1"));
+        assert_eq!(queued.storage_mode, "notion_only");
     }
 
     #[test]

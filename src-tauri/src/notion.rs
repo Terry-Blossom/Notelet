@@ -431,6 +431,105 @@ fn build_children_blocks(
     blocks
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Notion に実際に書き出される内容だけから作るフィンガープリント。
+/// updated_at や同期状態が変わっても内容が同じなら再同期しないために使う。
+pub(crate) fn note_sync_fingerprint(
+    note: &Note,
+    folder_name: &str,
+    chat_sessions: &[PopupChatSession],
+) -> String {
+    let title = if note.title.trim().is_empty() {
+        "無題のノート"
+    } else {
+        note.title.trim()
+    };
+    let folder = if folder_name.trim().is_empty() {
+        "一般"
+    } else {
+        folder_name.trim()
+    };
+
+    let mut sessions: Vec<&PopupChatSession> = chat_sessions
+        .iter()
+        .filter(|s| !s.messages.is_empty())
+        .collect();
+    sessions.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
+    let session_values: Vec<Value> = sessions
+        .iter()
+        .map(|s| {
+            let title = if s.title.trim().is_empty() {
+                "チャット"
+            } else {
+                s.title.trim()
+            };
+            let messages: Vec<Value> = s
+                .messages
+                .iter()
+                .map(|m| {
+                    json!({
+                        "role": m.role,
+                        "text": m.text.trim(),
+                        "created_at": m.created_at.trim(),
+                    })
+                })
+                .collect();
+            json!({
+                "id": s.id,
+                "title": title,
+                "updated_at": s.updated_at.trim(),
+                "messages": messages,
+            })
+        })
+        .collect();
+    let segments: Vec<Value> = note
+        .segments
+        .iter()
+        .map(|s| {
+            json!({
+                "start_ms": s.start_ms,
+                "speaker": s.speaker.trim(),
+                "text": s.text,
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "title": title,
+        "created_at": note.created_at,
+        "folder": folder,
+        "summary": note.summary,
+        "manual_notes": strip_html_to_text(&note.manual_notes),
+        "segments": segments,
+        "chat_sessions": session_values,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("{:016x}", fnv1a64(&bytes))
+}
+
+/// 前回成功時と同じ内容なら Notion への書き込みは不要。
+pub(crate) fn note_content_matches_last_sync(
+    note: &Note,
+    folder_name: &str,
+    chat_sessions: &[PopupChatSession],
+) -> bool {
+    if note.notion_sync.page_id.is_none() {
+        return false;
+    }
+    let Some(ref saved) = note.notion_sync.last_synced_fingerprint else {
+        return false;
+    };
+    saved == &note_sync_fingerprint(note, folder_name, chat_sessions)
+}
+
 async fn resolve_db_title_prop(
     client: &reqwest::Client,
     base_url: &str,
@@ -468,7 +567,7 @@ async fn delete_all_child_blocks(
     base_url: &str,
     token: &str,
     page_id: &str,
-) {
+) -> Result<(), String> {
     let mut cursor: Option<String> = None;
     for _ in 0..20 {
         let blocks_url = if let Some(ref c) = cursor {
@@ -476,28 +575,39 @@ async fn delete_all_child_blocks(
         } else {
             format!("{base_url}/blocks/{page_id}/children?page_size=100")
         };
-        let Ok(list_resp) = client
-            .get(&blocks_url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-            .send()
+        let list_resp = notion_send_with_retry(|| {
+            client
+                .get(&blocks_url)
+                .bearer_auth(token)
+                .header("Notion-Version", NOTION_VERSION)
+        })
+        .await?;
+        if !list_resp.status().is_success() {
+            let status = list_resp.status();
+            let body = list_resp.text().await.unwrap_or_default();
+            return Err(format!("Notion ブロック一覧取得エラー ({status}): {body}"));
+        }
+        let list_json: Value = list_resp
+            .json()
             .await
-        else {
-            break;
-        };
-        let Ok(list_json) = list_resp.json::<Value>().await else {
-            break;
-        };
+            .map_err(|e| format!("Notion ブロック一覧の解析に失敗: {e}"))?;
         if let Some(results) = list_json["results"].as_array() {
             for b in results {
                 if let Some(bid) = b["id"].as_str() {
                     let del_url = format!("{base_url}/blocks/{bid}");
-                    let _ = client
-                        .delete(&del_url)
-                        .bearer_auth(token)
-                        .header("Notion-Version", NOTION_VERSION)
-                        .send()
-                        .await;
+                    let resp = notion_send_with_retry(|| {
+                        client
+                            .delete(&del_url)
+                            .bearer_auth(token)
+                            .header("Notion-Version", NOTION_VERSION)
+                    })
+                    .await?;
+                    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND
+                    {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(format!("Notion ブロック削除エラー ({status}): {body}"));
+                    }
                 }
             }
         }
@@ -510,6 +620,7 @@ async fn delete_all_child_blocks(
             break;
         }
     }
+    Ok(())
 }
 
 pub async fn save_note_to_notion(
@@ -554,67 +665,75 @@ pub(crate) async fn save_note_to_notion_with_base_url(
     // 既に notion_page_id がある場合は重複作成を防ぎ、既存ページのタイトルと全セクション（要約・メモ・文字起こし・チャット履歴）を更新する
     if let Some(ref existing_page_id) = note.notion_sync.page_id {
         let page_url = format!("{base_url}/pages/{existing_page_id}");
-        let resp = client
-            .patch(&page_url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-            .json(&json!({
-                "properties": {
-                    &title_prop_name: {
-                        "title": [{ "text": { "content": title_text } }]
+        let resp = notion_send_mutation_with_retry(|| {
+            client
+                .patch(&page_url)
+                .bearer_auth(token)
+                .header("Notion-Version", NOTION_VERSION)
+                .json(&json!({
+                    "properties": {
+                        &title_prop_name: {
+                            "title": [{ "text": { "content": title_text } }]
+                        }
                     }
-                }
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("Notion 更新通信エラー（ローカルに保持済み・再試行可能）: {e}"))?;
+                }))
+        })
+        .await
+        .map_err(|e| format!("Notion 更新通信エラー（ローカルに保持済み・再試行可能）: {e}"))?;
 
-        if resp.status().is_success() {
-            let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-            let url = v["url"].as_str().unwrap_or("").to_string();
+        // 更新に失敗したときに新規ページ作成へフォールバックすると、
+        // 同じノートのページが Notion 側に増えてしまう。必ずエラーとして返し、
+        // バックオフ付きで既存ページへの更新を再試行する。
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("Notion 更新エラー ({status}): {body}"));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
+        let url = v["url"].as_str().unwrap_or("").to_string();
 
-            delete_all_child_blocks(&client, base_url, token, existing_page_id).await;
+        delete_all_child_blocks(&client, base_url, token, existing_page_id).await?;
 
-            let all_blocks = build_children_blocks(note, folder_name, chat_sessions);
-            let total_pages = write_blocks_with_portal(
+        let all_blocks = build_children_blocks(note, folder_name, chat_sessions);
+        let total_pages = write_blocks_with_portal(
+            &client,
+            base_url,
+            token,
+            existing_page_id,
+            title_text,
+            note,
+            folder_name,
+            &all_blocks,
+        )
+        .await?;
+        if settings.notion_target_type == "database" {
+            let _ = ensure_database_schema_with_base_url(
                 &client,
                 base_url,
                 token,
-                existing_page_id,
-                title_text,
-                note,
-                folder_name,
-                &all_blocks,
+                &settings.notion_target_id,
             )
-            .await?;
-            if settings.notion_target_type == "database" {
-                let _ = ensure_database_schema_with_base_url(
-                    &client,
-                    base_url,
-                    token,
-                    &settings.notion_target_id,
-                )
-                .await;
-                let space_label = if folder_name.trim().is_empty() { "一般" } else { folder_name.trim() };
-                let mut patch_props = json!({
-                    &title_prop_name: { "title": [{ "text": { "content": title_text } }] },
-                    "カテゴリ": { "select": { "name": space_label } },
-                    "ページ数": { "number": total_pages }
-                });
-                if !note.created_at.is_empty() {
-                    patch_props["日付"] = json!({ "date": { "start": note.created_at } });
-                }
-                let _ = client
+            .await;
+            let space_label = if folder_name.trim().is_empty() { "一般" } else { folder_name.trim() };
+            let mut patch_props = json!({
+                &title_prop_name: { "title": [{ "text": { "content": title_text } }] },
+                "カテゴリ": { "select": { "name": space_label } },
+                "ページ数": { "number": total_pages }
+            });
+            if !note.created_at.is_empty() {
+                patch_props["日付"] = json!({ "date": { "start": note.created_at } });
+            }
+            let _ = notion_send_mutation_with_retry(|| {
+                client
                     .patch(format!("{base_url}/pages/{existing_page_id}"))
                     .bearer_auth(token)
                     .header("Notion-Version", NOTION_VERSION)
                     .json(&json!({ "properties": patch_props }))
-                    .send()
-                    .await;
-            }
-
-            return Ok((existing_page_id.clone(), url, Utc::now().to_rfc3339()));
+            })
+            .await;
         }
+
+        return Ok((existing_page_id.clone(), url, Utc::now().to_rfc3339()));
     }
 
     if settings.notion_target_type == "database" {
@@ -678,14 +797,15 @@ pub(crate) async fn save_note_to_notion_with_base_url(
     });
 
     let pages_url = format!("{base_url}/pages");
-    let mut resp = client
-        .post(&pages_url)
-        .bearer_auth(token)
-        .header("Notion-Version", NOTION_VERSION)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("Notion 保存通信エラー（ノートはローカルに安全に保持されています）: {e}"))?;
+    let mut resp = notion_send_mutation_with_retry(|| {
+        client
+            .post(&pages_url)
+            .bearer_auth(token)
+            .header("Notion-Version", NOTION_VERSION)
+            .json(&payload)
+    })
+    .await
+    .map_err(|e| format!("Notion 保存通信エラー（ノートはローカルに安全に保持されています）: {e}"))?;
 
     // DB側のプロパティ名が一致しない(400)場合は、DBスキーマから実際のtitleプロパティ名を取得して再試行
     if resp.status() == reqwest::StatusCode::BAD_REQUEST && settings.notion_target_type == "database" {
@@ -705,14 +825,15 @@ pub(crate) async fn save_note_to_notion_with_base_url(
             "properties": fallback_props,
             "children": initial_children
         });
-        resp = client
-            .post(&pages_url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-            .json(&fallback_payload)
-            .send()
-            .await
-            .map_err(|e| format!("Notion 保存通信エラー: {e}"))?;
+        resp = notion_send_mutation_with_retry(|| {
+            client
+                .post(&pages_url)
+                .bearer_auth(token)
+                .header("Notion-Version", NOTION_VERSION)
+                .json(&fallback_payload)
+        })
+        .await
+        .map_err(|e| format!("Notion 保存通信エラー: {e}"))?;
     }
 
     if !resp.status().is_success() {
@@ -751,14 +872,14 @@ async fn append_blocks_chunked(
 ) -> Result<(), String> {
     let url = format!("{base_url}/blocks/{page_id}/children");
     for chunk in blocks.chunks(100) {
-        let resp = client
-            .patch(&url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-            .json(&json!({ "children": chunk }))
-            .send()
-            .await
-            .map_err(|e| format!("Notion ブロック追記エラー: {e}"))?;
+        let resp = notion_send_mutation_with_retry(|| {
+            client
+                .patch(&url)
+                .bearer_auth(token)
+                .header("Notion-Version", NOTION_VERSION)
+                .json(&json!({ "children": chunk }))
+        })
+        .await?;
         if !resp.status().is_success() {
             let s = resp.status();
             let b = resp.text().await.unwrap_or_default();
@@ -835,13 +956,14 @@ async fn write_blocks_with_portal(
             },
             "children": part_blocks
         });
-        let _ = client
-            .post(&pages_url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-            .json(&child_payload)
-            .send()
-            .await;
+        let _ = notion_send_mutation_with_retry(|| {
+            client
+                .post(&pages_url)
+                .bearer_auth(token)
+                .header("Notion-Version", NOTION_VERSION)
+                .json(&child_payload)
+        })
+        .await;
     }
 
     Ok(total_pages)
@@ -893,6 +1015,36 @@ where
                 return Err(format!("Notion 通信エラー: {e}"));
             }
         }
+    }
+}
+
+async fn notion_send_mutation_with_retry<F>(build_req: F) -> Result<reqwest::Response, String>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    // 429 はリクエストが処理されていないため、書き込み系でも安全に再試行できる。
+    // 5xx / 通信エラーは二重書き込みの可能性があるので再試行しない。
+    let mut attempt = 0u32;
+    loop {
+        let resp = build_req()
+            .send()
+            .await
+            .map_err(|e| format!("Notion 通信エラー: {e}"))?;
+        if resp.status().as_u16() == 429 && attempt < 3 {
+            let retry_after_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(1 + attempt as u64);
+            tokio::time::sleep(std::time::Duration::from_millis(
+                (retry_after_secs * 1000).min(8000),
+            ))
+            .await;
+            attempt += 1;
+            continue;
+        }
+        return Ok(resp);
     }
 }
 
@@ -1336,11 +1488,11 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
             )
         };
 
-        let note = Note {
+        let mut note = Note {
             id: Uuid::new_v4().to_string(),
             title,
             created_at,
-            updated_at,
+            updated_at: updated_at.clone(),
             duration_sec: (parsed.segments.len() as u64) * 5,
             folder_id: "personal".to_string(),
             tags: Vec::new(),
@@ -1359,9 +1511,12 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
                 page_id: Some(page_id),
                 page_url: Some(page_url),
                 database_id: Some(settings.notion_target_id.clone()),
-                last_synced_at: Some(Utc::now().to_rfc3339()),
+                last_synced_at: Some(updated_at),
                 status: "synced".to_string(),
                 last_error: None,
+                last_synced_fingerprint: None,
+                retry_count: 0,
+                next_retry_at: None,
             },
             audio_path: None,
             audio_encrypted: false,
@@ -1369,6 +1524,8 @@ pub(crate) async fn pull_notes_from_notion_with_base_url(
             pinned: false,
             summary_history: Vec::new(),
         };
+        let fingerprint = note_sync_fingerprint(&note, &parsed.space_name, &parsed.chat_sessions);
+        note.notion_sync.last_synced_fingerprint = Some(fingerprint);
         out.push(PulledNotionNote {
             note,
             space_name: parsed.space_name,
@@ -1447,6 +1604,7 @@ mod tests {
         pages: HashMap<String, Value>,
         blocks: HashMap<String, Vec<Value>>,
         deleted_block_ids: Vec<String>,
+        fail_page_patch: bool,
     }
 
     fn normalize_block_for_read(mut block: Value, id: String) -> Value {
@@ -1579,7 +1737,9 @@ mod tests {
                             }
                         } else if method == "PATCH" && path.starts_with("/v1/pages/") {
                             let pid = path.trim_start_matches("/v1/pages/").to_string();
-                            if let Some(p) = guard.pages.get_mut(&pid) {
+                            if guard.fail_page_patch {
+                                (500, json!({ "error": "mock patch failure" }))
+                            } else if let Some(p) = guard.pages.get_mut(&pid) {
                                 if let Some(t) =
                                     body_json["properties"]["Name"]["title"][0]["text"]["content"]
                                         .as_str()
@@ -1800,6 +1960,102 @@ mod tests {
         assert!(pulled[0].blocks_loaded);
         assert_eq!(pulled[0].chat_sessions.len(), 1);
         assert_eq!(pulled[0].chat_sessions[0].messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn existing_page_update_failure_does_not_create_a_duplicate_page() {
+        let mock_state = Arc::new(Mutex::new(MockNotionState::default()));
+        let base_url = spawn_mock_notion_server(Arc::clone(&mock_state)).await;
+        let settings = AppSettings {
+            notion_target_id: "db-mock".to_string(),
+            notion_target_type: "database".to_string(),
+            notion_target_name: "議事録DB".to_string(),
+            ..Default::default()
+        };
+        let mut note = make_test_note();
+
+        let (page_id, _, _) = save_note_to_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &note,
+            "開発",
+            &[],
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page_id, "page-1");
+
+        note.notion_sync.page_id = Some(page_id);
+        note.summary = "更新後の要約".to_string();
+        mock_state.lock().unwrap().fail_page_patch = true;
+
+        let error = save_note_to_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &note,
+            "開発",
+            &[],
+            &settings,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Notion 更新エラー"));
+
+        let guard = mock_state.lock().unwrap();
+        assert_eq!(guard.pages.len(), 1);
+        assert_eq!(guard.next_page_seq, 1);
+    }
+
+    #[test]
+    fn sync_fingerprint_ignores_sync_metadata_but_tracks_content_and_chat() {
+        let mut note = make_test_note();
+        let mut sessions = vec![PopupChatSession {
+            id: "sess-1".to_string(),
+            scope_key: "note:note-chat-1".to_string(),
+            title: "質問".to_string(),
+            updated_at: "2026-01-01T00:20:00.000Z".to_string(),
+            messages: vec![PopupChatMessage {
+                role: "user".to_string(),
+                text: "要点は？".to_string(),
+                citations: Vec::new(),
+                actions: Vec::new(),
+                thinking: None,
+                created_at: "2026-01-01T00:20:00.000Z".to_string(),
+            }],
+        }];
+        let original = note_sync_fingerprint(&note, "開発", &sessions);
+
+        note.updated_at = "2026-01-02T00:00:00.000Z".to_string();
+        note.notion_sync.status = "synced".to_string();
+        note.notion_sync.page_id = Some("page-1".to_string());
+        note.notion_sync.last_synced_at = Some("2026-01-02T00:00:00.000Z".to_string());
+        assert_eq!(
+            note_sync_fingerprint(&note, "開発", &sessions),
+            original,
+            "sync metadata must not trigger a re-sync"
+        );
+        assert!(note_content_matches_last_sync(
+            &Note {
+                notion_sync: NotionSyncState {
+                    last_synced_fingerprint: Some(original.clone()),
+                    ..note.notion_sync.clone()
+                },
+                ..note.clone()
+            },
+            "開発",
+            &sessions
+        ));
+
+        sessions[0].messages.push(PopupChatMessage {
+            role: "assistant".to_string(),
+            text: "回答です。".to_string(),
+            citations: Vec::new(),
+            actions: Vec::new(),
+            thinking: None,
+            created_at: "2026-01-01T00:21:00.000Z".to_string(),
+        });
+        assert_ne!(note_sync_fingerprint(&note, "開発", &sessions), original);
     }
 
     #[test]

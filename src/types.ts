@@ -72,6 +72,9 @@ export interface NotionSyncState {
   last_synced_at: string | null;
   status: 'not_synced' | 'syncing' | 'synced' | 'failed';
   last_error: string | null;
+  last_synced_fingerprint?: string | null;
+  retry_count?: number;
+  next_retry_at?: string | null;
 }
 
 export interface SummaryRevision {
