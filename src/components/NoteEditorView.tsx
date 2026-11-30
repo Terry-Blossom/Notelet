@@ -2213,7 +2213,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               </button>
 
               {folderMenuOpen && folders.length > 0 && (
-                <div className="note-popover" role="menu" aria-label={t('フォルダ選択')} style={{ minWidth: '210px' }}>
+                <div className="note-popover compact" role="menu" aria-label={t('フォルダ選択')}>
                   {folders.map((f) => (
                     <button
                       key={f.id}
@@ -2423,7 +2423,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   className="note-popover"
                   role="menu"
                   aria-label={t('カレンダー予定を選択')}
-                  style={{ minWidth: '256px' }}
                 >
                   <div style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600, color: 'var(--ns-text-muted)' }}>
                     {t('現在の会議・予定から自動セット')}

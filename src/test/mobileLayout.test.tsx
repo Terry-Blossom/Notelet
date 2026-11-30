@@ -1,7 +1,72 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { App } from '../App';
-import { MOBILE_LAYOUT_QUERY } from '../lib/platform';
+import { NoteEditorView } from '../components/NoteEditorView';
+import { createEmptyNote } from '../lib/format';
+import {
+  BREAKPOINT_DESKTOP,
+  BREAKPOINT_MOBILE,
+  BREAKPOINT_NARROW,
+  MOBILE_LAYOUT_QUERY,
+} from '../lib/platform';
+import { setLocale } from '../i18n';
+import { AppSettings, DEFAULT_SUMMARY_PRESETS, Folder, Note } from '../types';
+
+type NodeFs = { readFileSync: (path: URL, encoding: 'utf8') => string };
+const nodeFs = (
+  globalThis as unknown as { process: { getBuiltinModule: (id: string) => NodeFs } }
+).process.getBuiltinModule('node:fs');
+
+const readSrc = (rel: string): string =>
+  nodeFs.readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+const mobileCss = readSrc('../styles/mobile.css');
+const noteScreenCss = readSrc('../styles/note-screen.css');
+const baseCss = readSrc('../styles/base.css');
+
+const TEST_SETTINGS: AppSettings = {
+  plan_tier: 'enterprise',
+  active_asr_model_id: 'whisper-small',
+  active_asr_provider: 'local_whisper',
+  language: 'ja',
+  ui_language: 'ja',
+  allow_cloud_asr: false,
+  llm_provider: 'openai',
+  llm_model: 'gpt-4o-mini',
+  llm_endpoint: '',
+  record_shortcut: 'CommandOrControl+Shift+R',
+  voice_typing_shortcut: 'CommandOrControl+Shift+V',
+  delete_audio_after_transcribe: false,
+  encrypt_retained_audio: true,
+  retention_days: 0,
+  participant_notice_enabled: false,
+  participant_notice_text: '',
+  admin_enforced_notice: false,
+  opt_out_model_training: true,
+  org_opt_out_model_training: true,
+  copy_format: 'markdown',
+  notion_target_id: '',
+  notion_target_type: 'database',
+  notion_target_name: '',
+  notion_mapping: {
+    title_prop: 'Name',
+    date_prop: 'Date',
+    participants_prop: 'Participants',
+    summary_prop: 'Summary',
+    actions_prop: 'Action Items',
+  },
+  whisper_cli_path: '',
+  parakeet_cli_path: '',
+  slack_webhook_configured: false,
+  generic_webhook_url: '',
+  mcp_enabled: false,
+  mcp_scope: 'workspace',
+  active_template_id: 'standard',
+  notion_viewer_mode: false,
+  enable_gpu_asr: true,
+  summary_presets: DEFAULT_SUMMARY_PRESETS,
+  preferred_mic_device_id: null,
+};
 
 const setMobileViewport = (mobile: boolean) => {
   Object.defineProperty(window, 'matchMedia', {
@@ -22,6 +87,7 @@ const setMobileViewport = (mobile: boolean) => {
 
 afterEach(() => {
   setMobileViewport(false);
+  setLocale('ja');
 });
 
 describe('mobile portrait layout', () => {
@@ -70,5 +136,87 @@ describe('mobile portrait layout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'その他' }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
     expect(container.querySelector('.settings-modal-panel')).toBeInTheDocument();
+  });
+});
+
+describe('#111: responsive breakpoints & .note-tablist selector alignment', () => {
+  it('targets .note-tablist (not .note-tabs) with horizontal scroll and has no !important in mobile.css', () => {
+    expect(mobileCss).not.toContain('.note-tabs');
+    expect(mobileCss).toContain('.app-shell.mobile .note-tablist');
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.note-tablist\s*\{[\s\S]*overflow-x:\s*auto/);
+    expect(mobileCss).not.toContain('!important');
+  });
+
+  it('unifies responsive breakpoints to 640px / 900px / 1200px across base.css and note-screen.css', () => {
+    expect(BREAKPOINT_MOBILE).toBe(640);
+    expect(BREAKPOINT_NARROW).toBe(900);
+    expect(BREAKPOINT_DESKTOP).toBe(1200);
+    expect(MOBILE_LAYOUT_QUERY).toBe('(orientation: portrait) and (max-width: 900px)');
+
+    // Legacy misaligned breakpoints removed
+    expect(noteScreenCss).not.toContain('max-width: 1023px');
+    expect(noteScreenCss).not.toContain('max-width: 767px');
+
+    // Unified breakpoints present
+    expect(noteScreenCss).toContain('@media (max-width: 1199px)');
+    expect(noteScreenCss).toContain('@media (max-width: 900px)');
+    expect(noteScreenCss).toContain('@media (max-width: 639px)');
+    expect(baseCss).toContain('@media (max-width: 1199px)');
+    expect(baseCss).toContain('@media (max-width: 900px)');
+    expect(baseCss).toContain('@media (max-width: 639px)');
+  });
+
+  it('renders NoteEditorView .note-tablist and popovers cleanly in both ja and en locales without inline width overrides', () => {
+    const folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }];
+    const note: Note = {
+      ...createEmptyNote('personal'),
+      id: 'n-resp-1',
+      title: 'Quarterly Planning Review',
+    };
+
+    for (const locale of ['ja', 'en'] as const) {
+      setLocale(locale);
+      setMobileViewport(true);
+      const { container, unmount } = render(
+        <div className="app-shell mobile">
+          <NoteEditorView
+            note={note}
+            folders={folders}
+            settings={{ ...TEST_SETTINGS, ui_language: locale }}
+            recipes={[]}
+            secretStatus={null}
+            transcribing={false}
+            transcribeError={null}
+            onUpdateNote={vi.fn()}
+            onCopyText={vi.fn()}
+            onPastePrepare={vi.fn()}
+            onSaveToNotion={vi.fn()}
+            onSummarize={vi.fn()}
+            onDraftFollowup={vi.fn()}
+            onRunRecipe={vi.fn()}
+            onSaveRecipe={vi.fn()}
+            onChatNote={vi.fn()}
+            onShareSlack={vi.fn()}
+            onSendWebhook={vi.fn()}
+            onAddDictionaryTerm={vi.fn()}
+            onGoSettings={vi.fn()}
+          />
+        </div>
+      );
+
+      const tablist = container.querySelector('.note-tablist');
+      expect(tablist).not.toBeNull();
+      expect(tablist?.querySelectorAll('.note-tab').length).toBe(3);
+
+      // Open folder popover and verify no inline minWidth/width overrides mobile CSS
+      const folderBtn = container.querySelector('.note-meta-pill-wrap button') as HTMLButtonElement;
+      fireEvent.click(folderBtn);
+      const popover = container.querySelector('.note-popover') as HTMLElement | null;
+      expect(popover).not.toBeNull();
+      expect(popover?.style.minWidth).toBe('');
+      expect(popover?.style.width).toBe('');
+
+      unmount();
+    }
   });
 });

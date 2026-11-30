@@ -208,6 +208,7 @@
   margin-top: 16px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   position: relative;
 }
@@ -257,6 +258,8 @@
 
 .note-tablist {
   min-height: 40px;
+  max-width: 100%;
+  min-width: 0;
   padding: var(--sp-1);
   border-radius: var(--radius-pill);
   background-color: var(--ns-surface-track);
@@ -478,6 +481,10 @@
   left: auto;
   right: 0;
   min-width: 280px;
+}
+
+.note-popover.compact {
+  min-width: 210px;
 }
 
 /* Body Scroll Region */
@@ -890,8 +897,13 @@
   gap: 12px;
 }
 
-/* Responsive: < 1024px (Icon rail 64px) */
-@media (max-width: 1023px) {
+/* Unified Responsive Breakpoints:
+ * - >= 1200px: Standard desktop (full sidebar + single-row toolbar)
+ * - <= 1199px: Compact desktop (64px icon rail + wrapping toolbar)
+ * - <= 900px: Narrow desktop / split screen (drawer sidebar + compact padding)
+ * - <= 639px: Mobile / portrait narrow (stacked toolbar + scrollable tablist)
+ */
+@media (max-width: 1199px) {
   .note-sidebar {
     width: 64px;
     padding: 16px 8px;
@@ -917,10 +929,21 @@
   .note-sidebar-item.indent {
     padding-left: 0;
   }
+
+  .note-toolbar {
+    flex-wrap: wrap;
+    row-gap: var(--sp-2);
+    height: auto;
+  }
+
+  .note-toolbar-right {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
 }
 
-/* Responsive: < 768px (Drawer + Main padding 20px) */
-@media (max-width: 767px) {
+/* Responsive: <= 900px (Narrow desktop / split screen: Drawer + compact padding) */
+@media (max-width: 900px) {
   .note-sidebar {
     position: fixed;
     left: 0;
@@ -978,35 +1001,85 @@
   }
 
   .note-main {
-    padding: 20px;
+    padding: var(--sp-4) var(--sp-5) var(--sp-4);
+  }
+
+  .note-space-container {
+    padding: var(--sp-4) var(--sp-5);
   }
 
   .note-mobile-bar {
     display: flex;
     align-items: center;
-    margin-bottom: 12px;
+    margin-bottom: var(--sp-2);
+  }
+
+  .note-toolbar {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    height: auto;
+  }
+
+  .note-tablist {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .note-tablist::-webkit-scrollbar {
+    display: none;
+  }
+
+  .note-tab {
+    flex-shrink: 0;
   }
 }
 
-/* Responsive: < 640px */
+/* Responsive: <= 639px (Mobile / very narrow) */
 @media (max-width: 639px) {
-  .note-meta-pills {
-    flex-wrap: wrap;
+  .note-main {
+    padding: var(--sp-3);
+  }
+
+  .note-space-container {
+    padding: var(--sp-4);
   }
 
   .note-toolbar {
     flex-direction: column;
     align-items: stretch;
-    gap: 8px;
+    gap: var(--sp-2);
     height: auto;
+  }
+
+  .note-tablist {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
   }
 
   .note-toolbar-right {
     justify-content: space-between;
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
   }
 
   .note-share-label {
     display: none;
+  }
+
+  .note-popover,
+  .note-popover.right,
+  .note-popover.compact {
+    max-width: calc(100vw - 24px);
+    min-width: 0;
   }
 
   .note-composer-box {

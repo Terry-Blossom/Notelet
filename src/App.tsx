@@ -1923,8 +1923,7 @@ const MainApp: React.FC = () => {
                 <button
                   type="button"
                   aria-label={sidebarCollapsed ? t('サイドバーを開く') : t('サイドバーを閉じる')}
-                  className="btn btn-ghost"
-                  style={{ width: '32px', height: '32px', padding: 0 }}
+                  className="btn btn-ghost btn-icon"
                   onClick={() => setSidebarCollapsed((v) => !v)}
                 >
                   {sidebarCollapsed ? <PanelLeftOpen size={16} strokeWidth={1.5} /> : <PanelLeftClose size={16} strokeWidth={1.5} />}
@@ -1948,11 +1947,11 @@ const MainApp: React.FC = () => {
                 setCommandSearchOpen(true);
               }}
             >
-              <Search size={14} strokeWidth={1.5} />
+              <Search size={14} strokeWidth={1.5} className="shrink-0" />
               <span>{t('ノートや会話を検索...')}</span>
             </button>
 
-            <div className="topbar-right" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div className="topbar-right">
               {(() => {
                 const pendingSyncCount = snapshot.notes.filter(
                   (n) =>
@@ -1964,8 +1963,7 @@ const MainApp: React.FC = () => {
                 return (
                   <button
                     type="button"
-                    className="status-chip warn"
-                    style={{ height: '28px', cursor: 'pointer', border: 'none' }}
+                    className="status-chip warn topbar-sync-btn"
                     title={t('未同期・再試行待ちのノートを今すぐ同期')}
                     onClick={() => void retryPendingNotionSyncs(true)}
                   >
@@ -1976,8 +1974,7 @@ const MainApp: React.FC = () => {
               {!mobile && (
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  style={{ height: '30px', padding: '0 8px', fontSize: '12px' }}
+                  className="btn btn-ghost btn-icon"
                   title={t('キーボードショートカット (?)')}
                   onClick={() => setShortcutsOpen(true)}
                 >
@@ -1986,13 +1983,12 @@ const MainApp: React.FC = () => {
               )}
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm topbar-new-note-btn"
                 aria-label={t('新規ノート')}
-                style={mobile ? { height: '32px', width: '32px', padding: 0, justifyContent: 'center' } : { height: '30px', padding: '0 12px', fontSize: '12px' }}
                 onClick={() => handleCreateManualNote(recordingSpaceId)}
               >
                 <Plus size={14} strokeWidth={1.5} />
-                {!mobile && t('新規ノート')}
+                {!mobile && <span className="topbar-new-note-label">{t('新規ノート')}</span>}
               </button>
             </div>
           </header>
