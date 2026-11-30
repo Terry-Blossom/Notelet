@@ -3219,9 +3219,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               note.segments.some((s) => s.text.trim().length > 0) ||
               externalLiveSegments.some((s) => s.text.trim().length > 0);
             const showSummarizeBtn = !note.summary.trim() && hasTranscript;
-            if (!showSummarizeBtn && chatPopupOpen) return null;
+            if (!showSummarizeBtn || chatPopupOpen) return null;
             return (
-              <div className={`note-summary-prompt-bar ${showSummarizeBtn ? 'has-action' : ''}`}>
+              <div className="note-summary-prompt-bar has-action">
                 {showSummarizeBtn && (
                   <div className="note-summary-popup-row" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <select
