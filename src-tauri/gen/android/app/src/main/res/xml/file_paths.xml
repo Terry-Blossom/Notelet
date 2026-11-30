@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- アプリ内アップデート用 APK の一時置き場のみ公開する。notes/audio/secrets は公開しない。 -->
+<!-- アプリ内アップデート用 APK およびエクスポートファイルのみ公開する。notes/audio/secrets は公開しない。 -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <files-path name="apk_updates" path="Notelet/updates/" />
+  <files-path name="exports" path="Notelet/exports/" />
 </paths>

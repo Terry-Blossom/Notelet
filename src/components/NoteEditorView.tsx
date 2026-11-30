@@ -55,6 +55,8 @@ import {
   formatNoteTimer,
 } from '../lib/format';
 import { sanitizeMemoHtml } from '../lib/sanitizeHtml';
+import { exportTextFile, formatExportSavedMessage } from '../lib/exportFile';
+import { BACK_LAYER, useBackNavigation } from '../lib/backNavigation';
 import { t } from '../i18n';
 import { useTauriEvent } from '../lib/tauriEvents';
 import { NoteChatPopup } from './note-editor/NoteChatPopup';
@@ -480,6 +482,49 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [popupChatSessions, onSavePopupChatSessions]);
   const [lastSessionByScope, setLastSessionByScope] = useState<Record<string, string>>(() => loadLastSessionMap());
   const [chatPopupOpen, setChatPopupOpen] = useState<boolean>(false);
+
+  useBackNavigation(
+    inNoteSearchOpen,
+    'note-in-search',
+    () => setInNoteSearchOpen(false),
+    BACK_LAYER.PANEL
+  );
+  useBackNavigation(
+    historyOpen,
+    'note-history',
+    () => setHistoryOpen(false),
+    BACK_LAYER.PANEL
+  );
+  useBackNavigation(
+    chatPopupOpen,
+    'note-chat-popup',
+    () => setChatPopupOpen(false),
+    BACK_LAYER.PANEL
+  );
+  useBackNavigation(
+    drawerOpen,
+    'note-drawer',
+    () => setDrawerOpen(false),
+    BACK_LAYER.DRAWER
+  );
+  useBackNavigation(
+    shareOpen,
+    'note-share-menu',
+    () => setShareOpen(false),
+    BACK_LAYER.DRAWER
+  );
+  useBackNavigation(
+    exportMenuOpen,
+    'note-export-menu',
+    () => setExportMenuOpen(false),
+    BACK_LAYER.DRAWER
+  );
+  useBackNavigation(
+    notionPreviewOpen,
+    'note-notion-preview',
+    () => setNotionPreviewOpen(false),
+    BACK_LAYER.MODAL
+  );
   const [chatHistoryOpen, setChatHistoryOpen] = useState(false);
   const composerUnifiedRef = useRef<HTMLDivElement | null>(null);
 
@@ -829,7 +874,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}${sep}${String(rem).padStart(3, '0')}`;
   };
 
-  const exportTranscriptAs = (format: 'srt' | 'vtt' | 'txt' | 'md') => {
+  const exportTranscriptAs = async (format: 'srt' | 'vtt' | 'txt' | 'md') => {
     const segs = displayedSegments;
     if (segs.length === 0) {
       notify(t('エクスポートする文字起こしがありません'));
@@ -854,14 +899,24 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     } else {
       content = segs.map((s) => `[${formatNoteTimer(s.start_ms)}] ${s.text.trim()}`).join('\n');
     }
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${baseName}.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
-    notify(t('{0} でエクスポートしました', [format.toUpperCase()]));
+    try {
+      const outcome = await exportTextFile(
+        `${baseName}.${format}`,
+        content,
+        format === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8'
+      );
+      if (outcome.method === 'native') {
+        notify(formatExportSavedMessage(outcome));
+      } else {
+        notify(t('{0} でエクスポートしました', [format.toUpperCase()]));
+      }
+    } catch (err) {
+      notify(
+        t('エクスポートに失敗しました: {0}', [
+          err instanceof Error ? err.message : String(err),
+        ])
+      );
+    }
   };
 
   const dictionaryCandidates = useMemo(() => {

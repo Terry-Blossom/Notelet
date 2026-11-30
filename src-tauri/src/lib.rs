@@ -2087,6 +2087,123 @@ fn export_all_data(state: State<AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn save_export_file(
+    file_name: String,
+    bytes: Vec<u8>,
+    mime_type: Option<String>,
+) -> Result<storage::ExportFileResult, String> {
+    let dest = storage::write_export_file(&file_name, &bytes)?;
+    let path_str = dest.to_string_lossy().to_string();
+    let mime = mime_type
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    #[cfg(target_os = "android")]
+    {
+        match share_android_export(&dest, &mime) {
+            Ok(display_location) => {
+                return Ok(storage::ExportFileResult {
+                    path: path_str,
+                    shared: true,
+                    display_location,
+                });
+            }
+            Err(_) => {
+                return Ok(storage::ExportFileResult {
+                    path: path_str.clone(),
+                    shared: false,
+                    display_location: path_str,
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = mime;
+        Ok(storage::ExportFileResult {
+            path: path_str.clone(),
+            shared: false,
+            display_location: path_str,
+        })
+    }
+}
+
+#[cfg(target_os = "android")]
+fn share_android_export(export_path: &std::path::Path, mime_type: &str) -> Result<String, String> {
+    use jni::objects::{JObject, JString, JValue};
+    use jni::JavaVM;
+
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
+        .map_err(|e| format!("Android JVM 取得失敗: {e}"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("Android スレッド接続失敗: {e}"))?;
+    let context_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+
+    let class_loader = env
+        .call_method(&context_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("ClassLoader 取得失敗: {e}")
+        })?;
+    let class_name = env
+        .new_string("app.notelet.desktop.FileExporter")
+        .map_err(|e| format!("文字列生成失敗: {e}"))?;
+    let exporter_class_obj = env
+        .call_method(
+            &class_loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&class_name)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("FileExporter クラス読み込み失敗: {e}")
+        })?;
+    let exporter_class = jni::objects::JClass::from(exporter_class_obj);
+
+    let path_str = export_path.to_string_lossy();
+    let j_path = env
+        .new_string(path_str.as_ref())
+        .map_err(|e| format!("エクスポートパス文字列生成失敗: {e}"))?;
+    let j_mime = env
+        .new_string(mime_type)
+        .map_err(|e| format!("MIME 型文字列生成失敗: {e}"))?;
+
+    let result_obj = env
+        .call_static_method(
+            exporter_class,
+            "export",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[
+                JValue::Object(&context_obj),
+                JValue::Object(&j_path),
+                JValue::Object(&j_mime),
+            ],
+        )
+        .and_then(|v| v.l());
+
+    match result_obj {
+        Ok(obj) => {
+            let jstr = JString::from(obj);
+            let msg: String = env
+                .get_string(&jstr)
+                .map_err(|e| format!("結果文字列変換失敗: {e}"))?
+                .into();
+            Ok(msg)
+        }
+        Err(e) => {
+            let _ = env.exception_clear();
+            Err(format!("Android 共有シートの起動に失敗しました: {e}"))
+        }
+    }
+}
+
+#[tauri::command]
 fn purge_all_data(state: State<AppState>) -> Result<AppDataSnapshot, String> {
     let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
     for n in &data.notes {
@@ -2631,6 +2748,7 @@ pub fn run() {
             get_mcp_config_preview,
             copy_and_prepare_paste,
             export_all_data,
+            save_export_file,
             purge_all_data,
             get_storage_stats_cmd,
             open_storage_folder_cmd,

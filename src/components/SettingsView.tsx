@@ -50,13 +50,13 @@ interface SettingsViewProps {
   onCheckUpdate: () => Promise<UpdateCheckResult>;
   onInstallUpdate: () => Promise<string>;
   onSetSecret: (key: string, value: string) => Promise<void>;
-  onExportAll: () => Promise<void>;
+  onExportAll: () => Promise<string | void>;
   onPurgeAll: () => Promise<void>;
   folders?: Folder[];
   notes?: Note[];
   onImportNotes?: (notes: Note[]) => Promise<void>;
   onRestoreBackup?: (jsonText: string) => Promise<void>;
-  onExportObsidianZip?: () => void;
+  onExportObsidianZip?: () => Promise<string | void> | string | void;
 }
 
 type SettingsTab = 'asr' | 'llm' | 'shortcuts' | 'storage' | 'import' | 'update';
@@ -1670,12 +1670,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="settings-group-card">
                   <div className="row-center row-wrap">
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={onExportAll}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        try {
+                          const msg = await onExportAll();
+                          if (typeof msg === 'string' && msg) flash(msg);
+                        } catch (err) {
+                          flash(
+                            t('エクスポートに失敗しました: {0}', [
+                              err instanceof Error ? err.message : String(err),
+                            ])
+                          );
+                        }
+                      }}
+                    >
                       {t('全データをJSONエクスポート')}
                     </button>
 
                     {onExportObsidianZip && (
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={onExportObsidianZip}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={async () => {
+                          try {
+                            const msg = await onExportObsidianZip();
+                            if (typeof msg === 'string' && msg) flash(msg);
+                          } catch (err) {
+                            flash(
+                              t('エクスポートに失敗しました: {0}', [
+                                err instanceof Error ? err.message : String(err),
+                              ])
+                            );
+                          }
+                        }}
+                      >
                         {t('Markdown / Obsidian 一括エクスポート (ZIP)')}
                       </button>
                     )}

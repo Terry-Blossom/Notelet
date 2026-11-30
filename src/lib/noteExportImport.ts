@@ -1,7 +1,7 @@
 import { t } from '../i18n';
 import { AppDataSnapshot, DictionaryEntry, Folder, Note, Recipe } from '../types';
 import { formatMs } from './format';
-import { createZipBlob, ZipTextEntry } from './zip';
+import { createZipBytes, ZipTextEntry } from './zip';
 
 const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 
@@ -94,7 +94,7 @@ export function noteToObsidianMarkdown(note: Note, folderName?: string): string 
   return lines.join('\n');
 }
 
-export function exportNotesAsObsidianZip(notes: Note[], folders: Folder[]): Blob {
+export function exportNotesAsObsidianZipBytes(notes: Note[], folders: Folder[]): Uint8Array {
   const folderMap = new Map(folders.map((f) => [f.id, f.name]));
   const usedNames = new Set<string>();
   const entries: ZipTextEntry[] = [];
@@ -116,7 +116,14 @@ export function exportNotesAsObsidianZip(notes: Note[], folders: Folder[]): Blob
     });
   }
 
-  return createZipBlob(entries);
+  return createZipBytes(entries);
+}
+
+export function exportNotesAsObsidianZip(notes: Note[], folders: Folder[]): Blob {
+  const bytes = exportNotesAsObsidianZipBytes(notes, folders);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy], { type: 'application/zip' });
 }
 
 export interface BackupRestoreResult {

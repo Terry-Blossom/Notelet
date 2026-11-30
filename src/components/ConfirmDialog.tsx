@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { t } from '../i18n';
+import { BACK_LAYER, useBackNavigation } from '../lib/backNavigation';
 
 interface ConfirmRequest {
   title: string;
@@ -42,13 +43,21 @@ export const ConfirmDialogHost: React.FC = () => {
     };
   }, []);
 
-  if (!req) return null;
-
   const handleClose = (result: boolean) => {
     const r = req;
+    if (!r) return;
     setReq(null);
     r.resolve(result);
   };
+
+  useBackNavigation(
+    Boolean(req),
+    'confirm-dialog',
+    () => handleClose(false),
+    BACK_LAYER.DIALOG
+  );
+
+  if (!req) return null;
 
   return (
     <div

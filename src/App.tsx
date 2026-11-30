@@ -92,7 +92,13 @@ import { createEmptyNote, findNoteSearchMatches, formatMs } from './lib/format';
 import { isAndroidRuntime, useMobileLayout } from './lib/platform';
 import { setLocale, t } from './i18n';
 import { useTauriEvent } from './lib/tauriEvents';
-import { exportNotesAsObsidianZip, mergeNoteletBackupJson } from './lib/noteExportImport';
+import { exportNotesAsObsidianZipBytes, mergeNoteletBackupJson } from './lib/noteExportImport';
+import {
+  exportBinaryFile,
+  exportTextFile,
+  formatExportSavedMessage,
+} from './lib/exportFile';
+import { BACK_LAYER, useBackNavigation } from './lib/backNavigation';
 import { HomeView } from './components/HomeView';
 import { ConfirmDialogHost } from './components/ConfirmDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -619,6 +625,48 @@ const MainApp: React.FC = () => {
   }, [recordOptionsOpen]);
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const noteReturnViewRef = useRef<NavView>('home');
+  if (view !== 'editor' && view !== 'notes' && view !== 'recording') {
+    noteReturnViewRef.current = view;
+  }
+  const isNoteDetailView = view === 'editor' || view === 'notes';
+
+  useBackNavigation(
+    isNoteDetailView,
+    'note-detail',
+    () => setView(noteReturnViewRef.current),
+    BACK_LAYER.VIEW
+  );
+  useBackNavigation(
+    mobile && moreSheetOpen,
+    'more-sheet',
+    () => setMoreSheetOpen(false),
+    BACK_LAYER.DRAWER
+  );
+  useBackNavigation(
+    recordOptionsOpen,
+    'record-options',
+    () => setRecordOptionsOpen(false),
+    BACK_LAYER.DRAWER
+  );
+  useBackNavigation(
+    settingsOpen,
+    'settings',
+    () => setSettingsOpen(false),
+    BACK_LAYER.MODAL
+  );
+  useBackNavigation(
+    commandSearchOpen,
+    'command-search',
+    () => setCommandSearchOpen(false),
+    BACK_LAYER.MODAL
+  );
+  useBackNavigation(
+    shortcutsOpen,
+    'shortcuts',
+    () => setShortcutsOpen(false),
+    BACK_LAYER.MODAL
+  );
   const [uploadQueueStatus, setUploadQueueStatus] = useState<{
     current: number;
     total: number;
@@ -1575,13 +1623,14 @@ const MainApp: React.FC = () => {
             const json = isTauriRuntime()
               ? await apiExportAllData()
               : JSON.stringify(snapshot, null, 2);
-            const blob = new Blob([json], { type: 'application/json' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = 'notelet-export.json';
-            a.click();
-            URL.revokeObjectURL(url);
+            const outcome = await exportTextFile(
+              'notelet-export.json',
+              json,
+              'application/json'
+            );
+            const msg = formatExportSavedMessage(outcome);
+            setBannerMessage(msg);
+            return msg;
           }}
           onPurgeAll={async () => {
             for (const noteId of Object.keys(notePendingRef.current)) {
@@ -1605,14 +1654,16 @@ const MainApp: React.FC = () => {
               setSnapshot(merged.snapshot);
             }
           }}
-          onExportObsidianZip={() => {
-            const blob = exportNotesAsObsidianZip(snapshot.notes, snapshot.folders);
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = 'notelet-obsidian-markdown.zip';
-            a.click();
-            URL.revokeObjectURL(url);
+          onExportObsidianZip={async () => {
+            const bytes = exportNotesAsObsidianZipBytes(snapshot.notes, snapshot.folders);
+            const outcome = await exportBinaryFile(
+              'notelet-obsidian-markdown.zip',
+              bytes,
+              'application/zip'
+            );
+            const msg = formatExportSavedMessage(outcome);
+            setBannerMessage(msg);
+            return msg;
           }}
         />
       </div>

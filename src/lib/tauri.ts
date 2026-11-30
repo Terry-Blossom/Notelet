@@ -258,8 +258,26 @@ export async function apiCopyAndPreparePaste(text: string): Promise<string> {
   return invoke<string>('copy_and_prepare_paste', { text });
 }
 
+export interface ExportFileResult {
+  path: string;
+  shared: boolean;
+  display_location: string;
+}
+
 export async function apiExportAllData(): Promise<string> {
   return invoke<string>('export_all_data');
+}
+
+export async function apiSaveExportFile(
+  fileName: string,
+  bytes: number[],
+  mimeType?: string
+): Promise<ExportFileResult> {
+  return invoke<ExportFileResult>('save_export_file', {
+    fileName,
+    bytes,
+    mimeType: mimeType ?? null,
+  });
 }
 
 export async function apiPurgeAllData(): Promise<AppDataSnapshot> {

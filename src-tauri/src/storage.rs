@@ -728,6 +728,162 @@ pub fn export_all_json(snapshot: &AppDataSnapshot) -> Result<String, String> {
     serde_json::to_string_pretty(snapshot).map_err(|e| format!("エクスポート生成に失敗: {e}"))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportFileResult {
+    pub path: String,
+    pub shared: bool,
+    pub display_location: String,
+}
+
+pub fn export_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("NOTELET_EXPORT_DIR") {
+        let dir = PathBuf::from(custom);
+        if !dir.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let dir = app_data_dir().join("exports");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let dir = dirs::download_dir()
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(|| app_data_dir().join("exports"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_export_filename(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name);
+    let mut cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    cleaned = cleaned
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim_start_matches('.')
+        .to_string();
+
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "notelet-export.dat".to_string();
+    }
+
+    let (stem, ext) = match cleaned.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < cleaned.len() => {
+            (&cleaned[..idx], Some(&cleaned[idx + 1..]))
+        }
+        _ => (cleaned.as_str(), None),
+    };
+
+    let mut safe_stem = if is_windows_reserved_stem(stem) {
+        format!("_{stem}")
+    } else {
+        stem.to_string()
+    };
+
+    let max_stem_chars = match ext {
+        Some(e) => 120usize.saturating_sub(e.chars().count() + 1).max(16),
+        None => 120,
+    };
+    if safe_stem.chars().count() > max_stem_chars {
+        safe_stem = safe_stem.chars().take(max_stem_chars).collect();
+        safe_stem = safe_stem.trim_end_matches(['.', ' ']).to_string();
+        if safe_stem.is_empty() {
+            safe_stem = "notelet-export".to_string();
+        }
+    }
+
+    match ext {
+        Some(e) => format!("{safe_stem}.{e}"),
+        None => safe_stem,
+    }
+}
+
+pub fn write_export_file_to_dir(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("エクスポート先フォルダの作成に失敗: {e}"))?;
+    let safe_name = sanitize_export_filename(file_name);
+    let mut dest = dir.join(&safe_name);
+    if dest.exists() {
+        let (stem, ext) = match safe_name.rfind('.') {
+            Some(idx) if idx > 0 && idx + 1 < safe_name.len() => {
+                (&safe_name[..idx], Some(&safe_name[idx + 1..]))
+            }
+            _ => (safe_name.as_str(), None),
+        };
+        let mut found = None;
+        for n in 2..=9999 {
+            let candidate_name = match ext {
+                Some(e) => format!("{stem}_{n}.{e}"),
+                None => format!("{stem}_{n}"),
+            };
+            let candidate = dir.join(candidate_name);
+            if !candidate.exists() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        dest = found.unwrap_or_else(|| {
+            let fallback_name = match ext {
+                Some(e) => format!("{stem}_{}.{e}", Uuid::new_v4()),
+                None => format!("{stem}_{}", Uuid::new_v4()),
+            };
+            dir.join(fallback_name)
+        });
+    }
+    if dest.parent() != Some(dir) {
+        return Err("不正なエクスポートファイル名です".to_string());
+    }
+    fs::write(&dest, bytes).map_err(|e| format!("エクスポートファイルの書き込みに失敗: {e}"))?;
+    Ok(dest)
+}
+
+pub fn write_export_file(file_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    write_export_file_to_dir(&export_dir(), file_name, bytes)
+}
+
 pub fn upsert_note(snapshot: &mut AppDataSnapshot, note: Note) {
     snapshot.deleted_notes.retain(|d| d.note_id != note.id);
     if let Some(existing) = snapshot.notes.iter_mut().find(|n| n.id == note.id) {
@@ -1242,6 +1398,35 @@ mod migration_tests {
             &canonical_audio,
             &fs::canonicalize(audio.join("../secret.txt")).unwrap()
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_export_filename_strips_traversal_and_reserved_names() {
+        assert_eq!(sanitize_export_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_export_filename("..\\..\\evil:name?.json"), "evil_name_.json");
+        assert_eq!(sanitize_export_filename("CON.json"), "_CON.json");
+        assert_eq!(sanitize_export_filename(".."), "notelet-export.dat");
+        assert_eq!(sanitize_export_filename("notelet-export.json"), "notelet-export.json");
+        assert_eq!(
+            sanitize_export_filename("notelet-obsidian-markdown.zip"),
+            "notelet-obsidian-markdown.zip"
+        );
+    }
+
+    #[test]
+    fn write_export_file_deduplicates_and_stays_in_dir() {
+        let root = std::env::temp_dir().join(format!("notelet-export-{}", Uuid::new_v4()));
+        let first = write_export_file_to_dir(&root, "notelet-export.json", b"{\"v\":1}").unwrap();
+        let second = write_export_file_to_dir(&root, "notelet-export.json", b"{\"v\":2}").unwrap();
+        let traversal = write_export_file_to_dir(&root, "../escape.zip", b"PK\x05\x06").unwrap();
+
+        assert_eq!(first, root.join("notelet-export.json"));
+        assert_eq!(second, root.join("notelet-export_2.json"));
+        assert_eq!(traversal, root.join("escape.zip"));
+        assert_eq!(fs::read(&first).unwrap(), b"{\"v\":1}");
+        assert_eq!(fs::read(&second).unwrap(), b"{\"v\":2}");
+        assert_eq!(fs::read(&traversal).unwrap(), b"PK\x05\x06");
         let _ = fs::remove_dir_all(&root);
     }
 }
