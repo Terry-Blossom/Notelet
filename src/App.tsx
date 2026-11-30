@@ -619,6 +619,7 @@ const MainApp: React.FC = () => {
   const [initialLoaded, setInitialLoaded] = useState(!isTauriRuntime());
   const [view, setView] = useState<NavView>('home');
   const [noteDrawerOpen, setNoteDrawerOpen] = useState(false);
+  const [chatHistoryDrawerOpen, setChatHistoryDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [recordingStartError, setRecordingStartError] = useState<string | null>(null);
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
@@ -695,6 +696,12 @@ const MainApp: React.FC = () => {
     mobile && moreSheetOpen,
     'more-sheet',
     () => setMoreSheetOpen(false),
+    BACK_LAYER.DRAWER
+  );
+  useBackNavigation(
+    mobile && chatHistoryDrawerOpen,
+    'chat-history-drawer',
+    () => setChatHistoryDrawerOpen(false),
     BACK_LAYER.DRAWER
   );
   useBackNavigation(
@@ -1609,6 +1616,10 @@ const MainApp: React.FC = () => {
     setNoteDrawerOpen(false);
   }, [activeNoteId, view]);
 
+  useEffect(() => {
+    setChatHistoryDrawerOpen(false);
+  }, [view]);
+
   const navItems: { id: NavView; label: string; icon: React.ComponentType<{ size?: number; strokeWidth?: number }> }[] = [
     { id: 'home', label: t('ホーム'), icon: Home },
     { id: 'chat', label: t('チャット'), icon: MessageSquare },
@@ -1625,6 +1636,9 @@ const MainApp: React.FC = () => {
         ? t('録音')
         : navItems.find((n) => n.id === view)?.label ?? t('ホーム');
   const showNoteListTrigger = mobile && isNoteDetailView && Boolean(activeNote);
+  const showChatHistoryTrigger = mobile && view === 'chat';
+  const showListDrawerTrigger = showNoteListTrigger || showChatHistoryTrigger;
+  const listDrawerOpen = showChatHistoryTrigger ? chatHistoryDrawerOpen : noteDrawerOpen;
 
   const handleSaveFolder = async (folder: { id: string; name: string; is_shared: boolean; permission: 'owner' | 'editor' | 'viewer' }) => {
     if (isTauriRuntime()) {
@@ -2051,14 +2065,18 @@ const MainApp: React.FC = () => {
                   {sidebarCollapsed ? <PanelLeftOpen size={16} strokeWidth={1.5} /> : <PanelLeftClose size={16} strokeWidth={1.5} />}
                 </button>
               )}
-              {showNoteListTrigger ? (
+              {showListDrawerTrigger ? (
                 <button
                   type="button"
                   className="topbar-title topbar-title-button"
-                  aria-label={t('ノート一覧を開く')}
-                  aria-expanded={noteDrawerOpen}
-                  aria-controls="note-list-drawer"
-                  onClick={() => setNoteDrawerOpen(true)}
+                  aria-label={showChatHistoryTrigger ? t('会話履歴を開く') : t('ノート一覧を開く')}
+                  aria-expanded={listDrawerOpen}
+                  aria-controls={showChatHistoryTrigger ? 'chat-history-rail' : 'note-list-drawer'}
+                  onClick={() =>
+                    showChatHistoryTrigger
+                      ? setChatHistoryDrawerOpen(true)
+                      : setNoteDrawerOpen(true)
+                  }
                 >
                   <span className="topbar-title-text">{topbarTitle}</span>
                   <ChevronDown
@@ -2309,6 +2327,8 @@ const MainApp: React.FC = () => {
               setView('editor');
             }}
             onGoSettings={() => setSettingsOpen(true)}
+            historyDrawerOpen={mobile && chatHistoryDrawerOpen}
+            onHistoryDrawerOpenChange={setChatHistoryDrawerOpen}
           />
         )}
 

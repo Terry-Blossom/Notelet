@@ -30,6 +30,8 @@ interface ChatViewProps {
   onDeleteHistoryItems?: (itemIds: string[]) => Promise<void>;
   onOpenNote: (noteId: string, timestamp?: string, excerpt?: string) => void;
   onGoSettings: () => void;
+  historyDrawerOpen?: boolean;
+  onHistoryDrawerOpenChange?: (open: boolean) => void;
 }
 
 interface ActiveTurn {
@@ -50,6 +52,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onDeleteHistoryItems,
   onOpenNote,
   onGoSettings,
+  historyDrawerOpen = false,
+  onHistoryDrawerOpenChange,
 }) => {
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>('all');
   const [question, setQuestion] = useState('');
@@ -250,8 +254,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   return (
     <div className="chat-split">
+      <div
+        className={`chat-history-backdrop ${historyDrawerOpen ? 'open' : ''}`}
+        onClick={() => onHistoryDrawerOpenChange?.(false)}
+        aria-hidden="true"
+      />
       {/* Left Rail: Searchable Conversation History */}
-      <aside className="chat-history-rail">
+      <aside id="chat-history-rail" className={`chat-history-rail ${historyDrawerOpen ? 'drawer-open' : ''}`}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
           <strong style={{ fontSize: '14px', fontWeight: 600 }}>{t('会話履歴 ({0})', [filteredHistory.length])}</strong>
           <button
@@ -405,6 +414,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         );
                       } else {
                         setSelectedHistoryId(item.id);
+                        onHistoryDrawerOpenChange?.(false);
                       }
                     }}
                     style={{

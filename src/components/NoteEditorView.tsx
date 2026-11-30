@@ -18,24 +18,19 @@ import {
   List,
   Loader2,
   Menu,
-  Mic,
   MoreHorizontal,
   Pencil,
-  Pin,
   Plus,
   Search,
   Send,
   Shield,
   Sparkles,
-  Tag,
   Trash2,
   Upload,
-  Users,
   X,
 } from 'lucide-react';
 import {
   AppSettings,
-  CalendarEventItem,
   ChatAnswer,
   ChatCitation,
   ChatHistoryItem,
@@ -72,7 +67,6 @@ import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
 import {
   apiCreateIssueFromAction,
   apiFetchCloudNoteContent,
-  apiGetUpcomingCalendarEvents,
   apiReadNoteAudio,
   isTauriRuntime,
 } from '../lib/tauri';
@@ -226,7 +220,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeTargetId, setMergeTargetId] = useState('');
   const [noteContextMenu, setNoteContextMenu] = useState<{ noteId: string; x: number; y: number } | null>(null);
-  const [metaDetailsOpen, setMetaDetailsOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [dictSuggestionsOpen, setDictSuggestionsOpen] = useState(false);
   const [dictSuggestionsDismissed, setDictSuggestionsDismissed] = useState(false);
@@ -283,7 +276,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     skipTitleBlurSaveRef.current = false;
     setTitleDraft(note.title);
     titleSnapshotRef.current = note.title;
-    setMetaDetailsOpen(false);
     setExportMenuOpen(false);
     setDictSuggestionsOpen(false);
     setDictSuggestionsDismissed(false);
@@ -310,7 +302,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const folderMenuWrapRef = useRef<HTMLDivElement>(null);
-  const calendarMenuWrapRef = useRef<HTMLDivElement>(null);
   const shareWrapRef = useRef<HTMLDivElement>(null);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -323,8 +314,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackMs, setPlaybackMs] = useState(0);
   const [playbackRate, setPlaybackRate] = useState<number>(1.0);
-  const [tagInputOpen, setTagInputOpen] = useState(false);
-  const [tagDraft, setTagDraft] = useState('');
+  const [audioUnavailable, setAudioUnavailable] = useState(false);
   const [editingSegId, setEditingSegId] = useState<string | null>(null);
   const [editingSegText, setEditingSegText] = useState('');
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
@@ -346,14 +336,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       setSelectedTemplateId(summaryPresets[0]?.id || 'standard');
     }
   }, [summaryPresets, selectedTemplateId]);
-  const [calendarMenuOpen, setCalendarMenuOpen] = useState<boolean>(false);
-  const [calendarEvents, setCalendarEvents] = useState<CalendarEventItem[]>([]);
-
-  const anyPopoverOpen = shareOpen || folderMenuOpen || calendarMenuOpen || exportMenuOpen;
+  const anyPopoverOpen = shareOpen || folderMenuOpen || exportMenuOpen;
   const closeAllPopovers = () => {
     setShareOpen(false);
     setFolderMenuOpen(false);
-    setCalendarMenuOpen(false);
     setExportMenuOpen(false);
   };
 
@@ -369,7 +355,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       if (!target) return;
       if (
         folderMenuWrapRef.current?.contains(target) ||
-        calendarMenuWrapRef.current?.contains(target) ||
         shareWrapRef.current?.contains(target) ||
         exportWrapRef.current?.contains(target)
       ) {
@@ -728,6 +713,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     return 'idle';
   }, [isRecording, isProcessing, note.segments.length, note.duration_sec]);
 
+  // 音声が無い、または読み込み・再生に失敗したノートでは再生UIを出さない。
+  const canPlayAudio = phase === 'completed' && Boolean(note.audio_path) && !audioUnavailable;
+
   // Announce phase transitions politely
   const prevPhaseRef = useRef<NotePhase>(phase);
   useEffect(() => {
@@ -762,6 +750,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
     setIsPlaying(false);
     setPlaybackMs(0);
+    setAudioUnavailable(false);
   }, [note.id]);
 
   // Real audio playback (with timer fallback in non-Tauri test env)
@@ -818,6 +807,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const playNoteAudioFromMs = async (startMs?: number) => {
     if (isTauriRuntime()) {
       if (!note.audio_path) {
+        setAudioUnavailable(true);
         notify(t('このノートには保存された録音音声がありません'));
         return;
       }
@@ -861,6 +851,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         await audioRef.current.play();
         setIsPlaying(true);
       } catch (err) {
+        setAudioUnavailable(true);
         notify(t('音声の再生に失敗しました: {0}', [String(err)]));
         setIsPlaying(false);
       }
@@ -1541,16 +1532,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         <div className="note-sidebar-heading">
           <FolderIcon size={16} strokeWidth={1.75} aria-hidden="true" />
           <span className="note-sidebar-heading-text">{t('スペースとノート')}</span>
-          {drawerOpen && (
-            <button
-              type="button"
-              className="note-sidebar-close"
-              aria-label={t('サイドバーを閉じる')}
-              onClick={() => setDrawerOpen(false)}
-            >
-              <X size={16} strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          )}
         </div>
 
         <nav className="note-sidebar-list" aria-label={t('スペース一覧')}>
@@ -2517,112 +2498,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               )}
             </div>
 
-            {/* Pin Toggle Pill */}
-            <button
-              type="button"
-              className="note-meta-pill"
-              aria-pressed={Boolean(note.pinned)}
-              title={note.pinned ? t('ピン留め解除') : t('ノートをピン留め')}
-              style={{
-                borderColor: note.pinned ? 'var(--accent)' : undefined,
-                color: note.pinned ? 'var(--accent)' : undefined,
-              }}
-              onClick={() =>
-                onUpdateNote({
-                  ...note,
-                  pinned: !note.pinned,
-                  updated_at: new Date().toISOString(),
-                })
-              }
-            >
-              <Pin size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{note.pinned ? t('ピン留め中') : t('ピン留め')}</span>
-            </button>
-
-            {/* Tags Pill */}
-            {(note.tags ?? []).map((tag) => (
-              <span
-                key={tag}
-                className="note-meta-pill"
-                style={{ gap: '4px', paddingRight: '8px' }}
-              >
-                <Tag size={12} strokeWidth={1.75} aria-hidden="true" />
-                <span>#{tag}</span>
-                <button
-                  type="button"
-                  className="note-tag-remove"
-                  aria-label={t('タグ {0} を削除', [tag])}
-                  onClick={() =>
-                    onUpdateNote({
-                      ...note,
-                      tags: (note.tags ?? []).filter((t) => t !== tag),
-                      updated_at: new Date().toISOString(),
-                    })
-                  }
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-            {tagInputOpen ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const clean = tagDraft.trim().replace(/^#/, '');
-                  if (clean && !(note.tags ?? []).includes(clean)) {
-                    onUpdateNote({
-                      ...note,
-                      tags: [...(note.tags ?? []), clean],
-                      updated_at: new Date().toISOString(),
-                    });
-                  }
-                  setTagDraft('');
-                  setTagInputOpen(false);
-                }}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-              >
-                <input
-                  type="text"
-                  className="input note-tag-input"
-                  autoFocus
-                  placeholder={t('タグ名...')}
-                  value={tagDraft}
-                  onChange={(e) => setTagDraft(e.target.value)}
-                  onBlur={() => setTagInputOpen(false)}
-                  style={{ width: '100px', fontSize: '12px', padding: '0 8px' }}
-                />
-              </form>
-            ) : (
-              <button
-                type="button"
-                className="note-meta-pill"
-                title={t('タグを追加')}
-                onClick={() => setTagInputOpen(true)}
-              >
-                <Tag size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>{t('+ タグ')}</span>
-              </button>
-            )}
-
-            {/* Collapsible Secondary Metadata Toggle (Participants / Calendar / ASR Model) */}
-            <button
-              type="button"
-              className={`note-meta-pill ${metaDetailsOpen ? 'active' : ''}`}
-              aria-expanded={metaDetailsOpen}
-              aria-controls="note-meta-details-bar"
-              onClick={() => setMetaDetailsOpen((open) => !open)}
-            >
-              <span>{t('詳細')}</span>
-              <ChevronDown
-                size={13}
-                strokeWidth={1.75}
-                style={{
-                  transform: metaDetailsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                  transition: 'transform 150ms ease',
-                }}
-                aria-hidden="true"
-              />
-            </button>
 
             {suggestedCategory && (
               <div className="category-suggest-pill" role="status">
@@ -2654,126 +2529,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             )}
           </div>
 
-          {metaDetailsOpen && (
-            <div
-              id="note-meta-details-bar"
-              className="note-meta-details-bar"
-              aria-label={t('詳細メタデータ')}
-            >
-              {note.participants.length > 0 && (
-                <span className="note-meta-participants">
-                  <Users size={13} strokeWidth={1.75} aria-hidden="true" />
-                  <span>{t('参加者: {0}', [note.participants.join(', ')])}</span>
-                </span>
-              )}
-
-              {/* Calendar Event Linking Pill */}
-              <div ref={calendarMenuWrapRef} className="note-meta-pill-wrap">
-                <button
-                  type="button"
-                  className="note-meta-pill"
-                  title={t('カレンダー予定からタイトル・参加者を設定')}
-                  aria-expanded={calendarMenuOpen}
-                  onClick={async () => {
-                    const nextOpen = !calendarMenuOpen;
-                    closeAllPopovers();
-                    setCalendarMenuOpen(nextOpen);
-                    if (nextOpen) {
-                      if (isTauriRuntime()) {
-                        try {
-                          const evs = await apiGetUpcomingCalendarEvents();
-                          setCalendarEvents(evs);
-                        } catch {
-                          setCalendarEvents([]);
-                        }
-                      } else {
-                        setCalendarEvents([]);
-                      }
-                    }
-                  }}
-                >
-                  <Calendar size={14} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
-                  <span>{t('予定紐付け')}</span>
-                </button>
-
-                {calendarMenuOpen && (
-                  <div
-                    className="note-popover"
-                    role="menu"
-                    aria-label={t('カレンダー予定を選択')}
-                  >
-                    <div className="note-popover-header">
-                      <span className="note-popover-title">{t('カレンダー予定を選択')}</span>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-icon"
-                        aria-label={t('閉じる')}
-                        onClick={() => setCalendarMenuOpen(false)}
-                      >
-                        <X size={16} strokeWidth={1.75} />
-                      </button>
-                    </div>
-                    <div style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600, color: 'var(--ns-text-muted)' }}>
-                      {t('現在の会議・予定から自動セット')}
-                    </div>
-                    {calendarEvents.length === 0 ? (
-                      <div className="text-muted" style={{ padding: '8px', fontSize: '12px' }}>
-                        {t('表示できる予定はありません（連携設定から ICS URL を登録できます）')}
-                      </div>
-                    ) : (
-                      calendarEvents.map((ev) => (
-                        <button
-                          key={ev.id}
-                          type="button"
-                          className="note-sidebar-item"
-                          style={{ height: 'auto', padding: '8px', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}
-                          onClick={() => {
-                            setTitleDraft(ev.title);
-                            titleSnapshotRef.current = ev.title;
-                            onUpdateNote({
-                              ...note,
-                              title: ev.title,
-                              participants: Array.from(new Set([...note.participants, ...ev.participants])),
-                              updated_at: new Date().toISOString(),
-                            });
-                            setCalendarMenuOpen(false);
-                            notify(t('予定「{0}」を紐付けました', [ev.title]));
-                          }}
-                        >
-                          <strong style={{ fontSize: '12px', fontWeight: 600 }}>{ev.title}</strong>
-                          <span className="text-muted mono-num">
-                            {ev.start_time} - {ev.end_time} ・ {ev.provider}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Active ASR Model Pill */}
-              <button
-                type="button"
-                className="note-meta-pill"
-                title={t('使用中の音声認識 (ASR) モデル（クリックで設定を開く）')}
-                onClick={onGoSettings}
-              >
-                <Mic size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>
-                  {(() => {
-                    const id = note.asr_model_id || settings.active_asr_model_id;
-                    if (id === 'stepfun-stepaudio-3-asr-max') return 'StepAudio 3 Max';
-                    if (id === 'stepfun-stepaudio-2.5-asr') return 'StepAudio 2.5';
-                    if (id === 'google-cloud-stt') return 'Google Cloud STT';
-                    if (id === 'groq-whisper-large-v3-turbo') return 'Groq Whisper';
-                    if (id === 'openai-whisper-1') return 'OpenAI Whisper';
-                    if (id === 'deepgram-nova-2') return 'Deepgram Nova-2';
-                    return id || t('モデル未選択');
-                  })()}
-                </span>
-              </button>
-            </div>
-          )}
 
           {inNoteSearchOpen && (
             <div
@@ -2908,7 +2663,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             {/* Recording / Processing / Completed Pill */}
             <NoteRecordingPill
               phase={phase}
-              hasAudioPath={Boolean(note.audio_path)}
+              hasAudioPath={canPlayAudio}
               isExternalRecording={isExternalRecording}
               levelRms={isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms}
               waveform={recordingStatus?.waveform ?? []}
@@ -3410,6 +3165,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                       setEditingSegId(null);
                     }}
                     onCancelEdit={() => setEditingSegId(null)}
+                    canPlayAudio={canPlayAudio}
                     onTogglePlayback={togglePlayback}
                     onPlayFromMs={(ms) => void playNoteAudioFromMs(ms)}
                     onAddDictionaryTerm={onAddDictionaryTerm}

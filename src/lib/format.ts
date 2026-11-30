@@ -240,10 +240,9 @@ export function getNotePreviewText(note: Note): string {
   return '';
 }
 
-export type NoteDateGroupKey = 'pinned' | 'today' | 'yesterday' | 'this_week' | 'earlier';
+export type NoteDateGroupKey = 'today' | 'yesterday' | 'this_week' | 'earlier';
 
 export function getNoteDateGroup(note: Note, now: Date = new Date()): NoteDateGroupKey {
-  if (note.pinned) return 'pinned';
   const created = new Date(note.created_at);
   if (Number.isNaN(created.getTime())) return 'earlier';
 

@@ -6,7 +6,6 @@ import {
   Cpu,
   FileText,
   MoreHorizontal,
-  Pin,
   Plus,
   Search,
   Settings,
@@ -104,7 +103,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     for (const n of notes) {
       map.set(
         n.id,
-        [n.title, n.summary, n.manual_notes, ...(n.tags ?? []), ...n.segments.map((s) => s.text)]
+        [n.title, n.summary, n.manual_notes, ...n.segments.map((s) => s.text)]
           .join(' ')
           .toLowerCase()
       );
@@ -122,7 +121,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         if (!n.created_at.startsWith(selectedDateKey)) return false;
       }
       return true;
-    }).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+    });
   }, [notes, searchIndex, selectedSpaceId, deferredSearchQuery, selectedDateKey]);
 
   const openActionItems = useMemo(() => {
@@ -150,9 +149,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       : t(folders.find((f) => f.id === selectedSpaceId)?.name ?? 'スペース');
 
   const groupedNotes = useMemo(() => {
-    const order: NoteDateGroupKey[] = ['pinned', 'today', 'yesterday', 'this_week', 'earlier'];
+    const order: NoteDateGroupKey[] = ['today', 'yesterday', 'this_week', 'earlier'];
     const labels: Record<NoteDateGroupKey, string> = {
-      pinned: t('ピン留め'),
       today: t('今日'),
       yesterday: t('昨日'),
       this_week: t('今週'),
@@ -207,9 +205,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
           onClick={() => onOpenNote(note.id, searchQuery.trim() || undefined)}
         >
           <div className="row-center row-wrap">
-            {note.pinned && (
-              <Pin size={13} strokeWidth={2} color="var(--accent)" className="shrink-0" aria-hidden="true" />
-            )}
             <strong className="home-note-title note-list-title">
               {note.title.trim() || t('無題のノート')}
             </strong>
@@ -229,11 +224,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <span className="note-list-meta-sep" aria-hidden="true">·</span>
             <span className="mono-num">{formatMs(note.duration_sec * 1000)}</span>
             <span className="status-chip">{spaceName}</span>
-            {(note.tags ?? []).slice(0, 3).map((tag) => (
-              <span key={tag} className="status-chip">
-                #{tag}
-              </span>
-            ))}
           </div>
           {matches.length > 0 && (
             <div className="stack-xs">

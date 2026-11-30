@@ -1735,6 +1735,122 @@ async fn run_recipe_cmd(
     llm::run_recipe(&settings, &note, &recipe_prompt).await
 }
 
+fn augment_bulk_move_specs(
+    notes: &[Note],
+    folders: &[Folder],
+    question: &str,
+    specs: &mut Vec<llm::ChatActionSpec>,
+) {
+    if !llm::is_bulk_instruction(question)
+        || (!question.contains("移動") && !question.contains("移して"))
+    {
+        return;
+    }
+    let target = folders
+        .iter()
+        .filter(|f| question.contains(&f.name))
+        .max_by_key(|f| f.name.len());
+    let Some(target) = target else {
+        return;
+    };
+    let mut prefix = question;
+    if let Some(i) = question.find("に関連する") {
+        prefix = &question[..i];
+    } else if let Some(i) = question.find("に関する") {
+        prefix = &question[..i];
+    } else if let Some(i) = question.find("のノート") {
+        prefix = &question[..i];
+    }
+    let subject = prefix
+        .rsplit(['。', '、', ' ', '「', '」'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('の')
+        .to_string();
+    if subject.chars().count() < 2 {
+        return;
+    }
+    let subject_lower = subject.to_lowercase();
+    for note in notes {
+        if note.folder_id == target.id {
+            continue;
+        }
+        if specs.iter().any(|spec| {
+            spec.kind == "move_note_folder"
+                && spec.note_id.as_deref() == Some(note.id.as_str())
+        }) {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {} {}",
+            note.title,
+            note.summary,
+            note.manual_notes,
+            note.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")
+        )
+        .to_lowercase();
+        if !haystack.contains(&subject_lower) {
+            continue;
+        }
+        specs.push(llm::ChatActionSpec {
+            kind: "move_note_folder".into(),
+            note_id: Some(note.id.clone()),
+            folder_id: None,
+            folder_name: Some(target.name.clone()),
+            title: None,
+            name: None,
+            summary: None,
+            manual_notes: None,
+            tags: None,
+            from_speaker: None,
+            to_speaker: None,
+            text: None,
+            assignee: None,
+        });
+    }
+}
+
+async fn hydrate_cloud_notes_for_chat(
+    notes: &mut [Note],
+    settings: &AppSettings,
+    max_notes: usize,
+) {
+    let mut pending = Vec::new();
+    for (idx, note) in notes.iter().enumerate() {
+        if pending.len() >= max_notes {
+            break;
+        }
+        if note.storage_mode == "cloud_only"
+            && note.summary.is_empty()
+            && note.manual_notes.is_empty()
+            && note.segments.is_empty()
+        {
+            pending.push((idx, note.clone()));
+        }
+    }
+    for chunk in pending.chunks(8) {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, note) in chunk {
+            let idx = *idx;
+            let settings = settings.clone();
+            let mut note = note.clone();
+            set.spawn(async move {
+                let mut chats = Vec::new();
+                let result =
+                    crate::sync::engine::hydrate_cloud_only_note(&mut note, &settings, &mut chats)
+                        .await;
+                (idx, note, result.is_ok())
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((idx, note, true)) = joined {
+                notes[idx] = note;
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn chat_notes_cmd(
     app: tauri::AppHandle,
@@ -1769,23 +1885,13 @@ async fn chat_notes_cmd(
                 .map_err(|e| format!("クラウドからノート本文を読み込めませんでした: {e}"))?;
         }
     } else if sync_configured(&settings) {
-        let mut hydrated_count = 0usize;
-        for note in notes.iter_mut() {
-            if hydrated_count >= 5 {
-                break;
-            }
-            if note.storage_mode == "cloud_only"
-                && note.summary.is_empty()
-                && note.manual_notes.is_empty()
-                && note.segments.is_empty()
-            {
-                let _ = hydrate_cloud_only_note(note, &settings, &mut Vec::new()).await;
-                hydrated_count += 1;
-            }
-        }
+        let bulk = llm::is_bulk_instruction(&question);
+        hydrate_cloud_notes_for_chat(&mut notes, &settings, if bulk { 80 } else { 5 }).await;
     }
     let default_note_id = notes.first().map(|n| n.id.clone());
-    let (mut ans, specs) = llm::chat_with_notes_and_actions(&settings, &notes, &folders, &question).await?;
+    let (mut ans, mut specs) =
+        llm::chat_with_notes_and_actions(&settings, &notes, &folders, &question).await?;
+    augment_bulk_move_specs(&notes, &folders, &question, &mut specs);
     // Emit progressive streaming chunks so chat views render smoothly in real time
     let chars: Vec<char> = ans.answer.chars().collect();
     let step = (chars.len() / 16).max(6);

@@ -479,14 +479,8 @@ describe('#121: dismiss note popovers via backdrop, Escape, outside click, and c
     expect(screen.queryByRole('menu', { name: 'フォルダ選択' })).not.toBeInTheDocument();
   });
 
-  it('closes calendar and export popovers with Escape and renders mobile backdrop CSS', () => {
+  it('closes the export popover with Escape and renders mobile backdrop CSS', () => {
     renderMobileNoteEditor();
-    fireEvent.click(screen.getByRole('button', { name: '詳細' }));
-    fireEvent.click(screen.getByRole('button', { name: '予定紐付け' }));
-    expect(screen.getByRole('menu', { name: 'カレンダー予定を選択' })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByRole('menu', { name: 'カレンダー予定を選択' })).not.toBeInTheDocument();
-
     fireEvent.click(screen.getByRole('button', { name: '文字起こしをエクスポート' }));
     expect(screen.getByRole('menu', { name: '文字起こしをエクスポート' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
@@ -736,6 +730,7 @@ describe('#129: portrait note list trigger integrated into the topbar title', ()
     fireEvent.click(trigger);
     expect(sidebar).toHaveClass('drawer-open');
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.queryByRole('button', { name: 'サイドバーを閉じる' })).not.toBeInTheDocument();
   });
 
   it('keeps the plain heading and the existing narrow-landscape trigger outside portrait', () => {
@@ -746,5 +741,29 @@ describe('#129: portrait note list trigger integrated into the topbar title', ()
     expect(container.querySelector('.app-shell')).not.toHaveClass('mobile');
     expect(container.querySelector('.note-mobile-bar')).not.toBeNull();
     expect(screen.getByRole('button', { name: 'サイドバーを開く' })).toBeInTheDocument();
+  });
+});
+
+describe('#138: portrait chat history opens from the topbar heading', () => {
+  it('opens the chat history drawer from the title and closes it from the backdrop', () => {
+    setMobileViewport(true);
+    const { container } = render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'チャット' }));
+    const trigger = screen.getByRole('button', { name: '会話履歴を開く' });
+    expect(trigger).toHaveAttribute('aria-controls', 'chat-history-rail');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    const rail = container.querySelector('#chat-history-rail') as HTMLElement;
+    expect(rail).not.toHaveClass('drawer-open');
+
+    fireEvent.click(trigger);
+    expect(rail).toHaveClass('drawer-open');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+
+    const backdrop = container.querySelector('.chat-history-backdrop') as HTMLElement;
+    fireEvent.click(backdrop);
+    expect(rail).not.toHaveClass('drawer-open');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 });

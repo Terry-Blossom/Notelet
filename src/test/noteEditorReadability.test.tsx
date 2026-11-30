@@ -148,25 +148,17 @@ describe('#108: NoteEditor readability, progressive disclosure & zero layout shi
     expect(noteScreenCss).toContain('.note-turn:focus-within .note-turn-actions');
   });
 
-  it('collapses secondary metadata (participants, calendar, ASR model) behind Details toggle in ja and en', () => {
+  it('does not render tag, pin, or details controls', () => {
     const { unmount } = renderEditor({}, 'ja');
+    expect(screen.queryByRole('button', { name: '詳細' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'ノートをピン留め' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'タグを追加' })).not.toBeInTheDocument();
     expect(screen.queryByText('予定紐付け')).not.toBeInTheDocument();
-    expect(screen.queryByText(/佐藤/)).not.toBeInTheDocument();
-
-    const detailsBtn = screen.getByRole('button', { name: '詳細' });
-    expect(detailsBtn).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(detailsBtn);
-    expect(detailsBtn).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('予定紐付け')).toBeInTheDocument();
-    expect(screen.getByText(/佐藤/)).toBeInTheDocument();
-    expect(screen.getByText('whisper-small')).toBeInTheDocument();
     unmount();
 
     renderEditor({}, 'en');
-    const enDetailsBtn = screen.getByRole('button', { name: 'Details' });
-    fireEvent.click(enDetailsBtn);
-    expect(screen.getByText('Link event')).toBeInTheDocument();
-    expect(screen.getByText(/Participants:/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Details' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pin note' })).not.toBeInTheDocument();
   });
 
   it('consolidates transcript exports into a dropdown and allows collapsing/dismissing dictionary suggestions', () => {

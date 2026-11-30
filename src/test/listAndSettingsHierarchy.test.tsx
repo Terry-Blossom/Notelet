@@ -117,7 +117,7 @@ describe('#110: Note list scannability & settings hierarchy', () => {
       },
     ];
 
-    expect(getNoteDateGroup(notes[0], now)).toBe('pinned');
+    expect(getNoteDateGroup(notes[0], now)).toBe('earlier');
     expect(getNoteDateGroup(notes[1], now)).toBe('today');
     expect(getNoteDateGroup(notes[2], now)).toBe('yesterday');
     expect(getNotePreviewText(notes[0])).toBe('概要 重要ポイントを整理しました。');
@@ -137,7 +137,7 @@ describe('#110: Note list scannability & settings hierarchy', () => {
     );
 
     // Date groups rendered in HomeView
-    expect(screen.getByRole('group', { name: 'ピン留め' })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'それ以前' })).toBeInTheDocument();
     expect(screen.getByRole('group', { name: '今日' })).toBeInTheDocument();
     expect(screen.getByRole('group', { name: '昨日' })).toBeInTheDocument();
 

@@ -868,7 +868,7 @@ describe('Regression fixes for #25-#31', () => {
     );
   });
 
-  it('#122: note sidebar drawer closes on space selection, space creation, and close button', async () => {
+  it('#122: note sidebar drawer closes on space selection, space creation, and backdrop tap', async () => {
     const note = makeNote({ title: 'テストノート' });
     const onSaveFolder = vi.fn().mockResolvedValue(undefined);
 
@@ -920,10 +920,10 @@ describe('Regression fixes for #25-#31', () => {
       expect(sidebar).not.toHaveClass('drawer-open');
     });
 
-    // ドロワー内の閉じるボタンでも閉じること
+    // ドロワーの背景をタップしても閉じること
     fireEvent.click(screen.getByRole('button', { name: 'サイドバーを開く' }));
     expect(sidebar).toHaveClass('drawer-open');
-    fireEvent.click(screen.getByRole('button', { name: 'サイドバーを閉じる' }));
+    fireEvent.click(container.querySelector('.note-sidebar-backdrop') as HTMLElement);
     expect(sidebar).not.toHaveClass('drawer-open');
   });
 });

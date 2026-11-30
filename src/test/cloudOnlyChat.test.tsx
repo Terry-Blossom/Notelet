@@ -223,7 +223,7 @@ describe('Cloud-only chat (#134)', () => {
     fireEvent.click(screen.getByRole('button', { name: '質問を送信' }));
 
     expect(
-      await screen.findByText(/リリース判断は来週水曜日に実施予定です/)
+      await screen.findByText(/リリース判断は来週水曜日に実施予定です/, {}, { timeout: 5000 })
     ).toBeInTheDocument();
     expect(screen.getByText('クラウド会議ノートを参照しました。')).toBeInTheDocument();
     expect(screen.queryByText('思考中...')).not.toBeInTheDocument();

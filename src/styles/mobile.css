@@ -371,19 +371,46 @@ html.android-runtime .main-area {
   max-width: 100%;
 }
 
-/* Chat view — 縦積みにして狭い画面でも会話欄を確保 */
+/* Chat view — 縦積み。会話履歴は左上の見出しからドロワー表示。 */
+.chat-history-backdrop {
+  display: none;
+}
+
 .app-shell.mobile .chat-split {
   grid-template-columns: 1fr;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: 1fr;
   min-height: 0;
   height: 100%;
 }
 
 .app-shell.mobile .chat-history-rail {
-  border-right: none;
-  border-bottom: 1px solid var(--border-subtle);
-  max-height: 148px;
+  position: fixed;
+  top: 52px;
+  bottom: var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px)));
+  left: 0;
+  width: min(320px, 86vw);
+  max-height: none;
+  z-index: 45;
   padding: var(--sp-3);
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: none;
+  background-color: var(--bg-subtle);
+  box-shadow: var(--shadow-md);
+  transform: translateX(-100%);
+  transition: transform 180ms ease;
+  overflow-y: auto;
+}
+
+.app-shell.mobile .chat-history-rail.drawer-open {
+  transform: translateX(0);
+}
+
+.app-shell.mobile .chat-history-backdrop.open {
+  display: block;
+  position: fixed;
+  inset: 52px 0 var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px))) 0;
+  z-index: 40;
+  background-color: rgba(0, 0, 0, 0.35);
 }
 
 .app-shell.mobile .chat-main-pane {

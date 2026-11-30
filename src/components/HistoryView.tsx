@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { FileText, Loader2, Pin, Search, Trash2 } from 'lucide-react';
+import { FileText, Loader2, Search, Trash2 } from 'lucide-react';
 import { Folder, Note } from '../types';
 import { formatDateTime, formatMs, getNotePreviewText } from '../lib/format';
 import { SyncBadge } from './SyncBadge';
@@ -39,7 +39,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           n.title,
           n.summary,
           n.manual_notes,
-          ...n.tags,
           ...n.segments.map((s) => s.text),
         ]
           .join(' ')
@@ -111,9 +110,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   className="history-row-main"
                 >
                   <div className="row-center row-wrap">
-                    {note.pinned && (
-                      <Pin size={13} strokeWidth={2} color="var(--accent)" className="shrink-0" aria-hidden="true" />
-                    )}
                     <FileText size={14} strokeWidth={1.5} className="text-secondary shrink-0" aria-hidden="true" />
                     <strong className="note-list-title">
                       {displayTitle}
@@ -140,11 +136,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     <span className="note-list-meta-sep" aria-hidden="true">·</span>
                     <span className="mono-num">{t('{0} セグメント', [note.segments.length])}</span>
                     <span className="status-chip">{t(folderName)}</span>
-                    {(note.tags ?? []).slice(0, 3).map((tag) => (
-                      <span key={tag} className="status-chip">
-                        #{tag}
-                      </span>
-                    ))}
                   </div>
                 </button>
 

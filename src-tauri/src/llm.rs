@@ -299,6 +299,7 @@ async fn call_openai_compatible_endpoint(
     system_prompt: &str,
     user_prompt: &str,
     key_override: Option<&str>,
+    max_tokens: Option<u32>,
 ) -> Result<String, String> {
     let base = base_raw.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -337,18 +338,22 @@ async fn call_openai_compatible_endpoint(
         return Err("OpenAI 互換 APIキーが保存されていません。設定（左下歯車）＞「AI・LLM」で「OpenAI互換 API Key」を入力して保存してください。".to_string());
     }
 
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "temperature": 0.2
+    });
+    if let Some(limit) = max_tokens {
+        body["max_tokens"] = json!(limit);
+    }
     let mut req = client
         .post(&url)
         .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
         .header("X-Title", "Notelet")
-        .json(&json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ],
-            "temperature": 0.2
-        }));
+        .json(&body);
     if !key.is_empty() {
         req = req.bearer_auth(&key);
     }
@@ -382,6 +387,7 @@ pub async fn call_llm(
         user_prompt,
         &LlmEndpoints::default(),
         None,
+        None,
     )
     .await
 }
@@ -401,6 +407,7 @@ async fn call_llm_with_config(
     user_prompt: &str,
     endpoints: &LlmEndpoints,
     key_override: Option<&str>,
+    max_tokens: Option<u32>,
 ) -> Result<String, String> {
     let provider = normalized_llm_provider(settings);
     if provider.is_empty() || provider == "none" {
@@ -442,17 +449,21 @@ async fn call_llm_with_config(
                 })?,
             };
             let model = resolve_provider_model("openai", &settings.llm_model);
+            let mut body = json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ],
+                "temperature": 0.2
+            });
+            if let Some(limit) = max_tokens {
+                body["max_tokens"] = json!(limit);
+            }
             let resp = client
                 .post(&endpoints.openai)
                 .bearer_auth(key)
-                .json(&json!({
-                    "model": model,
-                    "messages": [
-                        { "role": "system", "content": system_prompt },
-                        { "role": "user", "content": user_prompt }
-                    ],
-                    "temperature": 0.2
-                }))
+                .json(&body)
                 .send()
                 .await
                 .map_err(|e| format!("OpenAI 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
@@ -476,6 +487,7 @@ async fn call_llm_with_config(
                 system_prompt,
                 user_prompt,
                 key_override,
+                max_tokens,
             )
             .await
         }
@@ -496,7 +508,7 @@ async fn call_llm_with_config(
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
                     "model": model,
-                    "max_tokens": 2048,
+                    "max_tokens": max_tokens.unwrap_or(2048),
                     "system": system_prompt,
                     "messages": [{ "role": "user", "content": user_prompt }]
                 }))
@@ -529,7 +541,10 @@ async fn call_llm_with_config(
                 .header("x-goog-api-key", &key)
                 .json(&json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                    "contents": [{ "parts": [{ "text": user_prompt }] }]
+                    "contents": [{ "parts": [{ "text": user_prompt }] }],
+                    "generationConfig": {
+                        "maxOutputTokens": max_tokens.unwrap_or(2048)
+                    }
                 }))
                 .send()
                 .await
@@ -561,6 +576,7 @@ async fn call_llm_with_config(
                     system_prompt,
                     user_prompt,
                     key_override,
+                    max_tokens,
                 )
                 .await;
             }
@@ -588,6 +604,7 @@ async fn call_llm_with_config(
                         system_prompt,
                         user_prompt,
                         key_override,
+                        max_tokens,
                     )
                     .await
                     {
@@ -658,6 +675,7 @@ async fn call_llm_with_config(
                     system_prompt,
                     user_prompt,
                     key_override,
+                    max_tokens,
                 )
                 .await
                 {
@@ -728,7 +746,7 @@ async fn summarize_note_with_config(
         "あなたは正確な議事録・ノート要約アシスタントです。与えられた文字起こしとメモのみを根拠にし、会話にない事実を推測で補わないでください。{tpl_instruction} 必ずJSONのみで返答し、summaryフィールドは見出し(## )や箇条書き(- )、太字(**強調**)を用いた読みやすいMarkdown記事形式で記述してください: {{\"summary\": \"## 概要\\n...\\n\\n## 要点\\n- ...\", \"decisions\": [\"...\"], \"action_items\": [{{\"text\": \"...\", \"assignee\": \"...\"}}]}}"
     );
     let user = note_context_text(note);
-    let raw = call_llm_with_config(settings, &sys, &user, endpoints, key_override).await?;
+    let raw = call_llm_with_config(settings, &sys, &user, endpoints, key_override, None).await?;
     if raw.trim().is_empty() {
         return Err("LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。".to_string());
     }
@@ -1113,26 +1131,15 @@ fn infer_local_chat_actions(notes: &[Note], folders: &[Folder], question: &str) 
                 });
             }
         }
-    } else if question.contains("タグ") && (question.contains("追加") || question.contains("付けて")) {
-        if let (Some(nid), Some(tag)) = (default_note_id.clone(), quoted.clone()) {
-            specs.push(ChatActionSpec {
-                kind: "add_tags".into(),
-                note_id: Some(nid),
-                folder_id: None,
-                folder_name: None,
-                title: None,
-                name: None,
-                summary: None,
-                manual_notes: None,
-                tags: Some(vec![tag]),
-                from_speaker: None,
-                to_speaker: None,
-                text: None,
-                assignee: None,
-            });
-        }
     }
     specs
+}
+
+pub(crate) fn is_bulk_instruction(question: &str) -> bool {
+    let q = question.to_lowercase();
+    ["すべて", "全部", "全て", "一括", "全部の", "all "]
+        .iter()
+        .any(|needle| q.contains(needle))
 }
 
 fn is_greeting_or_trivial_query(question: &str) -> bool {
@@ -1266,11 +1273,10 @@ async fn chat_with_notes_and_actions_with_config(
             .map(|f| f.name.as_str())
             .unwrap_or("一般");
         context.push_str(&format!(
-            "\n=== ノート: {} (ref:{}, カテゴリ: {}, タグ: [{}]) ===\n",
+            "\n=== ノート: {} (ref:{}, カテゴリ: {}) ===\n",
             note_title,
             note.id,
-            folder_name,
-            note.tags.join(", ")
+            folder_name
         ));
         if !note.summary.trim().is_empty() {
             context.push_str(&format!("[要約] {}\n", note.summary.trim()));
@@ -1358,6 +1364,44 @@ async fn chat_with_notes_and_actions_with_config(
         }
     }
 
+    let all_notes_index = if is_bulk_instruction(question) {
+        notes
+            .iter()
+            .map(|note| {
+                let title = if note.title.trim().is_empty() {
+                    "無題のノート"
+                } else {
+                    note.title.trim()
+                };
+                let folder_name = folders
+                    .iter()
+                    .find(|f| f.id == note.folder_id)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("一般");
+                let summary: String = note
+                    .summary
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(240)
+                    .collect();
+                let summary_label = if summary.is_empty() {
+                    "要約なし".to_string()
+                } else {
+                    format!("要約: {summary}")
+                };
+                format!(
+                    "- {title} (ref:{}, カテゴリ: {folder_name}, {summary_label})",
+                    note.id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
+
     if !is_llm_provider_configured(settings) {
         let specs = infer_local_chat_actions(notes, folders, question);
         if !specs.is_empty() {
@@ -1427,7 +1471,7 @@ async fn chat_with_notes_and_actions_with_config(
    ノートの具体的な事実・発言を引用して回答する場合のみ、根拠となった引用番号（`[1]`, `[2]` 等）を該当する文章や箇条書きの文末に付けてください。挨拶・一般的な会話・操作完了報告など、ノートの引用が不要な回答には `[1]` 等を一切付けないでください。
 
 4. **Notelet データ操作アクション**:
-   ユーザーからノートのタイトル訂正・カテゴリ（フォルダ）の作成/変更/移動/削除・タグ追加/削除・要約/メモの書き換え・話者名変更・アクション項目追加・ノート作成/削除などの操作依頼があった場合は、回答の最後に次のコードブロック形式で JSON アクション配列を出力してください（操作依頼がない場合は出力不要です）：
+   ユーザーからノートのタイトル訂正・カテゴリ（フォルダ）の作成/変更/移動/削除・要約/メモの書き換え・話者名変更・アクション項目追加・ノート作成/削除などの操作依頼があった場合は、回答の最後に次のコードブロック形式で JSON アクション配列を出力してください（操作依頼がない場合は出力不要です）：
 ```notelet-actions
 [
   {"type": "rename_note", "note_id": "対象ref", "title": "新しいタイトル"},
@@ -1435,8 +1479,6 @@ async fn chat_with_notes_and_actions_with_config(
   {"type": "create_folder", "name": "新しいカテゴリ名"},
   {"type": "rename_folder", "folder_id": "対象ref", "name": "新しいカテゴリ名"},
   {"type": "delete_folder", "folder_id": "対象ref"},
-  {"type": "add_tags", "note_id": "対象ref", "tags": ["タグ1"]},
-  {"type": "remove_tags", "note_id": "対象ref", "tags": ["タグ1"]},
   {"type": "update_summary", "note_id": "対象ref", "summary": "新しい要約"},
   {"type": "update_manual_notes", "note_id": "対象ref", "manual_notes": "新しいメモ"},
   {"type": "rename_speaker", "note_id": "対象ref", "from_speaker": "旧話者名", "to_speaker": "新話者名"},
@@ -1444,12 +1486,20 @@ async fn chat_with_notes_and_actions_with_config(
   {"type": "create_note", "title": "新規タイトル", "folder_name": "カテゴリ名", "summary": "要約"},
   {"type": "delete_note", "note_id": "対象ref"}
 ]
+```
+
+5. **一括操作は全件出力（最重要）**:
+   「すべて」「全部」「一括」「全て」などの指示では、下の「全ノート一覧」を必ず最初から最後まで確認し、条件に合うノートを1件も省略せず、ノートごとにアクションを出力してください。該当が10件なら10件、30件なら30件です。「代表例のみ」「いくつか」は禁止です。タイトルだけで判断せず、要約も読んで関連性を判断してください。該当ノートが既に移動先に入っている場合はそのノートのアクションを出さないでください。
+
+6. **フォルダ作成を伴う一括移動**:
+   移動先のカテゴリが存在しない場合は、最初に create_folder を1つ出力し、その後に該当ノートすべての move_note_folder を続けてください。
 ```"#;
 
     let user = format!(
-        "質問・指示: {question}\n\n利用可能なカテゴリ:\n{folder_list}\n\n引用候補番号:\n{citation_list}\n\n参照ノート:\n{context}"
+        "質問・指示: {question}\n\n利用可能なカテゴリ:\n{folder_list}\n\n引用候補番号:\n{citation_list}\n\n全ノート一覧（省略禁止。一括操作では全件を確認）:\n{all_notes_index}\n\n参照ノート（本文・要約）:\n{context}"
     );
-    let raw_answer = call_llm_with_config(settings, sys, &user, endpoints, key_override).await?;
+    let raw_answer =
+        call_llm_with_config(settings, sys, &user, endpoints, key_override, Some(8192)).await?;
     if raw_answer.trim().is_empty() {
         return Err(
             "LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。"
