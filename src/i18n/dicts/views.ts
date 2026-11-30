@@ -54,6 +54,9 @@ export const dict: Record<string, string> = {
   '全ノートへの質問': 'Ask about all notes',
   '{0}について何でも質問': 'Ask anything about {0}',
   '質問を送信': 'Send question',
+  'チャットの応答取得に失敗しました。': 'Failed to get a chat response.',
+  'AIから空の応答が返されました。モデル設定を確認して再試行してください。':
+    'The AI returned an empty response. Check your model settings and try again.',
 
   // IntegrationsView
   '設定を保存しました': 'Settings saved',

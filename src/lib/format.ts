@@ -306,3 +306,12 @@ export function findNoteSearchMatches(note: Note, query: string): NoteSearchMatc
   }
   return results;
 }
+
+export function sanitizeUserErrorText(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:api_)?key=)[^&\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-|AIza)[A-Za-z0-9_\-]{10,}\b/g, '[REDACTED]')
+    .trim();
+}

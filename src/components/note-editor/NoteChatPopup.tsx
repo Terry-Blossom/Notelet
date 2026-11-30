@@ -188,9 +188,17 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
             </div>
           )
         ) : !session || session.messages.length === 0 ? (
-          <div className="text-muted" style={{ fontSize: '13px' }}>
-            {t('下の入力欄から何でも質問できます。過去のチャットは右上の履歴ボタンから呼び出せます。')}
-          </div>
+          busy ? (
+            <StreamingMarkdownArticle
+              content={streamingChatText}
+              isGenerating={!streamingChatText}
+              animateOnChange={false}
+            />
+          ) : (
+            <div className="text-muted" style={{ fontSize: '13px' }}>
+              {t('下の入力欄から何でも質問できます。過去のチャットは右上の履歴ボタンから呼び出せます。')}
+            </div>
+          )
         ) : (
           <>
             {session.messages.map((m, idx) => (

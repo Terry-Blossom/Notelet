@@ -72,6 +72,7 @@ struct LlmEndpoints {
     openai: String,
     anthropic: String,
     gemini_base: String,
+    timeout_ms: u64,
 }
 
 impl Default for LlmEndpoints {
@@ -80,7 +81,87 @@ impl Default for LlmEndpoints {
             openai: "https://api.openai.com/v1/chat/completions".to_string(),
             anthropic: "https://api.anthropic.com/v1/messages".to_string(),
             gemini_base: "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
+            timeout_ms: 90_000,
         }
+    }
+}
+
+fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+    let connect_ms = timeout_ms.min(15_000).max(50);
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(connect_ms))
+        .timeout(std::time::Duration::from_millis(timeout_ms.max(50)))
+        .build()
+        .map_err(|e| format!("HTTPクライアント初期化失敗: {}", sanitize_error_message(&e.to_string())))
+}
+
+fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
+    let trimmed = raw_model.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_openai_style = lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4");
+    let is_gemini_style = lower.starts_with("gemini-");
+    let is_anthropic_style = lower.starts_with("claude-");
+    let is_ollama_style = trimmed.contains(':')
+        || lower.starts_with("qwen")
+        || lower.starts_with("llama")
+        || lower.starts_with("mistral")
+        || lower.starts_with("deepseek");
+
+    match provider {
+        "openai" => {
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || is_gemini_style
+                || is_anthropic_style
+                || is_ollama_style
+            {
+                "gpt-4o-mini".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        "openai_compatible" => {
+            if trimmed.is_empty() {
+                "openai/gpt-4o-mini".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        "anthropic" => {
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || is_openai_style
+                || is_gemini_style
+                || is_ollama_style
+            {
+                "claude-3-5-sonnet-latest".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        "gemini" => {
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || is_openai_style
+                || is_anthropic_style
+                || is_ollama_style
+            {
+                "gemini-2.5-flash".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        "ollama" => {
+            if trimmed.is_empty() {
+                "qwen2.5:7b".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        _ => trimmed.to_string(),
     }
 }
 
@@ -305,6 +386,15 @@ pub async fn call_llm(
     .await
 }
 
+fn normalized_llm_provider(settings: &AppSettings) -> String {
+    settings.llm_provider.trim().to_ascii_lowercase()
+}
+
+fn is_llm_provider_configured(settings: &AppSettings) -> bool {
+    let provider = normalized_llm_provider(settings);
+    !provider.is_empty() && provider != "none"
+}
+
 async fn call_llm_with_config(
     settings: &AppSettings,
     system_prompt: &str,
@@ -312,7 +402,8 @@ async fn call_llm_with_config(
     endpoints: &LlmEndpoints,
     key_override: Option<&str>,
 ) -> Result<String, String> {
-    if settings.llm_provider == "none" || settings.llm_provider.trim().is_empty() {
+    let provider = normalized_llm_provider(settings);
+    if provider.is_empty() || provider == "none" {
         return Err("LLMが未設定です。設定＞AI・LLMでプロバイダーとAPIキー（またはローカルOllama）を設定してください。".to_string());
     }
 
@@ -326,8 +417,8 @@ async fn call_llm_with_config(
     };
     let system_prompt = effective_system.as_str();
 
-    let client = reqwest::Client::new();
-    match settings.llm_provider.as_str() {
+    let client = build_llm_http_client(endpoints.timeout_ms)?;
+    match provider.as_str() {
         "openai" => {
             let key = match key_override {
                 Some(k) if !clean_bearer_key(k).is_empty() => clean_bearer_key(k),
@@ -350,11 +441,7 @@ async fn call_llm_with_config(
                         .to_string()
                 })?,
             };
-            let model = if settings.llm_model.trim().is_empty() {
-                "gpt-4o-mini"
-            } else {
-                settings.llm_model.trim()
-            };
+            let model = resolve_provider_model("openai", &settings.llm_model);
             let resp = client
                 .post(&endpoints.openai)
                 .bearer_auth(key)
@@ -381,10 +468,11 @@ async fn call_llm_with_config(
             Ok(extract_openai_message_text(&v))
         }
         "openai_compatible" => {
+            let model = resolve_provider_model("openai_compatible", &settings.llm_model);
             call_openai_compatible_endpoint(
                 &client,
                 &settings.llm_endpoint,
-                &settings.llm_model,
+                &model,
                 system_prompt,
                 user_prompt,
                 key_override,
@@ -401,11 +489,7 @@ async fn call_llm_with_config(
                 )
                 .ok_or_else(|| "Anthropic APIキーが未設定です。".to_string())?,
             };
-            let model = if settings.llm_model.trim().is_empty() {
-                "claude-3-5-sonnet-latest"
-            } else {
-                settings.llm_model.trim()
-            };
+            let model = resolve_provider_model("anthropic", &settings.llm_model);
             let resp = client
                 .post(&endpoints.anthropic)
                 .header("x-api-key", key)
@@ -437,11 +521,7 @@ async fn call_llm_with_config(
                 None => resolve_secret_candidates(&["llm_gemini_api_key"], &["GEMINI_API_KEY"])
                     .ok_or_else(|| "Gemini APIキーが未設定です。".to_string())?,
             };
-            let model = if settings.llm_model.trim().is_empty() {
-                "gemini-2.5-flash"
-            } else {
-                settings.llm_model.trim()
-            };
+            let model = resolve_provider_model("gemini", &settings.llm_model);
             let base = endpoints.gemini_base.trim_end_matches('/');
             let url = format!("{base}/{model}:generateContent");
             let resp = client
@@ -467,11 +547,23 @@ async fn call_llm_with_config(
         }
         "ollama" => {
             let raw_ep = settings.llm_endpoint.trim().trim_end_matches('/');
-            // If endpoint is actually an OpenRouter / Groq / OpenAI-compatible URL, route it directly
-            let looks_openai_compat = raw_ep.contains("openrouter.ai")
+            // If endpoint is actually a remote OpenRouter / Groq / OpenAI-compatible URL, route it directly
+            // and propagate its error instead of silently falling back to localhost:11434.
+            let is_remote_openai_compat = raw_ep.contains("openrouter.ai")
                 || raw_ep.contains("groq.com")
-                || raw_ep.contains("openai.com")
-                || raw_ep.ends_with("/v1");
+                || raw_ep.contains("openai.com");
+            let looks_openai_compat = is_remote_openai_compat || raw_ep.ends_with("/v1");
+            if is_remote_openai_compat {
+                return call_openai_compatible_endpoint(
+                    &client,
+                    raw_ep,
+                    &settings.llm_model,
+                    system_prompt,
+                    user_prompt,
+                    key_override,
+                )
+                .await;
+            }
             if looks_openai_compat {
                 let has_key = key_override
                     .map(|k| !clean_bearer_key(k).is_empty())
@@ -504,20 +596,12 @@ async fn call_llm_with_config(
                 }
             }
 
-            let endpoint = if raw_ep.is_empty()
-                || raw_ep.contains("openrouter.ai")
-                || raw_ep.contains("groq.com")
-                || raw_ep.contains("openai.com")
-            {
+            let endpoint = if raw_ep.is_empty() {
                 "http://localhost:11434"
             } else {
                 raw_ep.trim_end_matches("/v1")
             };
-            let mut model = if settings.llm_model.trim().is_empty() {
-                "qwen2.5:7b".to_string()
-            } else {
-                settings.llm_model.trim().to_string()
-            };
+            let mut model = resolve_provider_model("ollama", &settings.llm_model);
             let resp = client
                 .post(format!("{endpoint}/api/chat"))
                 .json(&json!({
@@ -692,7 +776,7 @@ pub async fn live_assist_note(
         temp_note.segments.extend_from_slice(live_segments);
     }
 
-    if settings.llm_provider != "none" && !settings.llm_provider.trim().is_empty() {
+    if is_llm_provider_configured(settings) {
         let sys = "あなたは会議中のリアルタイムAIファシリテーターです。ここまでの文字起こしとメモから、1) ここまでの要点（最大3項目、各1行）、2) 次に確認・質問すべき論点（最大3項目、各1行）をJSON形式のみで出力してください: {\"summary_points\": [\"...\"], \"next_questions\": [\"...\"]}";
         let user = note_context_text(&temp_note);
         if let Ok(raw) = call_llm(settings, sys, &user).await {
@@ -1146,6 +1230,25 @@ pub async fn chat_with_notes_and_actions(
     folders: &[Folder],
     question: &str,
 ) -> Result<(ChatAnswer, Vec<ChatActionSpec>), String> {
+    chat_with_notes_and_actions_with_config(
+        settings,
+        notes,
+        folders,
+        question,
+        &LlmEndpoints::default(),
+        None,
+    )
+    .await
+}
+
+async fn chat_with_notes_and_actions_with_config(
+    settings: &AppSettings,
+    notes: &[Note],
+    folders: &[Folder],
+    question: &str,
+    endpoints: &LlmEndpoints,
+    key_override: Option<&str>,
+) -> Result<(ChatAnswer, Vec<ChatActionSpec>), String> {
     let mut citations = Vec::new();
     let mut context = String::new();
     let q_lower = question.to_lowercase();
@@ -1255,7 +1358,7 @@ pub async fn chat_with_notes_and_actions(
         }
     }
 
-    if settings.llm_provider == "none" || settings.llm_provider.trim().is_empty() {
+    if !is_llm_provider_configured(settings) {
         let specs = infer_local_chat_actions(notes, folders, question);
         if !specs.is_empty() {
             return Ok((
@@ -1346,43 +1449,43 @@ pub async fn chat_with_notes_and_actions(
     let user = format!(
         "質問・指示: {question}\n\n利用可能なカテゴリ:\n{folder_list}\n\n引用候補番号:\n{citation_list}\n\n参照ノート:\n{context}"
     );
-    match call_llm(settings, sys, &user).await {
-        Ok(raw_answer) => {
-            let (thinking, without_think) = extract_thinking_and_clean(&raw_answer);
-            let (clean_answer, specs) = extract_actions_and_clean_answer(&without_think);
-            let annotated = if !trivial_query && specs.is_empty() && !citations.is_empty() {
-                ensure_inline_citation_markers(&clean_answer, &citations)
-            } else {
-                clean_answer
-            };
-            let (final_answer, used_citations) = filter_and_renumber_used_citations(&annotated, &citations);
-            Ok((
-                ChatAnswer {
-                    answer: final_answer,
-                    citations: used_citations,
-                    actions: Vec::new(),
-                    proposed_actions: Vec::new(),
-                    thinking,
-                },
-                specs,
-            ))
-        }
-        Err(err) => {
-            let specs = infer_local_chat_actions(notes, folders, question);
-            let answer = build_local_fallback_answer(notes, question, &citations, Some(&err));
-            let (final_answer, used_citations) = filter_and_renumber_used_citations(&answer, &citations);
-            Ok((
-                ChatAnswer {
-                    answer: final_answer,
-                    citations: used_citations,
-                    actions: Vec::new(),
-                    proposed_actions: Vec::new(),
-                    thinking: Some("クラウドLLM接続に失敗したため、ローカル検索結果で回答を構成しました。".to_string()),
-                },
-                specs,
-            ))
-        }
+    let raw_answer = call_llm_with_config(settings, sys, &user, endpoints, key_override).await?;
+    if raw_answer.trim().is_empty() {
+        return Err(
+            "LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。"
+                .to_string(),
+        );
     }
+    let (thinking, without_think) = extract_thinking_and_clean(&raw_answer);
+    let (clean_answer, specs) = extract_actions_and_clean_answer(&without_think);
+    let clean_answer = if clean_answer.trim().is_empty() {
+        if !specs.is_empty() {
+            "ご指示の内容を変更案として提示します。内容を確認して承認してください。".to_string()
+        } else {
+            return Err(
+                "LLM から回答本文が返されませんでした。モデル設定を確認して再試行してください。"
+                    .to_string(),
+            );
+        }
+    } else {
+        clean_answer
+    };
+    let annotated = if !trivial_query && specs.is_empty() && !citations.is_empty() {
+        ensure_inline_citation_markers(&clean_answer, &citations)
+    } else {
+        clean_answer
+    };
+    let (final_answer, used_citations) = filter_and_renumber_used_citations(&annotated, &citations);
+    Ok((
+        ChatAnswer {
+            answer: final_answer,
+            citations: used_citations,
+            actions: Vec::new(),
+            proposed_actions: Vec::new(),
+            thinking,
+        },
+        specs,
+    ))
 }
 
 #[allow(dead_code)]
@@ -1396,7 +1499,7 @@ pub async fn chat_with_notes(
 }
 
 pub async fn test_llm_connection(settings: &AppSettings) -> Result<String, String> {
-    if settings.llm_provider == "none" || settings.llm_provider.trim().is_empty() {
+    if !is_llm_provider_configured(settings) {
         return Err("LLMプロバイダーが「利用しない」に設定されています。".to_string());
     }
     let reply = call_llm(
@@ -1716,6 +1819,216 @@ mod tests {
         assert!(err.contains("500"));
         assert!(!err.contains("sk-secret-token-999999999"));
         assert!(err.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn cloud_only_chat_returns_answer_thinking_and_citations() {
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "<think>クラウド会議ノートの発言を確認しました。</think>\n来週水曜日にリリース判断を行う予定です [1]。"
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn(200, payload).await;
+        let settings = cloud_only_settings("openai", "gpt-4o-mini", "");
+        let endpoints = LlmEndpoints {
+            openai: format!("http://{}/v1/chat/completions", mock.addr),
+            ..LlmEndpoints::default()
+        };
+        let folders = vec![Folder {
+            id: "personal".to_string(),
+            name: "一般".to_string(),
+            is_shared: false,
+            permission: "owner".to_string(),
+        }];
+
+        let (ans, specs) = chat_with_notes_and_actions_with_config(
+            &settings,
+            &[sample_note()],
+            &folders,
+            "リリース判断はいつですか？",
+            &endpoints,
+            Some("mock-openai-key"),
+        )
+        .await
+        .expect("cloud-only chat should succeed");
+        mock.stop();
+
+        assert!(ans.answer.contains("来週水曜日にリリース判断"));
+        assert_eq!(
+            ans.thinking.as_deref(),
+            Some("クラウド会議ノートの発言を確認しました。")
+        );
+        assert_eq!(ans.citations.len(), 1);
+        assert_eq!(ans.citations[0].note_id, "note-cloud-1");
+        assert!(specs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cloud_only_chat_resolves_mismatched_legacy_model_for_gemini() {
+        let payload = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "Gemini クラウド回答: リリース判断は来週水曜日です [1]。" }]
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn(200, payload).await;
+        // 既定値 "gpt-4o-mini" のまま provider=gemini になったケースを再現
+        let settings = cloud_only_settings("gemini", "gpt-4o-mini", "http://localhost:11434");
+        let endpoints = LlmEndpoints {
+            gemini_base: format!("http://{}/v1beta/models", mock.addr),
+            ..LlmEndpoints::default()
+        };
+
+        let (ans, _) = chat_with_notes_and_actions_with_config(
+            &settings,
+            &[sample_note()],
+            &[],
+            "リリース判断はいつ？",
+            &endpoints,
+            Some("AIzaMockGeminiKey1234567890"),
+        )
+        .await
+        .expect("gemini chat should auto-resolve mismatched default model");
+
+        let reqs = mock.requests.lock().unwrap().clone();
+        mock.stop();
+
+        assert!(reqs[0].starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent HTTP/1.1"));
+        assert!(ans.answer.contains("Gemini クラウド回答"));
+    }
+
+    #[tokio::test]
+    async fn cloud_only_chat_propagates_api_error_without_silent_local_fallback() {
+        let mock = MockLlmServer::spawn(
+            401,
+            "{\"error\":\"Unauthorized Bearer sk-secret-chat-1234567890\"}".to_string(),
+        )
+        .await;
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+
+        let err = chat_with_notes_and_actions_with_config(
+            &settings,
+            &[sample_note()],
+            &[],
+            "内容を教えて",
+            &LlmEndpoints::default(),
+            Some("sk-secret-chat-1234567890"),
+        )
+        .await
+        .expect_err("configured cloud LLM error must be returned, not swallowed");
+        mock.stop();
+
+        assert!(err.contains("401"));
+        assert!(!err.contains("sk-secret-chat-1234567890"));
+    }
+
+    #[tokio::test]
+    async fn cloud_only_chat_rejects_empty_and_think_only_responses() {
+        let mock_empty = MockLlmServer::spawn(
+            200,
+            json!({ "choices": [{ "message": { "content": "   " } }] }).to_string(),
+        )
+        .await;
+        let settings_empty = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_empty.addr),
+        );
+        let err_empty = chat_with_notes_and_actions_with_config(
+            &settings_empty,
+            &[sample_note()],
+            &[],
+            "要約して",
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect_err("empty chat response should error");
+        mock_empty.stop();
+        assert!(err_empty.contains("空の応答"));
+
+        let mock_think_only = MockLlmServer::spawn(
+            200,
+            json!({ "choices": [{ "message": { "content": "<think>考え中のみ</think>" } }] })
+                .to_string(),
+        )
+        .await;
+        let settings_think = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_think_only.addr),
+        );
+        let err_think = chat_with_notes_and_actions_with_config(
+            &settings_think,
+            &[sample_note()],
+            &[],
+            "要約して",
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect_err("think-only chat response without answer should error");
+        mock_think_only.stop();
+        assert!(err_think.contains("回答本文が返されませんでした"));
+    }
+
+    #[tokio::test]
+    async fn cloud_only_chat_times_out_cleanly_instead_of_hanging_forever() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall_handle = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let settings = cloud_only_settings("openai", "gpt-4o-mini", "");
+        let endpoints = LlmEndpoints {
+            openai: format!("http://{addr}/v1/chat/completions"),
+            timeout_ms: 150,
+            ..LlmEndpoints::default()
+        };
+
+        let err = chat_with_notes_and_actions_with_config(
+            &settings,
+            &[sample_note()],
+            &[],
+            "タイムアウト確認",
+            &endpoints,
+            Some("mock-key"),
+        )
+        .await
+        .expect_err("stalled server should trigger timeout error");
+        stall_handle.abort();
+
+        assert!(err.contains("OpenAI 通信エラー"));
+    }
+
+    #[tokio::test]
+    async fn chat_uses_local_search_only_when_provider_is_none() {
+        let settings = cloud_only_settings("none", "", "");
+        let (ans, _) = chat_with_notes_and_actions_with_config(
+            &settings,
+            &[sample_note()],
+            &[],
+            "リリース判断",
+            &LlmEndpoints::default(),
+            None,
+        )
+        .await
+        .expect("provider=none should fall back to local search");
+
+        assert!(ans.answer.contains("ローカル検索"));
+        assert_eq!(ans.citations.len(), 1);
     }
 }
 

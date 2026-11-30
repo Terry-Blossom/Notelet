@@ -11,7 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AppSettings, ChatActionProposal, ChatActionResult, ChatAnswer, ChatCitation, ChatHistoryItem, Folder, Note } from '../types';
-import { formatDateTime } from '../lib/format';
+import { formatDateTime, sanitizeUserErrorText } from '../lib/format';
 import { StreamingMarkdownArticle } from './StreamingMarkdownArticle';
 import { ChatActionProposalCard } from './ChatActionProposalCard';
 import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
@@ -69,7 +69,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   });
 
-  const llmConfigured = settings.llm_provider !== 'none' && settings.llm_provider !== '';
+  const normalizedProvider = (settings.llm_provider ?? '').trim();
+  const llmConfigured = normalizedProvider !== '' && normalizedProvider !== 'none';
 
   const filteredHistory = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
@@ -134,12 +135,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
         .filter((n) => !spaceId || n.folder_id === spaceId)
         .map((n) => n.id);
       const res = await onChatAcrossNotes(targetIds, q, spaceId);
+      if (
+        !res ||
+        (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))
+      ) {
+        throw new Error(t('AIから空の応答が返されました。モデル設定を確認して再試行してください。'));
+      }
       setTurns((prev) =>
         prev.map((turn) => (turn.id === pendingId ? { ...turn, answer: res, pending: false } : turn))
       );
     } catch (err) {
       setTurns((prev) => prev.filter((turn) => turn.id !== pendingId));
-      setError(err instanceof Error ? err.message : String(err));
+      setQuestion((prev) => (prev.trim() ? prev : q));
+      const detail = sanitizeUserErrorText(err);
+      setError(detail || t('チャットの応答取得に失敗しました。'));
     } finally {
       setBusy(false);
       setStreamingText('');
@@ -190,7 +199,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           try {
             return await onApplyChatActions([proposal]);
           } catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
+            setError(sanitizeUserErrorText(e) || t('チャットの応答取得に失敗しました。'));
             throw e;
           }
         }}
@@ -496,7 +505,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         {error && (
-          <div style={{ color: 'var(--danger)', fontSize: '13px', flexShrink: 0 }}>{error}</div>
+          <div
+            role="alert"
+            style={{
+              padding: '10px 14px',
+              borderRadius: '8px',
+              border: '1px solid var(--danger)',
+              backgroundColor: 'var(--danger-bg)',
+              color: 'var(--danger)',
+              fontSize: '13px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '12px',
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+              <AlertCircle size={16} strokeWidth={1.75} style={{ flexShrink: 0 }} />
+              <span style={{ wordBreak: 'break-word' }}>{error}</span>
+            </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onGoSettings}>
+              {t('設定へ')}
+            </button>
+          </div>
         )}
 
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>

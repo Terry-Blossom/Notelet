@@ -54,6 +54,7 @@ import {
   formatDateTime,
   formatNoteForCopy,
   formatNoteTimer,
+  sanitizeUserErrorText,
 } from '../lib/format';
 import { sanitizeMemoHtml } from '../lib/sanitizeHtml';
 import { exportTextFile, formatExportSavedMessage } from '../lib/exportFile';
@@ -490,7 +491,24 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const migratedPopupRef = useRef(false);
   useEffect(() => {
     if (popupChatSessions && popupChatSessions.length > 0) {
-      setChatSessions(popupChatSessions);
+      setChatSessions((prev) => {
+        if (prev.length === 0) return popupChatSessions;
+        const byId = new Map<string, PopupChatSession>();
+        for (const s of popupChatSessions) {
+          byId.set(s.id, s);
+        }
+        for (const s of prev) {
+          const inc = byId.get(s.id);
+          if (
+            !inc ||
+            s.messages.length > inc.messages.length ||
+            (s.messages.length === inc.messages.length && s.updatedAt > inc.updatedAt)
+          ) {
+            byId.set(s.id, s);
+          }
+        }
+        return Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      });
       migratedPopupRef.current = true;
       try {
         localStorage.removeItem(CHAT_SESSIONS_KEY);
@@ -641,12 +659,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [summarizingByNote, setSummarizingByNote] = useState<Record<string, boolean>>({});
   const [askingByNote, setAskingByNote] = useState<Record<string, boolean>>({});
   const [aiErrorByNote, setAiErrorByNote] = useState<Record<string, string | null>>({});
+  const [chatErrorByNote, setChatErrorByNote] = useState<Record<string, string | null>>({});
   const [dismissedSuggestByNote, setDismissedSuggestByNote] = useState<Record<string, boolean>>({});
   const [question, setQuestion] = useState('');
 
   const isSummarizingThisNote = Boolean(summarizingByNote[note.id]) || Boolean(externalSummarizing);
   const isAskingThisNote = Boolean(askingByNote[note.id]);
   const aiError = aiErrorByNote[note.id] ?? externalSummaryError ?? null;
+  const noteChatError = chatErrorByNote[note.id] ?? null;
 
   const handleRunSummarize = async () => {
     const targetNoteId = note.id;
@@ -1254,7 +1274,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     setQuestion('');
     setStreamingChatText('');
     setAskingByNote((prev) => ({ ...prev, [targetNoteId]: true }));
-    setAiErrorByNote((prev) => ({ ...prev, [targetNoteId]: null }));
+    setChatErrorByNote((prev) => ({ ...prev, [targetNoteId]: null }));
     try {
       const ids = chatScope === 'note' ? [targetNoteId] : [];
       const res = await (onChatNote as (noteIds: string[], question: string, spaceId?: string | null) => Promise<ChatAnswer>)(
@@ -1262,32 +1282,52 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         q,
         chatScope === 'space' ? note.folder_id : null
       );
+      if (
+        !res ||
+        (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))
+      ) {
+        throw new Error(t('AIから空の応答が返されました。モデル設定を確認して再試行してください。'));
+      }
       const now = new Date().toISOString();
+      const assistantMsg = {
+        role: 'assistant' as const,
+        text: res.answer,
+        citations: res.citations,
+        actions: res.actions,
+        thinking: res.thinking,
+        createdAt: now,
+      };
       setChatSessions((prev) => {
-        const next: PopupChatSession[] = prev.map((s) =>
-          s.id === sid
-            ? {
-                ...s,
+        const hasTarget = prev.some((s) => s.id === sid);
+        const next: PopupChatSession[] = hasTarget
+          ? prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    updatedAt: now,
+                    messages: [...s.messages, assistantMsg],
+                  }
+                : s
+            )
+          : [
+              {
+                id: sid,
+                scopeKey,
+                title: q.slice(0, 28) || t('新しいチャット'),
                 updatedAt: now,
-                messages: [
-                  ...s.messages,
-                  {
-                    role: 'assistant' as const,
-                    text: res.answer,
-                    citations: res.citations,
-                    actions: res.actions,
-                    thinking: res.thinking,
-                    createdAt: now,
-                  },
-                ],
-              }
-            : s
-        );
+                messages: [{ role: 'user', text: q, createdAt: now }, assistantMsg],
+              },
+              ...prev,
+            ];
         persistPopupSessions(next);
         return next;
       });
     } catch (err) {
-      setAiErrorByNote((prev) => ({ ...prev, [targetNoteId]: String(err) }));
+      const detail = sanitizeUserErrorText(err);
+      setChatErrorByNote((prev) => ({
+        ...prev,
+        [targetNoteId]: detail || t('チャットの応答取得に失敗しました。'),
+      }));
     } finally {
       setAskingByNote((prev) => ({ ...prev, [targetNoteId]: false }));
       setStreamingChatText('');
@@ -1322,9 +1362,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           return next;
         });
         setChatHistoryOpen(false);
+        if (isSpacePage) {
+          setSpaceChatError(null);
+        } else {
+          setChatErrorByNote((prev) => ({ ...prev, [note.id]: null }));
+        }
       }}
       streamingChatText={streamingChatText}
-      errorText={isSpacePage ? spaceChatError : aiError}
+      errorText={isSpacePage ? spaceChatError : noteChatError}
       scrollRef={chatMessagesScrollRef}
       onCitationClick={(c) => void handleCitationNavigate(c)}
     />
@@ -1481,7 +1526,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
   };
 
-  const llmConfigured = settings.llm_provider !== 'none' && settings.llm_provider !== '';
+  const normalizedLlmProvider = (settings.llm_provider ?? '').trim();
+  const llmConfigured = normalizedLlmProvider !== '' && normalizedLlmProvider !== 'none';
   const notionReady = Boolean(secretStatus?.notion_access_token) && Boolean(settings.notion_target_id);
   const timerMs = isExternalRecording
     ? recordingStatus?.elapsed_ms ?? 0
@@ -1762,6 +1808,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               setChatHistoryOpen(false);
               const sid = appendToSession(scopeKey, prompt);
               setSpaceChatQuestion('');
+              setStreamingChatText('');
               setSpaceChatBusy(true);
               setSpaceChatError(null);
               try {
@@ -1773,27 +1820,52 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     spaceId?: string | null
                   ) => Promise<ChatAnswer>
                 )(targetIds, prompt, targetFolder.id);
+                if (
+                  !res ||
+                  (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))
+                ) {
+                  throw new Error(t('AIから空の応答が返されました。モデル設定を確認して再試行してください。'));
+                }
                 const now = new Date().toISOString();
+                const assistantMsg = {
+                  role: 'assistant' as const,
+                  text: res.answer,
+                  citations: res.citations,
+                  actions: res.actions,
+                  thinking: res.thinking,
+                  createdAt: now,
+                };
                 setChatSessions((prev) => {
-                  const next: PopupChatSession[] = prev.map((s) =>
-                    s.id === sid
-                      ? {
-                          ...s,
+                  const hasTarget = prev.some((s) => s.id === sid);
+                  const next: PopupChatSession[] = hasTarget
+                    ? prev.map((s) =>
+                        s.id === sid
+                          ? {
+                              ...s,
+                              updatedAt: now,
+                              messages: [...s.messages, assistantMsg],
+                            }
+                          : s
+                      )
+                    : [
+                        {
+                          id: sid,
+                          scopeKey,
+                          title: prompt.slice(0, 28) || t('新しいチャット'),
                           updatedAt: now,
-                          messages: [
-                            ...s.messages,
-                            { role: 'assistant' as const, text: res.answer, citations: res.citations, actions: res.actions, createdAt: now },
-                          ],
-                        }
-                      : s
-                  );
+                          messages: [{ role: 'user', text: prompt, createdAt: now }, assistantMsg],
+                        },
+                        ...prev,
+                      ];
                   persistPopupSessions(next);
                   return next;
                 });
               } catch (err) {
-                setSpaceChatError(err instanceof Error ? err.message : String(err));
+                const detail = sanitizeUserErrorText(err);
+                setSpaceChatError(detail || t('チャットの応答取得に失敗しました。'));
               } finally {
                 setSpaceChatBusy(false);
+                setStreamingChatText('');
               }
             };
 

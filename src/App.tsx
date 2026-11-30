@@ -27,6 +27,7 @@ import {
   AsrModelInfo,
   AudioDeviceInfo,
   AudioSourceMode,
+  ChatAnswer,
   DEFAULT_SUMMARY_PRESETS,
   DictionaryEntry,
   IntegrationAdapterInfo,
@@ -89,7 +90,12 @@ import {
   apiSavePopupChatSessions,
   isTauriRuntime,
 } from './lib/tauri';
-import { createEmptyNote, findNoteSearchMatches, formatMs } from './lib/format';
+import {
+  createEmptyNote,
+  findNoteSearchMatches,
+  formatMs,
+  sanitizeUserErrorText,
+} from './lib/format';
 import { isAndroidRuntime, useMobileLayout } from './lib/platform';
 import { setLocale, t } from './i18n';
 import { useTauriEvent } from './lib/tauriEvents';
@@ -612,14 +618,7 @@ export function isNotionSyncConfigured(
   return Boolean(secretStatus?.notion_access_token && settings.notion_target_id.trim());
 }
 
-export function sanitizeUserErrorText(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err ?? '');
-  return raw
-    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
-    .replace(/([?&](?:api_)?key=)[^&\s"'`]+/gi, '$1[REDACTED]')
-    .replace(/\b(?:sk-|AIza)[A-Za-z0-9_\-]{10,}\b/g, '[REDACTED]')
-    .trim();
-}
+export { sanitizeUserErrorText };
 
 const MainApp: React.FC = () => {
   const mobile = useMobileLayout();
@@ -831,6 +830,7 @@ const MainApp: React.FC = () => {
   snapshotNotesRef.current = snapshot.notes;
   const snapshotPopupSessionsRef = React.useRef(snapshot.popup_chat_sessions || []);
   snapshotPopupSessionsRef.current = snapshot.popup_chat_sessions || [];
+  const popupSaveSeqRef = React.useRef(0);
 
   const noteSaveSeqRef = React.useRef<Record<string, number>>({});
   const noteSaveTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -1122,7 +1122,7 @@ const MainApp: React.FC = () => {
       return;
     }
     try {
-      const [snap, mdl, devs, sec, adp, mcp] = await Promise.all([
+      const [snapRes, mdlRes, devsRes, secRes, adpRes, mcpRes] = await Promise.allSettled([
         apiGetSnapshot(),
         apiListAsrModels(),
         apiListAudioDevices(),
@@ -1130,16 +1130,68 @@ const MainApp: React.FC = () => {
         apiListIntegrationAdapters(),
         apiGetMcpConfigPreview(),
       ]);
-      if (snap) setSnapshot(snap);
-      if (Array.isArray(mdl)) setModels(mdl);
-      if (Array.isArray(devs)) setDevices(devs);
-      setSecretStatus(sec ?? null);
-      if (Array.isArray(adp)) setAdapters(adp);
-      if (typeof mcp === 'string') setMcpPreview(mcp);
+      if (snapRes.status === 'fulfilled' && snapRes.value) setSnapshot(snapRes.value);
+      if (mdlRes.status === 'fulfilled' && Array.isArray(mdlRes.value)) setModels(mdlRes.value);
+      if (devsRes.status === 'fulfilled' && Array.isArray(devsRes.value)) setDevices(devsRes.value);
+      if (secRes.status === 'fulfilled') setSecretStatus(secRes.value ?? null);
+      if (adpRes.status === 'fulfilled' && Array.isArray(adpRes.value)) setAdapters(adpRes.value);
+      if (mcpRes.status === 'fulfilled' && typeof mcpRes.value === 'string') setMcpPreview(mcpRes.value);
     } finally {
       setInitialLoaded(true);
     }
   }, []);
+
+  const handleChatNotes = useCallback(
+    async (ids: string[], q: string, spaceId?: string | null): Promise<ChatAnswer> => {
+      let res: ChatAnswer;
+      try {
+        res = await apiChatNotes(ids, q, spaceId);
+      } catch (err) {
+        const sanitized = sanitizeUserErrorText(err);
+        throw new Error(sanitized || t('チャットの応答取得に失敗しました。'));
+      }
+      if (!res || (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))) {
+        throw new Error(t('AIから空の応答が返されました。モデル設定を確認して再試行してください。'));
+      }
+      if (isTauriRuntime()) {
+        try {
+          const snap = await apiGetSnapshot();
+          if (snap) {
+            setSnapshot((prev) => ({
+              ...snap,
+              // chat_notes_cmd は popup_chat_sessions を更新しないため、
+              // NoteChatPopup 側の未永続化セッションを古いスナップショットで上書きしない。
+              popup_chat_sessions:
+                prev.popup_chat_sessions && prev.popup_chat_sessions.length > 0
+                  ? prev.popup_chat_sessions
+                  : snap.popup_chat_sessions,
+            }));
+            return res;
+          }
+        } catch {
+          // スナップショット再取得が失敗してもチャット応答の表示は継続する。
+        }
+      }
+      setSnapshot((prev) => ({
+        ...prev,
+        chat_history: [
+          {
+            id: crypto.randomUUID(),
+            timestamp: new Date().toISOString(),
+            space_id: spaceId ?? null,
+            question: q,
+            answer: res.answer,
+            thinking: res.thinking ?? null,
+            citations: res.citations,
+            actions: res.actions,
+          },
+          ...(prev.chat_history || []),
+        ],
+      }));
+      return res;
+    },
+    []
+  );
 
   useEffect(() => {
     void refreshAll();
@@ -2454,13 +2506,7 @@ const MainApp: React.FC = () => {
                 }));
               }
             }}
-            onChatSpace={async (ids, q, spaceId) => {
-              const res = await apiChatNotes(ids, q, spaceId);
-              if (isTauriRuntime() && res.actions && res.actions.length > 0) {
-                await refreshAll();
-              }
-              return res;
-            }}
+            onChatSpace={handleChatNotes}
             onGoSettings={() => setSettingsOpen(true)}
           />
         )}
@@ -2471,30 +2517,7 @@ const MainApp: React.FC = () => {
             folders={snapshot.folders}
             chatHistory={snapshot.chat_history || []}
             settings={snapshot.settings}
-            onChatAcrossNotes={async (ids, q, spaceId) => {
-              const res = await apiChatNotes(ids, q, spaceId);
-              if (isTauriRuntime()) {
-                await refreshAll();
-              } else {
-                setSnapshot((prev) => ({
-                  ...prev,
-                  chat_history: [
-                    {
-                      id: crypto.randomUUID(),
-                      timestamp: new Date().toISOString(),
-                      space_id: spaceId ?? null,
-                      question: q,
-                      answer: res.answer,
-                      thinking: res.thinking ?? null,
-                      citations: res.citations,
-                      actions: res.actions,
-                    },
-                    ...(prev.chat_history || []),
-                  ],
-                }));
-              }
-              return res;
-            }}
+            onChatAcrossNotes={handleChatNotes}
             onApplyChatActions={async (proposals) => {
               if (!isTauriRuntime()) return [];
               const res = await apiApplyChatActionProposals(proposals);
@@ -2707,8 +2730,9 @@ const MainApp: React.FC = () => {
                 }
               }
               if (isTauriRuntime()) {
+                const seq = ++popupSaveSeqRef.current;
                 const next = await apiSavePopupChatSessions(sessions);
-                if (next) setSnapshot(next);
+                if (next && seq === popupSaveSeqRef.current) setSnapshot(next);
                 for (const nid of dirtyNoteIds) {
                   scheduleAutoNotionSync(nid, false);
                 }
@@ -2816,30 +2840,7 @@ const MainApp: React.FC = () => {
                 setSnapshot((prev) => ({ ...prev, recipes: [...prev.recipes, recipe] }));
               }
             }}
-            onChatNote={async (ids, q, spaceId) => {
-              const res = await apiChatNotes(ids, q, spaceId);
-              if (isTauriRuntime()) {
-                await refreshAll();
-              } else {
-                setSnapshot((prev) => ({
-                  ...prev,
-                  chat_history: [
-                    {
-                      id: crypto.randomUUID(),
-                      timestamp: new Date().toISOString(),
-                      space_id: spaceId ?? null,
-                      question: q,
-                      answer: res.answer,
-                      thinking: res.thinking ?? null,
-                      citations: res.citations,
-                      actions: res.actions,
-                    },
-                    ...(prev.chat_history || []),
-                  ],
-                }));
-              }
-              return res;
-            }}
+            onChatNote={handleChatNotes}
             onShareSlack={apiShareToSlack}
             onSendWebhook={apiSendWebhook}
             onAddDictionaryTerm={async (term) => {

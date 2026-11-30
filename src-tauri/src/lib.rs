@@ -1623,7 +1623,7 @@ async fn summarize_note_cmd(
     note_id: String,
     template_id: Option<String>,
 ) -> Result<Note, String> {
-    let (settings, note) = {
+    let (settings, mut note) = {
         let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         let n = data
             .notes
@@ -1633,6 +1633,11 @@ async fn summarize_note_cmd(
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
         (data.settings.clone(), n)
     };
+    if note.storage_mode == "notion_only" && note.notion_sync.page_id.is_some() {
+        hydrate_notion_only_body_before_push(&mut note)
+            .await
+            .map_err(|e| format!("Notion からノート本文を読み込めませんでした: {e}"))?;
+    }
     let (summary, decisions, action_items) =
         llm::summarize_note(&settings, &note, template_id.as_deref()).await?;
     let generated_title = if note.title.trim().is_empty() {
@@ -1774,7 +1779,7 @@ async fn chat_notes_cmd(
     question: String,
     space_id: Option<String>,
 ) -> Result<ChatAnswer, String> {
-    let (settings, notes, folders) = {
+    let (settings, mut notes, folders) = {
         let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         let filtered: Vec<Note> = if !note_ids.is_empty() {
             data.notes
@@ -1793,6 +1798,30 @@ async fn chat_notes_cmd(
         };
         (data.settings.clone(), filtered, data.folders.clone())
     };
+    // クラウド保存のみ（notion_only）のノートはローカル本文が空のため、チャット前に Notion から本文を補完する。
+    if notes.len() == 1 {
+        if notes[0].storage_mode == "notion_only" && notes[0].notion_sync.page_id.is_some() {
+            hydrate_notion_only_body_before_push(&mut notes[0])
+                .await
+                .map_err(|e| format!("Notion からノート本文を読み込めませんでした: {e}"))?;
+        }
+    } else if notion::is_connected() {
+        let mut hydrated_count = 0usize;
+        for note in notes.iter_mut() {
+            if hydrated_count >= 5 {
+                break;
+            }
+            if note.storage_mode == "notion_only"
+                && note.notion_sync.page_id.is_some()
+                && note.summary.is_empty()
+                && note.manual_notes.is_empty()
+                && note.segments.is_empty()
+            {
+                let _ = hydrate_notion_only_body_before_push(note).await;
+                hydrated_count += 1;
+            }
+        }
+    }
     let default_note_id = notes.first().map(|n| n.id.clone());
     let (mut ans, specs) = llm::chat_with_notes_and_actions(&settings, &notes, &folders, &question).await?;
     // Emit progressive streaming chunks so chat views render smoothly in real time
