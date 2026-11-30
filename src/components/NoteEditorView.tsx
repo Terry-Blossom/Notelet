@@ -1435,8 +1435,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                       type="button"
                       aria-label={t('{0}に新規ノートを作成', [f.name])}
                       title={t('{0}に新規ノートを作成', [f.name])}
-                      className="btn btn-ghost"
-                      style={{ width: '24px', height: '24px', padding: 0, flexShrink: 0 }}
+                      className="btn btn-ghost btn-icon shrink-0"
                       onClick={() => {
                         setViewingFolderId(null);
                         onCreateNoteInFolder(f.id);
@@ -1647,7 +1646,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
             return (
               <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-                <div className="note-space-container" style={{ padding: '24px 32px', display: 'flex', flexDirection: 'column', gap: '16px', overflowY: 'auto', flex: 1, minWidth: 0 }}>
+                <div className="note-space-container">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                       <FolderIcon size={20} strokeWidth={1.75} />
@@ -2058,7 +2057,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                                           lineHeight: '1.5',
                                         }}
                                       >
-                                        <span className="status-chip" style={{ fontSize: '11px', flexShrink: 0 }}>
+                                        <span className="status-chip shrink-0">
                                           {m.source}
                                         </span>
                                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -2454,7 +2453,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                         }}
                       >
                         <strong style={{ fontSize: '12px', fontWeight: 600 }}>{ev.title}</strong>
-                        <span className="text-muted mono-num" style={{ fontSize: '11px' }}>
+                        <span className="text-muted mono-num">
                           {ev.start_time} - {ev.end_time} ・ {ev.provider}
                         </span>
                       </button>
@@ -2531,7 +2530,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               />
               {inNoteSearchQuery.trim() && (
                 <>
-                  <span className="text-muted mono-num" style={{ fontSize: '11px', flexShrink: 0 }}>
+                  <span className="text-muted mono-num shrink-0">
                     {searchMatches.length > 0
                       ? t('{0}/{1}件', [
                           (searchMatchIdx % searchMatches.length) + 1,
@@ -2542,36 +2541,33 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   <button
                     type="button"
                     aria-label={t('前の一致へ')}
-                    className="btn btn-ghost"
-                    style={{ width: '24px', height: '24px', padding: 0 }}
+                    className="btn btn-ghost btn-icon"
                     disabled={searchMatches.length === 0}
                     onClick={() => jumpToSearchMatch(-1)}
                   >
-                    <ChevronLeft size={13} />
+                    <ChevronLeft size={14} />
                   </button>
                   <button
                     type="button"
                     aria-label={t('次の一致へ')}
-                    className="btn btn-ghost"
-                    style={{ width: '24px', height: '24px', padding: 0 }}
+                    className="btn btn-ghost btn-icon"
                     disabled={searchMatches.length === 0}
                     onClick={() => jumpToSearchMatch(1)}
                   >
-                    <ChevronRight size={13} />
+                    <ChevronRight size={14} />
                   </button>
                 </>
               )}
               <button
                 type="button"
                 aria-label={t('ページ内検索を閉じる')}
-                className="btn btn-ghost"
-                style={{ width: '24px', height: '24px', padding: 0 }}
+                className="btn btn-ghost btn-icon"
                 onClick={() => {
                   setInNoteSearchOpen(false);
                   setInNoteSearchQuery('');
                 }}
               >
-                <X size={13} />
+                <X size={14} />
               </button>
             </div>
           )}
@@ -2982,19 +2978,18 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                       {isRecording && (
-                        <span className="status-chip" style={{ fontSize: '11px', color: 'var(--accent)', borderColor: 'var(--accent-border)' }}>
+                        <span className="status-chip accent">
                           {t('暫定ライブ文字起こし（録音停止後に確定・整形）')}
                         </span>
                       )}
                       {dictionaryCandidates.length > 0 && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                          <span className="text-muted" style={{ fontSize: '11px' }}>{t('辞書候補:')}</span>
+                        <div className="row-center row-wrap">
+                          <span className="text-muted">{t('辞書候補:')}</span>
                           {dictionaryCandidates.map((term) => (
                             <button
                               key={term}
                               type="button"
-                              className="chip-filter"
-                              style={{ fontSize: '11px', height: '22px', padding: '0 8px' }}
+                              className="chip-filter btn-sm"
                               title={t('「{0}」を辞書に追加', [term])}
                               onClick={async () => {
                                 await onAddDictionaryTerm(term);
@@ -3009,14 +3004,13 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                       )}
                     </div>
                     {displayedSegments.length > 0 && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <div className="row-center">
                         <Download size={13} strokeWidth={1.75} className="text-muted" />
                         {(['srt', 'vtt', 'txt', 'md'] as const).map((fmt) => (
                           <button
                             key={fmt}
                             type="button"
-                            className="chip-filter mono-num"
-                            style={{ fontSize: '11px', height: '22px', padding: '0 8px' }}
+                            className="chip-filter btn-sm mono-num"
                             onClick={() => exportTranscriptAs(fmt)}
                           >
                             .{fmt}

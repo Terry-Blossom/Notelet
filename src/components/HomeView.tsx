@@ -140,24 +140,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
     <div className="page-container">
       <div className="home-grid">
         {/* Main Column: Search + Space Chips + Notes + Quick AI Chat */}
-        <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: '24px' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <div style={{ position: 'relative', flex: 1 }}>
-                <Search
-                  size={15}
-                  strokeWidth={1.5}
-                  style={{
-                    position: 'absolute',
-                    left: '12px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    color: 'var(--text-muted)',
-                  }}
-                />
+        <div className="home-main-col">
+          <div className="stack-md">
+            <div className="row-center">
+              <div className="search-input-wrap">
+                <Search size={15} strokeWidth={1.5} className="search-input-icon" />
                 <input
-                  className="input"
-                  style={{ paddingLeft: '36px', borderRadius: '999px', backgroundColor: 'var(--bg-subtle)' }}
+                  className="input search-input-pill"
                   placeholder={t('ノートを検索（タイトル・要約・メモ・文字起こし）')}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -169,7 +158,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     ref={fileInputRef}
                     type="file"
                     accept="audio/*,video/*,.wav,.mp3,.m4a,.mp4,.mov,.webm,.ogg,.flac"
-                    style={{ display: 'none' }}
+                    className="hidden-input"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       if (f) {
@@ -198,7 +187,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </button>
             </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+            <div className="row-center row-wrap">
               <button
                 type="button"
                 className={`chip-filter ${selectedSpaceId === 'all' ? 'active' : ''}`}
@@ -222,8 +211,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               {selectedDateKey && !searchQuery.trim() && (
                 <button
                   type="button"
-                  className="chip-filter"
-                  style={{ marginLeft: 'auto' }}
+                  className="chip-filter home-date-clear-btn"
                   onClick={() => setSelectedDateKey('')}
                 >
                   {selectedDateKey} ×
@@ -232,8 +220,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          <section style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <section className="stack-sm">
+            <div className="row-between">
               <h2 className="section-title">
                 {searchQuery.trim()
                   ? t('検索結果 ({0})', [filteredNotes.length])
@@ -245,8 +233,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
 
             {filteredNotes.length === 0 ? (
-              <div style={{ padding: '24px 0', borderTop: '1px solid var(--border-subtle)' }}>
-                <p className="text-muted" style={{ margin: '0px' }}>
+              <div className="home-empty-state">
+                <p className="text-muted" style={{ margin: 0 }}>
                   {t('該当するノートはありません。')}
                 </p>
               </div>
@@ -266,20 +254,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         setContextMenu({ noteId: note.id, x: e.clientX, y: e.clientY });
                       }}
                     >
-                      <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px', flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <div className="stack-xs flex-1-min">
+                        <div className="row-center row-wrap">
                           {note.pinned && (
-                            <Pin size={12} strokeWidth={2} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                            <Pin size={12} strokeWidth={2} color="var(--accent)" className="shrink-0" />
                           )}
-                          <strong style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                          <strong className="home-note-title">
                             {note.title.trim() || t('無題のノート')}
                           </strong>
                           {(note.tags ?? []).slice(0, 3).map((tag) => (
-                            <span
-                              key={tag}
-                              className="status-chip"
-                              style={{ fontSize: '10px', padding: '2px 8px' }}
-                            >
+                            <span key={tag} className="status-chip">
                               #{tag}
                             </span>
                           ))}
@@ -288,23 +272,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           {formatDateTime(note.created_at)} ・ {formatMs(note.duration_sec * 1000)} ・ {spaceName}
                         </span>
                         {matches.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }}>
+                          <div className="stack-xs">
                             {matches.map((m, idx) => (
-                              <div
-                                key={idx}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'baseline',
-                                  gap: '8px',
-                                  fontSize: '12px',
-                                  color: 'var(--text-secondary)',
-                                  lineHeight: '1.5',
-                                }}
-                              >
-                                <span className="status-chip" style={{ fontSize: '11px', flexShrink: 0 }}>
+                              <div key={idx} className="home-match-row">
+                                <span className="status-chip shrink-0">
                                   {m.source}
                                 </span>
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                <span className="truncate">
                                   {m.before}
                                   <mark className="search-highlight">
                                     {m.match}
@@ -316,7 +290,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           </div>
                         )}
                       </div>
-                      <div style={{ flexShrink: 0 }}>
+                      <div className="shrink-0">
                         <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
                       </div>
                     </button>
@@ -327,29 +301,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </section>
 
           {openActionItems.length > 0 && (
-            <section className="surface-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <h2 className="section-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <CheckSquare size={15} strokeWidth={1.75} style={{ color: 'var(--accent)' }} />
+            <section className="surface-card home-card-compact">
+              <div className="row-between">
+                <h2 className="section-title row-center">
+                  <CheckSquare size={15} strokeWidth={1.75} color="var(--accent)" />
                   {t('未完了アクションアイテム ({0})', [openActionItems.length])}
                 </h2>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div className="stack-sm">
                 {openActionItems.map(({ note, index, text, assignee }) => (
-                  <div
-                    key={`${note.id}-${index}`}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '8px',
-                      padding: '8px',
-                      borderRadius: '8px',
-                      backgroundColor: 'var(--bg-subtle)',
-                      fontSize: '13px',
-                    }}
-                  >
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1, minWidth: 0, cursor: onSaveNote ? 'pointer' : 'default' }}>
+                  <div key={`${note.id}-${index}`} className="home-action-row">
+                    <label className={`home-action-label ${onSaveNote ? 'interactive' : ''}`}>
                       <input
                         type="checkbox"
                         checked={false}
@@ -362,19 +324,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           void onSaveNote({ ...note, action_items: nextItems });
                         }}
                       />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span className="truncate">
                         {text}
                       </span>
                       {assignee && (
-                        <span className="text-muted" style={{ fontSize: '11px', flexShrink: 0 }}>
+                        <span className="text-muted shrink-0">
                           {assignee}
                         </span>
                       )}
                     </label>
                     <button
                       type="button"
-                      className="btn btn-ghost"
-                      style={{ fontSize: '11px', padding: '2px 8px', flexShrink: 0 }}
+                      className="btn btn-ghost btn-sm shrink-0"
                       onClick={() => onOpenNote(note.id)}
                     >
                       {note.title.trim() || t('無題')}
@@ -387,18 +348,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
 
         {/* Right Rail: Calendar + Engine Summary */}
-        <aside style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <section className="surface-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <aside className="home-rail">
+          <section className="surface-card home-card">
+            <div className="row-between">
               <strong className="mono-num">
                 {t('{0}年 {1}月', [calYear, calMonth + 1])}
               </strong>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <div className="row-center">
                 <button
                   type="button"
                   aria-label={t('前月')}
-                  className="btn btn-ghost"
-                  style={{ width: '28px', height: '28px', padding: 0 }}
+                  className="btn btn-ghost btn-icon"
                   onClick={() => shiftMonth(-1)}
                 >
                   <ChevronLeft size={14} strokeWidth={1.5} />
@@ -406,8 +366,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <button
                   type="button"
                   aria-label={t('翌月')}
-                  className="btn btn-ghost"
-                  style={{ width: '28px', height: '28px', padding: 0 }}
+                  className="btn btn-ghost btn-icon"
                   onClick={() => shiftMonth(1)}
                 >
                   <ChevronRight size={14} strokeWidth={1.5} />
@@ -417,15 +376,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
             <div className="calendar-grid">
               {['日', '月', '火', '水', '木', '金', '土'].map((w) => (
-                <div
-                  key={w}
-                  style={{
-                    textAlign: 'center',
-                    fontSize: '12px',
-                    color: 'var(--text-muted)',
-                    paddingBottom: '4px',
-                  }}
-                >
+                <div key={w} className="home-cal-weekday">
                   {t(w)}
                 </div>
               ))}
@@ -451,8 +402,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             {selectedDateKey && (
               <button
                 type="button"
-                className="btn btn-ghost"
-                style={{ height: '28px', fontSize: '12px', alignSelf: 'flex-start', padding: '0 8px' }}
+                className="btn btn-ghost btn-sm align-self-start"
                 onClick={() => setSelectedDateKey('')}
               >
                 {t('すべての日付を表示')}
@@ -460,42 +410,33 @@ export const HomeView: React.FC<HomeViewProps> = ({
             )}
           </section>
 
-          <section className="surface-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <section className="surface-card home-card">
+            <div className="row-between">
+              <div className="row-center">
                 <Cpu size={14} strokeWidth={1.5} />
-                <strong style={{ fontSize: '12px' }}>{t('エンジン')}</strong>
+                <strong className="home-engine-title">{t('エンジン')}</strong>
               </div>
               <button
                 type="button"
-                className="btn btn-ghost"
-                style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                className="btn btn-ghost btn-sm"
                 onClick={onGoSettings}
               >
                 <Settings size={12} strokeWidth={1.5} />
                 {t('変更')}
               </button>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                <span className="text-muted" style={{ flexShrink: 0 }}>ASR</span>
+            <div className="home-engine-list">
+              <div className="row-between">
+                <span className="text-muted shrink-0">ASR</span>
                 <span
-                  className="mono-num"
+                  className="mono-num home-engine-value"
                   title={settings.active_asr_model_id || t('モデル未選択')}
-                  style={{
-                    fontWeight: 500,
-                    maxWidth: '160px',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    textAlign: 'right',
-                  }}
                 >
                   {settings.active_asr_model_id || t('モデル未選択')}
                 </span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                <span className="text-muted" style={{ flexShrink: 0 }}>LLM</span>
+              <div className="row-between">
+                <span className="text-muted shrink-0">LLM</span>
                 {(() => {
                   const rawLlm =
                     settings.llm_provider === 'none'
@@ -504,16 +445,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   const shortLlm = rawLlm.includes('/') ? rawLlm.split('/').pop() || rawLlm : rawLlm;
                   return (
                     <span
-                      className="mono-num"
+                      className="mono-num home-engine-value"
                       title={rawLlm}
-                      style={{
-                        fontWeight: 500,
-                        maxWidth: '160px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        textAlign: 'right',
-                      }}
                     >
                       {shortLlm}
                     </span>

@@ -314,7 +314,7 @@ export const StreamingMarkdownArticle: React.FC<StreamingMarkdownArticleProps> =
             whiteSpace: 'pre-wrap',
           }}
         >
-          <div style={{ fontWeight: 600, marginBottom: '2px', fontSize: '11px' }}>{t('思考プロセス')}</div>
+          <div style={{ fontWeight: 600, marginBottom: '2px', fontSize: 'var(--text-xs)' }}>{t('思考プロセス')}</div>
           {thinking}
         </div>
       )}

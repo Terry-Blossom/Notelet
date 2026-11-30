@@ -204,8 +204,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <div className="chat-proposal-actions">
                   <button
                     type="button"
-                    className="btn btn-primary"
-                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                    className="btn btn-primary btn-sm"
                     disabled={applyingProposal === proposal.id}
                     onClick={() => void handleApplyProposal(proposal)}
                   >
@@ -218,8 +217,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ height: '26px', padding: '0 8px', fontSize: '12px' }}
+                    className="btn btn-ghost btn-sm"
                     onClick={() =>
                       setDismissedProposals((prev) => [...prev, proposal.id])
                     }
@@ -241,51 +239,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const renderCitations = (citations: ChatCitation[]) => {
     if (!citations || citations.length === 0) return null;
     return (
-      <div
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '8px',
-          paddingTop: '12px',
-          borderTop: '1px solid var(--border-subtle)',
-        }}
-      >
-        <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
+      <div className="chat-citation-section">
+        <span className="chat-citation-heading">
           {t('引用元のノート・該当箇所')}
         </span>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <div className="stack-sm">
           {citations.map((c, idx) => (
             <button
               key={`${c.note_id}-${idx}`}
               type="button"
+              className="chat-citation-card"
               onClick={() => void handleCitationNavigate(c)}
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '4px',
-                padding: '8px 12px',
-                borderRadius: '8px',
-                backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-subtle)',
-                textAlign: 'left',
-              }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div className="row-center row-wrap">
                 <span className="inline-citation-badge" style={{ marginLeft: 0, verticalAlign: 'middle' }}>
                   {idx + 1}
                 </span>
-                <FileText size={13} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} />
-                <strong style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                <FileText size={13} strokeWidth={1.75} className="text-secondary" />
+                <strong className="chat-citation-title">
                   {c.note_title}
                 </strong>
                 {c.timestamp && (
-                  <span className="status-chip mono-num" style={{ fontSize: '11px' }}>
+                  <span className="status-chip mono-num">
                     {c.timestamp}
                   </span>
                 )}
               </div>
               {c.excerpt && (
-                <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: '1.5' }}>
+                <div className="chat-citation-excerpt">
                   「{c.excerpt}」
                 </div>
               )}
@@ -307,14 +288,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             aria-label={t('チャット履歴を選択')}
             title={selectMode ? t('選択を終了') : t('複数選択して削除')}
             aria-pressed={selectMode}
-            className={`btn btn-ghost ${selectMode ? 'active' : ''}`}
-            style={{
-              width: '28px',
-              height: '28px',
-              padding: 0,
-              backgroundColor: selectMode ? 'var(--text-primary)' : undefined,
-              color: selectMode ? 'var(--text-inverse)' : undefined,
-            }}
+            className={`btn btn-ghost btn-icon ${selectMode ? 'active' : ''}`}
             onClick={() => {
               setSelectMode((v) => !v);
               setSelectedIds([]);
@@ -325,21 +299,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         {selectMode && (
-          <div
-            className="surface-subtle"
-            style={{
-              padding: '8px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
-              flexWrap: 'wrap',
-            }}
-          >
+          <div className="surface-subtle chat-select-bar">
             <button
               type="button"
-              className="btn btn-ghost"
-              style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+              className="btn btn-ghost btn-sm"
               onClick={() => {
                 if (allSelected) {
                   setSelectedIds([]);
@@ -352,8 +315,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </button>
             <button
               type="button"
-              className="btn btn-danger"
-              style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+              className="btn btn-danger btn-sm"
               disabled={selectedIds.length === 0}
               onClick={async () => {
                 if (selectedIds.length === 0) return;
@@ -427,7 +389,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     <div style={{ fontSize: '13px', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {turn.question}
                     </div>
-                    <div className="text-muted" style={{ fontSize: '11px' }}>{t('思考中...')}</div>
+                    <div className="text-muted">{t('思考中...')}</div>
                   </div>
                 </div>
               ))}
@@ -495,7 +457,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     >
                       {item.question}
                     </span>
-                    <span className="text-muted mono-num" style={{ fontSize: '11px' }}>
+                    <span className="text-muted mono-num">
                       {formatDateTime(item.timestamp)}
                     </span>
                   </button>
@@ -565,7 +527,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <AlertCircle size={16} strokeWidth={1.5} style={{ color: 'var(--warning)' }} />
               <span>{t('AIプロバイダが未設定のため、ローカル検索ベースで回答します。')}</span>
             </div>
-            <button type="button" className="btn btn-secondary" style={{ height: '28px', fontSize: '12px' }} onClick={onGoSettings}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onGoSettings}>
               {t('設定へ')}
             </button>
           </div>

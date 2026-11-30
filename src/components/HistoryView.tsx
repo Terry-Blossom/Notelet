@@ -49,8 +49,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
   return (
     <div className="page-container">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+      <div className="history-header">
+        <div className="row-center row-wrap">
           <button
             type="button"
             className={`chip-filter ${selectedFolderId === 'all' ? 'active' : ''}`}
@@ -73,22 +73,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           })}
         </div>
 
-        <div style={{ position: 'relative', width: '280px', maxWidth: '100%' }}>
-          <Search
-            size={15}
-            strokeWidth={1.5}
-            style={{
-              position: 'absolute',
-              left: '12px',
-              top: '50%',
-              transform: 'translateY(-50%)',
-              color: 'var(--text-muted)',
-            }}
-          />
+        <div className="history-search-wrap">
+          <Search size={15} strokeWidth={1.5} className="search-input-icon" />
           <input
             aria-label={t('ノートを検索')}
-            className="input"
-            style={{ paddingLeft: '36px', borderRadius: '999px', backgroundColor: 'var(--bg-subtle)' }}
+            className="input search-input-pill"
             placeholder={t('キーワード、決定事項、文字起こしを検索')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -97,9 +86,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       </div>
 
       {filteredNotes.length === 0 ? (
-        <div style={{ padding: '32px 0', borderTop: '1px solid var(--border-subtle)', textAlign: 'center' }}>
-          <FileText size={24} strokeWidth={1.5} style={{ color: 'var(--text-muted)', marginBottom: '8px' }} />
-          <p className="text-secondary" style={{ margin: '0px' }}>
+        <div className="history-empty-state">
+          <FileText size={24} strokeWidth={1.5} className="history-empty-icon" />
+          <p className="text-secondary" style={{ margin: 0 }}>
             {t('条件に一致するノートはありません')}
           </p>
         </div>
@@ -114,37 +103,22 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onOpenNote(note.id)}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    textAlign: 'left',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '4px',
-                  }}
+                  className="history-row-main"
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <FileText size={14} strokeWidth={1.5} style={{ color: 'var(--text-secondary)' }} />
-                    <strong style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                  <div className="row-center row-wrap">
+                    <FileText size={14} strokeWidth={1.5} className="text-secondary" />
+                    <strong className="home-note-title">
                       {displayTitle}
                     </strong>
                     <span className="status-chip">{folderName}</span>
                     {isNoteRec && (
-                      <span className="status-chip danger" style={{ gap: '4px' }}>
+                      <span className="status-chip danger">
                         <Loader2 size={12} strokeWidth={2} className="spin" />
                         {t('録音中')}
                       </span>
                     )}
                   </div>
-                  <p
-                    className="text-secondary"
-                    style={{
-                      margin: '0px',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
+                  <p className="text-secondary history-row-excerpt">
                     {note.summary || note.segments[0]?.text || note.manual_notes || t('文字起こしなし')}
                   </p>
                   <span className="text-muted mono-num">
@@ -156,13 +130,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   </span>
                 </button>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                <div className="history-row-actions">
                   {confirmDeleteId === note.id ? (
                     <>
                       <button
                         type="button"
-                        className="btn btn-danger"
-                        style={{ height: '28px', padding: '0 12px', fontSize: '12px' }}
+                        className="btn btn-danger btn-sm"
                         onClick={async () => {
                           await onDeleteNote(note.id);
                           setConfirmDeleteId(null);
@@ -172,8 +145,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        className="btn btn-ghost"
-                        style={{ height: '28px', padding: '0 8px', fontSize: '12px' }}
+                        className="btn btn-ghost btn-sm"
                         onClick={() => setConfirmDeleteId(null)}
                       >
                         {t('キャンセル')}
@@ -183,8 +155,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     <button
                       type="button"
                       aria-label={t('{0}を削除', [displayTitle])}
-                      className="btn btn-ghost"
-                      style={{ height: '28px', width: '28px', padding: 0 }}
+                      className="btn btn-ghost btn-icon"
                       onClick={() => setConfirmDeleteId(note.id)}
                     >
                       <Trash2 size={14} strokeWidth={1.5} />

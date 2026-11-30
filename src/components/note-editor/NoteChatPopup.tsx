@@ -83,47 +83,43 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
   return (
     <div className="note-chat-popup" role="dialog" aria-label={t('チャット')}>
       <div className="note-chat-popup-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0, flexWrap: 'wrap' }}>
+        <div className="row-center row-wrap flex-1-min">
           {!isSpacePage ? (
             <>
               <button
                 type="button"
-                className={`tab-btn ${chatScope === 'note' ? 'active' : ''}`}
-                style={{ height: '28px', padding: '0 12px', fontSize: '12px' }}
+                className={`tab-btn tab-btn-sm ${chatScope === 'note' ? 'active' : ''}`}
                 onClick={() => onChangeChatScope('note')}
               >
                 {t('このノート')}
               </button>
               <button
                 type="button"
-                className={`tab-btn ${chatScope === 'space' ? 'active' : ''}`}
-                style={{ height: '28px', padding: '0 12px', fontSize: '12px' }}
+                className={`tab-btn tab-btn-sm ${chatScope === 'space' ? 'active' : ''}`}
                 onClick={() => onChangeChatScope('space')}
               >
                 {t('スペース全体')}
               </button>
               <button
                 type="button"
-                className={`tab-btn ${chatScope === 'all' ? 'active' : ''}`}
-                style={{ height: '28px', padding: '0 12px', fontSize: '12px' }}
+                className={`tab-btn tab-btn-sm ${chatScope === 'all' ? 'active' : ''}`}
                 onClick={() => onChangeChatScope('all')}
               >
                 {t('アプリ全体')}
               </button>
             </>
           ) : (
-            <span className="status-chip" style={{ fontSize: '12px' }}>
+            <span className="status-chip">
               {t('スペース全体')}
             </span>
           )}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+        <div className="row-center shrink-0">
           <button
             type="button"
             aria-label={t('新しいチャット')}
             title={t('新しいチャット')}
-            className="btn btn-ghost"
-            style={{ width: '28px', height: '28px', padding: 0 }}
+            className="btn btn-ghost btn-icon"
             onClick={() => onNewChat(scopeKey)}
           >
             <Plus size={14} strokeWidth={1.75} />
@@ -133,14 +129,7 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
             aria-label={t('チャット履歴')}
             title={t('チャット履歴')}
             aria-pressed={chatHistoryOpen}
-            className={`btn btn-ghost ${chatHistoryOpen ? 'active' : ''}`}
-            style={{
-              width: '28px',
-              height: '28px',
-              padding: 0,
-              backgroundColor: chatHistoryOpen ? 'var(--ns-text-primary)' : undefined,
-              color: chatHistoryOpen ? 'var(--ns-text-on-primary)' : undefined,
-            }}
+            className={`btn btn-ghost btn-icon ${chatHistoryOpen ? 'active' : ''}`}
             onClick={onToggleHistory}
           >
             <History size={14} strokeWidth={1.75} />
@@ -149,8 +138,7 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
             type="button"
             aria-label={t('チャットを閉じる')}
             title={t('閉じる')}
-            className="btn btn-ghost"
-            style={{ width: '28px', height: '28px', padding: 0 }}
+            className="btn btn-ghost btn-icon"
             onClick={onClose}
           >
             <X size={14} strokeWidth={1.75} />
@@ -191,7 +179,7 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
                     >
                       {s.title}
                     </strong>
-                    <span className="text-muted mono-num" style={{ fontSize: '11px' }}>
+                    <span className="text-muted mono-num">
                       {formatDateTime(s.updatedAt)} ・ {t('{0} 件のメッセージ', [s.messages.length])}
                     </span>
                   </div>
@@ -251,7 +239,7 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
                           borderTop: '1px solid var(--ns-border-sidebar)',
                         }}
                       >
-                        <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--ns-text-muted)' }}>
+                        <span className="chat-citation-heading">
                           {t('引用元のノート・該当箇所')}
                         </span>
                         {m.citations.map((c, cIdx) => (
@@ -280,7 +268,7 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
                               <FileText size={12} strokeWidth={1.75} />
                               <strong style={{ fontSize: '12px', fontWeight: 600 }}>{c.note_title}</strong>
                               {c.timestamp && (
-                                <span className="status-chip mono-num" style={{ fontSize: '11px' }}>
+                                <span className="status-chip mono-num">
                                   {c.timestamp}
                                 </span>
                               )}

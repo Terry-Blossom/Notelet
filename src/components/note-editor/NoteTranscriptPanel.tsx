@@ -64,10 +64,7 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
           const isEditingSeg = editingSegId === seg.id;
           return (
             <article key={seg.id} className={`note-turn ${isActiveSeg ? 'playing' : ''}`}>
-              <div
-                className="note-turn-meta"
-                style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}
-              >
+              <div className="note-turn-meta">
                 <button
                   type="button"
                   className={`note-seg-play-btn ${isActiveSeg ? 'active' : ''}`}
@@ -90,50 +87,39 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
                   }}
                 >
                   {isActiveSeg ? (
-                    <Pause size={11} strokeWidth={2} />
+                    <Pause size={13} strokeWidth={2} />
                   ) : (
-                    <Play size={11} strokeWidth={2} />
+                    <Play size={13} strokeWidth={2} />
                   )}
                 </button>
                 <button
                   type="button"
-                  className="note-turn-time"
-                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer' }}
+                  className="note-turn-time note-turn-time-btn"
                   title={t('{0} から再生', [formatNoteTimer(seg.start_ms)])}
                   onClick={() => onPlayFromMs(seg.start_ms)}
                 >
                   {formatNoteTimer(seg.start_ms)}
                 </button>
                 {isInterimSeg && (
-                  <span
-                    className="status-chip"
-                    style={{ fontSize: '10px', padding: '0 4px', opacity: 0.8 }}
-                  >
+                  <span className="status-chip status-chip-muted">
                     {t('暫定')}
                   </span>
                 )}
                 {!isRecording && !isEditingSeg && (
-                  <div
-                    style={{
-                      marginLeft: 'auto',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                    }}
-                  >
+                  <div className="note-turn-actions">
                     <button
                       type="button"
-                      className="btn btn-ghost"
-                      style={{ fontSize: '11px', height: '22px', padding: '0 8px' }}
+                      className="btn btn-ghost btn-icon"
+                      aria-label={t('この発言を編集')}
                       title={t('この発言を編集')}
                       onClick={() => onStartEdit(seg.id, seg.text)}
                     >
-                      <Pencil size={11} />
+                      <Pencil size={14} strokeWidth={1.75} />
                     </button>
                     <button
                       type="button"
-                      className="btn btn-ghost"
-                      style={{ fontSize: '11px', height: '22px', padding: '0 8px' }}
+                      className="btn btn-ghost btn-icon"
+                      aria-label={t('選択テキストまたは単語を辞書に追加')}
                       title={t('選択テキストまたは単語を辞書に追加')}
                       onClick={async () => {
                         const sel = window.getSelection()?.toString().trim();
@@ -143,16 +129,16 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
                         onNotify(t('「{0}」を辞書に追加しました', [candidate]));
                       }}
                     >
-                      <BookPlus size={11} />
+                      <BookPlus size={14} strokeWidth={1.75} />
                     </button>
                   </div>
                 )}
               </div>
               {isEditingSeg ? (
-                <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+                <div className="note-turn-edit-row">
                   <input
                     type="text"
-                    className="input"
+                    className="input input-sm flex-1-min"
                     value={editingSegText}
                     autoFocus
                     onChange={(e) => onChangeEditText(e.target.value)}
@@ -163,27 +149,24 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
                         onCancelEdit();
                       }
                     }}
-                    style={{ flex: 1, height: '30px', fontSize: '13px' }}
                   />
                   <button
                     type="button"
-                    className="btn btn-primary"
-                    style={{ height: '30px', padding: '0 12px', fontSize: '12px' }}
+                    className="btn btn-primary btn-sm"
                     onClick={() => onCommitEdit(seg.id)}
                   >
                     {t('保存')}
                   </button>
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ height: '30px', padding: '0 8px', fontSize: '12px' }}
+                    className="btn btn-ghost btn-sm"
                     onClick={onCancelEdit}
                   >
                     {t('取消')}
                   </button>
                 </div>
               ) : (
-                <p className="note-turn-text" style={{ opacity: isInterimSeg ? 0.85 : 1 }}>
+                <p className={`note-turn-text ${isInterimSeg ? 'interim' : ''}`}>
                   {highlightSearchText(seg.text)}
                 </p>
               )}

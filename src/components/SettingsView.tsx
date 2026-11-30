@@ -351,18 +351,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 const label =
                   lang === '多言語(自動判定)' ? t('多言語対応・自動判定') : lang;
                 return (
-                  <span key={lang} className="status-chip" style={{ height: '20px', fontSize: '11px' }}>
+                  <span key={lang} className="status-chip">
                     {label}
                   </span>
                 );
               })}
               {!m.is_local && (
                 <>
-                  <span className="status-chip" style={{ height: '20px', fontSize: '11px' }}>
+                  <span className="status-chip">
                     {t('クラウドAPI')}
                   </span>
                   {m.supports_realtime && (
-                    <span className="status-chip ok" style={{ height: '20px', fontSize: '11px' }}>
+                    <span className="status-chip ok">
                       {t('リアルタイム対応')}
                     </span>
                   )}
@@ -409,10 +409,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             {m.is_local && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                <span className="status-chip mono-num" style={{ height: '20px', fontSize: '11px' }}>
+                <span className="status-chip mono-num">
                   {t('モデル容量 {0}MB', [m.size_mb])}
                 </span>
-                <span className="status-chip mono-num" style={{ height: '20px', fontSize: '11px' }}>
+                <span className="status-chip mono-num">
                   {t('メモリ目安 {0}MB', [m.memory_mb])}
                 </span>
               </div>
@@ -632,7 +632,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
                 <div>
                   <strong style={{ fontSize: '12.5px' }}>{t('マイク入力テスト & 音量バランス')}</strong>
-                  <div className="text-muted" style={{ fontSize: '11.5px' }}>
+                  <div className="text-muted">
                     {t('録音前にマイクの反応と、マイク／PC音声（両方録音時）の音量倍率を確認・調整できます')}
                   </div>
                 </div>
@@ -839,7 +839,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span>{t('GPU アクセラレータを有効にする（CUDA / Metal・エラー時は自動でCPUへフォールバック）')}</span>
                   </label>
                   {gpuCaps && (
-                    <span className={`status-chip ${gpuCaps.has_cuda || gpuCaps.has_metal ? 'ok' : ''}`} style={{ fontSize: '11.5px' }}>
+                    <span className={`status-chip ${gpuCaps.has_cuda || gpuCaps.has_metal ? 'ok' : ''}`}>
                       {t('検出: {0}', [gpuCaps.gpu_name])}
                     </span>
                   )}

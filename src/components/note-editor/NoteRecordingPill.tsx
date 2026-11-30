@@ -96,20 +96,18 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
           </button>
           <button
             type="button"
-            className="chip-filter mono-num"
+            className="chip-filter btn-sm mono-num"
             aria-label={t('5秒戻る')}
             title={t('5秒戻る (←)')}
-            style={{ fontSize: '11px', height: '22px', padding: '0 8px' }}
             onClick={() => onSkipAudioBy(-5000)}
           >
             -5s
           </button>
           <button
             type="button"
-            className="chip-filter mono-num"
+            className="chip-filter btn-sm mono-num"
             aria-label={t('5秒進む')}
             title={t('5秒進む (→)')}
-            style={{ fontSize: '11px', height: '22px', padding: '0 8px' }}
             onClick={() => onSkipAudioBy(5000)}
           >
             +5s
@@ -123,10 +121,9 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
 
           <button
             type="button"
-            className="chip-filter mono-num"
+            className="chip-filter btn-sm mono-num note-rate-btn"
             aria-label={t('再生速度を切り替え')}
             title={t('再生速度を切り替え (1.0x / 1.25x / 1.5x / 2.0x)')}
-            style={{ height: '24px', padding: '0 8px', fontSize: '12px', fontWeight: 600 }}
             onClick={onCyclePlaybackRate}
           >
             {playbackRate}x

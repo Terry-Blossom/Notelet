@@ -1753,7 +1753,7 @@ const MainApp: React.FC = () => {
               onClick={(e) => e.stopPropagation()}
             >
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
+                <span className="popover-field-label">
                   {t('録音ソース')}
                 </span>
                 <div style={{ display: 'flex', gap: '4px' }}>
@@ -1789,7 +1789,7 @@ const MainApp: React.FC = () => {
 
               {sourceMode !== 'system' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
+                  <span className="popover-field-label">
                     {t('マイク')}
                   </span>
                   <select
@@ -1827,7 +1827,7 @@ const MainApp: React.FC = () => {
 
               {sourceMode === 'system' && devices.some((d) => d.kind === 'loopback') && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
+                  <span className="popover-field-label">
                     {t('システム音声')}
                   </span>
                   <select
@@ -1850,7 +1850,7 @@ const MainApp: React.FC = () => {
               )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
+                <span className="popover-field-label">
                   {t('保存先スペース')}
                 </span>
                 <select
@@ -2728,7 +2728,7 @@ const MainApp: React.FC = () => {
                                   lineHeight: '1.5',
                                 }}
                               >
-                                <span className="status-chip" style={{ fontSize: '11px', flexShrink: 0 }}>
+                                <span className="status-chip shrink-0">
                                   {m.source}
                                 </span>
                                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>

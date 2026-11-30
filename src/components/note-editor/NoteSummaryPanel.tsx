@@ -45,14 +45,13 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
 }) => (
   <div className="note-notes-tab">
     <section className="note-card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+      <div className="note-summary-header">
         <h2 className="note-card-title">{t('要約')}</h2>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <div className="note-summary-controls">
           {suggestedPresetId && suggestedPresetId !== selectedTemplateId && (
             <button
               type="button"
-              className="chip-filter"
-              style={{ height: '24px', fontSize: '11px', color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
+              className="chip-filter btn-sm accent-outline"
               onClick={() => setSelectedTemplateId(suggestedPresetId)}
             >
               {t('推奨: {0} を適用', [
@@ -62,8 +61,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
           )}
           <select
             aria-label={t('要約テンプレート')}
-            className="input"
-            style={{ width: '160px', minHeight: '28px', fontSize: '12px', padding: '3px 8px' }}
+            className="input select-sm note-summary-select"
             value={selectedTemplateId}
             onChange={(e) => setSelectedTemplateId(e.target.value)}
           >
@@ -76,8 +74,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
           {(note.summary_history?.length ?? 0) > 0 && (
             <button
               type="button"
-              className="btn btn-ghost"
-              style={{ height: '28px', fontSize: '12px', padding: '0 8px' }}
+              className="btn btn-ghost btn-sm"
               onClick={() => setHistoryOpen((open) => !open)}
             >
               <History size={13} strokeWidth={1.75} />
@@ -87,8 +84,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
           {llmConfigured && (
             <button
               type="button"
-              className="btn btn-secondary"
-              style={{ height: '28px', fontSize: '12px' }}
+              className="btn btn-secondary btn-sm"
               disabled={isSummarizing}
               onClick={onRunSummarize}
             >
@@ -100,31 +96,19 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
       </div>
 
       {historyOpen && (note.summary_history?.length ?? 0) > 0 && (
-        <div
-          style={{
-            marginTop: '12px',
-            padding: '12px',
-            borderRadius: '8px',
-            backgroundColor: 'var(--bg-subtle)',
-            border: '1px solid var(--border-subtle)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '8px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
+        <div className="note-summary-history-panel">
+          <div className="note-summary-history-header">
             <strong>{t('過去の要約バージョン')}</strong>
-            <button type="button" className="btn btn-ghost" style={{ height: '22px', fontSize: '11px' }} onClick={() => setHistoryOpen(false)}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setHistoryOpen(false)}>
               {t('閉じる')}
             </button>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+          <div className="note-summary-history-chips">
             {note.summary_history!.map((rev) => (
               <button
                 key={rev.id}
                 type="button"
-                className={`chip-filter ${compareRevisionId === rev.id ? 'active' : ''}`}
-                style={{ fontSize: '11px', height: '24px' }}
+                className={`chip-filter btn-sm ${compareRevisionId === rev.id ? 'active' : ''}`}
                 onClick={() => setCompareRevisionId(rev.id === compareRevisionId ? null : rev.id)}
               >
                 {rev.created_at.slice(0, 16).replace('T', ' ')} ({rev.model_label || t('要約')})
@@ -135,14 +119,13 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
             const rev = note.summary_history!.find((r) => r.id === compareRevisionId);
             if (!rev) return null;
             return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', borderTop: '1px solid var(--border-subtle)', paddingTop: '8px' }}>
-                <div style={{ fontSize: '12px', whiteSpace: 'pre-wrap', maxHeight: '180px', overflowY: 'auto', color: 'var(--text-secondary)' }}>
+              <div className="note-summary-history-diff">
+                <div className="note-summary-history-preview">
                   {rev.summary}
                 </div>
                 <button
                   type="button"
-                  className="btn btn-secondary"
-                  style={{ alignSelf: 'flex-start', height: '26px', fontSize: '12px' }}
+                  className="btn btn-secondary btn-sm align-self-start"
                   onClick={() => {
                     onUpdateNote({
                       ...note,
@@ -162,7 +145,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
         </div>
       )}
 
-      <div aria-label={t('要約内容')} style={{ padding: '4px 0' }}>
+      <div aria-label={t('要約内容')} className="note-summary-body">
         <StreamingMarkdownArticle
           key={note.id}
           content={isSummarizing ? '' : effectiveNote.summary}
@@ -176,7 +159,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
     {note.decisions.length > 0 && (
       <section className="note-card">
         <h2 className="note-card-title">{t('決定事項')}</h2>
-        <ul style={{ margin: '0px', paddingLeft: '20px', lineHeight: '24px' }}>
+        <ul className="note-decisions-list">
           {note.decisions.map((decision, index) => (
             <li key={`d-${index}`}>{decision}</li>
           ))}
@@ -186,14 +169,13 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
 
     {!llmConfigured && (
       <section className="note-card">
-        <div style={{ fontWeight: 600 }}>{t('LLMが未設定です')}</div>
-        <p style={{ margin: '0px', color: 'var(--ns-text-secondary)' }}>
+        <div className="note-summary-unconfigured-title">{t('LLMが未設定です')}</div>
+        <p className="note-summary-unconfigured-desc">
           {t('AI要約や質問応答を使うには設定画面でプロバイダを設定してください。')}
         </p>
         <button
           type="button"
-          className="note-inline-link"
-          style={{ alignSelf: 'flex-start' }}
+          className="note-inline-link align-self-start"
           onClick={onGoSettings}
         >
           {t('AI設定を開く')}
@@ -201,6 +183,6 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
       </section>
     )}
 
-    {aiError && <div style={{ color: 'var(--danger)' }}>{aiError}</div>}
+    {aiError && <div className="note-summary-error">{aiError}</div>}
   </div>
 );
