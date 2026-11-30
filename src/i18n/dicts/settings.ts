@@ -206,4 +206,19 @@ export const dict: Record<string, string> = {
   リリースページを開く: 'Open release page',
   'この形式（deb など）ではアプリ内で自動更新できません。リリースページから新しいパッケージを入れてください。':
     'This format (deb, etc.) cannot auto-update in the app. Install the new package from the release page.',
+
+  // Settings hierarchy headings & sections (#110)
+  基本設定: 'Basic settings',
+  モデル選択: 'Model selection',
+  '高度な音声・認識設定（音量倍率・GPU・話者分離・手動パス）':
+    'Advanced audio & ASR settings (gain, GPU, diarization, manual paths)',
+  '高度な AI カスタマイズ（カスタムプロンプト・要約プリセット）':
+    'Advanced AI customization (custom prompt & summary presets)',
+  '高度な再生・通知設定（リマインダー・無音スキップ）':
+    'Advanced playback & reminder settings (reminders & silence skip)',
+  '高度なデータ管理（暗号化・バックアップ・初期化）':
+    'Advanced data management (encryption, backup & reset)',
+  '外観・言語': 'Appearance & language',
+  'マイク入力レベル': 'Microphone input level',
+  '検出ライン': 'Detection threshold',
 };

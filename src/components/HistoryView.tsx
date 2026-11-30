@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { FileText, Loader2, Search, Trash2 } from 'lucide-react';
+import { FileText, Loader2, Pin, Search, Trash2 } from 'lucide-react';
 import { Folder, Note } from '../types';
-import { formatDateTime, formatMs } from '../lib/format';
+import { formatDateTime, formatMs, getNotePreviewText } from '../lib/format';
 import { NotionSyncBadge } from './NotionSyncBadge';
 import { t } from '../i18n';
 
@@ -98,6 +98,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             const folderName = folders.find((f) => f.id === note.folder_id)?.name ?? t('個人');
             const displayTitle = note.title.trim() || t('無題のノート');
             const isNoteRec = recordingNoteId === note.id;
+            const previewText = getNotePreviewText(note);
             return (
               <div key={note.id} className="flat-row">
                 <button
@@ -106,11 +107,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   className="history-row-main"
                 >
                   <div className="row-center row-wrap">
-                    <FileText size={14} strokeWidth={1.5} className="text-secondary" />
-                    <strong className="home-note-title">
+                    {note.pinned && (
+                      <Pin size={13} strokeWidth={2} color="var(--accent)" className="shrink-0" aria-hidden="true" />
+                    )}
+                    <FileText size={14} strokeWidth={1.5} className="text-secondary shrink-0" aria-hidden="true" />
+                    <strong className="note-list-title">
                       {displayTitle}
                     </strong>
-                    <span className="status-chip">{folderName}</span>
                     {isNoteRec && (
                       <span className="status-chip danger">
                         <Loader2 size={12} strokeWidth={2} className="spin" />
@@ -118,16 +121,22 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       </span>
                     )}
                   </div>
-                  <p className="text-secondary history-row-excerpt">
-                    {note.summary || note.segments[0]?.text || note.manual_notes || t('文字起こしなし')}
+                  <p className="note-list-excerpt history-row-excerpt">
+                    {previewText || t('文字起こしなし')}
                   </p>
-                  <span className="text-muted mono-num">
-                    {t('{0} ・ {1} ・ {2} セグメント', [
-                      formatDateTime(note.created_at),
-                      formatMs(note.duration_sec * 1000),
-                      note.segments.length,
-                    ])}
-                  </span>
+                  <div className="note-list-meta">
+                    <span className="mono-num">{formatDateTime(note.created_at)}</span>
+                    <span className="note-list-meta-sep" aria-hidden="true">·</span>
+                    <span className="mono-num">{formatMs(note.duration_sec * 1000)}</span>
+                    <span className="note-list-meta-sep" aria-hidden="true">·</span>
+                    <span className="mono-num">{t('{0} セグメント', [note.segments.length])}</span>
+                    <span className="status-chip">{t(folderName)}</span>
+                    {(note.tags ?? []).slice(0, 3).map((tag) => (
+                      <span key={tag} className="status-chip">
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
                 </button>
 
                 <div className="history-row-actions">

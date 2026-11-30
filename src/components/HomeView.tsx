@@ -14,7 +14,14 @@ import {
 } from 'lucide-react';
 import { AppSettings, ChatAnswer, Folder, Note } from '../types';
 import { t } from '../i18n';
-import { findNoteSearchMatches, formatDateTime, formatMs } from '../lib/format';
+import {
+  findNoteSearchMatches,
+  formatDateTime,
+  formatMs,
+  getNoteDateGroup,
+  getNotePreviewText,
+  NoteDateGroupKey,
+} from '../lib/format';
 import { NotionSyncBadge } from './NotionSyncBadge';
 import { confirmDeleteDialog } from './ConfirmDialog';
 
@@ -136,6 +143,98 @@ export const HomeView: React.FC<HomeViewProps> = ({
       ? t('すべてのスペース')
       : t(folders.find((f) => f.id === selectedSpaceId)?.name ?? 'スペース');
 
+  const groupedNotes = useMemo(() => {
+    const order: NoteDateGroupKey[] = ['pinned', 'today', 'yesterday', 'this_week', 'earlier'];
+    const labels: Record<NoteDateGroupKey, string> = {
+      pinned: t('ピン留め'),
+      today: t('今日'),
+      yesterday: t('昨日'),
+      this_week: t('今週'),
+      earlier: t('それ以前'),
+    };
+    const buckets = new Map<NoteDateGroupKey, Note[]>();
+    const refNow = new Date();
+    for (const note of filteredNotes) {
+      const key = getNoteDateGroup(note, refNow);
+      const list = buckets.get(key) ?? [];
+      list.push(note);
+      buckets.set(key, list);
+    }
+    return order
+      .filter((key) => (buckets.get(key)?.length ?? 0) > 0)
+      .map((key) => ({ key, label: labels[key], items: buckets.get(key)! }));
+  }, [filteredNotes]);
+
+  const showDateGroups = !searchQuery.trim() && !selectedDateKey;
+
+  const renderNoteRow = (note: Note) => {
+    const spaceName = t(folders.find((f) => f.id === note.folder_id)?.name ?? '個人');
+    const matches = deferredSearchQuery.trim() ? findNoteSearchMatches(note, deferredSearchQuery) : [];
+    const previewText = matches.length === 0 ? getNotePreviewText(note) : '';
+    return (
+      <div
+        key={note.id}
+        className="flat-row"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setContextMenu({ noteId: note.id, x: e.clientX, y: e.clientY });
+        }}
+      >
+        <button
+          type="button"
+          className="history-row-main"
+          onClick={() => onOpenNote(note.id, searchQuery.trim() || undefined)}
+        >
+          <div className="row-center row-wrap">
+            {note.pinned && (
+              <Pin size={13} strokeWidth={2} color="var(--accent)" className="shrink-0" aria-hidden="true" />
+            )}
+            <strong className="home-note-title note-list-title">
+              {note.title.trim() || t('無題のノート')}
+            </strong>
+          </div>
+          {previewText && (
+            <p className="note-list-excerpt">
+              {previewText}
+            </p>
+          )}
+          <div className="note-list-meta">
+            <span className="mono-num">{formatDateTime(note.created_at)}</span>
+            <span className="note-list-meta-sep" aria-hidden="true">·</span>
+            <span className="mono-num">{formatMs(note.duration_sec * 1000)}</span>
+            <span className="status-chip">{spaceName}</span>
+            {(note.tags ?? []).slice(0, 3).map((tag) => (
+              <span key={tag} className="status-chip">
+                #{tag}
+              </span>
+            ))}
+          </div>
+          {matches.length > 0 && (
+            <div className="stack-xs">
+              {matches.map((m, idx) => (
+                <div key={idx} className="home-match-row">
+                  <span className="status-chip shrink-0">
+                    {m.source}
+                  </span>
+                  <span className="truncate">
+                    {m.before}
+                    <mark className="search-highlight">
+                      {m.match}
+                    </mark>
+                    {m.after}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </button>
+        <div className="shrink-0">
+          <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="page-container">
       <div className="home-grid">
@@ -238,64 +337,23 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   {t('該当するノートはありません。')}
                 </p>
               </div>
+            ) : showDateGroups ? (
+              <div className="stack-md">
+                {groupedNotes.map((group) => (
+                  <div key={group.key} className="note-date-group" role="group" aria-label={group.label}>
+                    <div className="note-date-group-heading">
+                      <span>{group.label}</span>
+                      <span className="mono-num">{group.items.length}</span>
+                    </div>
+                    <div className="flat-list">
+                      {group.items.map(renderNoteRow)}
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : (
               <div className="flat-list">
-                {filteredNotes.map((note) => {
-                  const spaceName = t(folders.find((f) => f.id === note.folder_id)?.name ?? '個人');
-                  const matches = deferredSearchQuery.trim() ? findNoteSearchMatches(note, deferredSearchQuery) : [];
-                  return (
-                    <button
-                      key={note.id}
-                      type="button"
-                      className="flat-row"
-                      onClick={() => onOpenNote(note.id, searchQuery.trim() || undefined)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setContextMenu({ noteId: note.id, x: e.clientX, y: e.clientY });
-                      }}
-                    >
-                      <div className="stack-xs flex-1-min">
-                        <div className="row-center row-wrap">
-                          {note.pinned && (
-                            <Pin size={12} strokeWidth={2} color="var(--accent)" className="shrink-0" />
-                          )}
-                          <strong className="home-note-title">
-                            {note.title.trim() || t('無題のノート')}
-                          </strong>
-                          {(note.tags ?? []).slice(0, 3).map((tag) => (
-                            <span key={tag} className="status-chip">
-                              #{tag}
-                            </span>
-                          ))}
-                        </div>
-                        <span className="text-muted mono-num">
-                          {formatDateTime(note.created_at)} ・ {formatMs(note.duration_sec * 1000)} ・ {spaceName}
-                        </span>
-                        {matches.length > 0 && (
-                          <div className="stack-xs">
-                            {matches.map((m, idx) => (
-                              <div key={idx} className="home-match-row">
-                                <span className="status-chip shrink-0">
-                                  {m.source}
-                                </span>
-                                <span className="truncate">
-                                  {m.before}
-                                  <mark className="search-highlight">
-                                    {m.match}
-                                  </mark>
-                                  {m.after}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                      <div className="shrink-0">
-                        <NotionSyncBadge status={note.notion_sync.status} pageUrl={note.notion_sync.page_url} />
-                      </div>
-                    </button>
-                  );
-                })}
+                {filteredNotes.map(renderNoteRow)}
               </div>
             )}
           </section>

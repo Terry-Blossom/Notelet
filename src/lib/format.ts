@@ -207,6 +207,60 @@ function stripHtmlForSearch(raw: string): string {
   return raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * ノート一覧のプレビュー用に Markdown 記号や HTML タグを軽量に除去し、
+ * 読みやすいプレーンテキストへ整形する。
+ */
+export function stripMarkdownForPreview(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[^\n]*\n?|```/g, ' '))
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/^\s*([-*_])\1{2,}\s*$/gm, ' ')
+    .replace(/(\*\*|__|~~)/g, '')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/(^|\s)[*_]([^*_]+)[*_](?=\s|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function getNotePreviewText(note: Note): string {
+  const candidates = [note.summary, note.segments[0]?.text ?? '', note.manual_notes];
+  for (const raw of candidates) {
+    const cleaned = stripMarkdownForPreview(raw);
+    if (cleaned) return cleaned;
+  }
+  return '';
+}
+
+export type NoteDateGroupKey = 'pinned' | 'today' | 'yesterday' | 'this_week' | 'earlier';
+
+export function getNoteDateGroup(note: Note, now: Date = new Date()): NoteDateGroupKey {
+  if (note.pinned) return 'pinned';
+  const created = new Date(note.created_at);
+  if (Number.isNaN(created.getTime())) return 'earlier';
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfCreated = new Date(
+    created.getFullYear(),
+    created.getMonth(),
+    created.getDate()
+  ).getTime();
+  const diffDays = Math.floor((startOfToday - startOfCreated) / 86_400_000);
+
+  if (diffDays <= 0) return 'today';
+  if (diffDays === 1) return 'yesterday';
+  if (diffDays < 7) return 'this_week';
+  return 'earlier';
+}
+
 function buildSnippetAround(text: string, qLower: string): { before: string; match: string; after: string } | null {
   const clean = stripHtmlForSearch(text);
   if (!clean) return null;

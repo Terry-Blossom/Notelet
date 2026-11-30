@@ -29,4 +29,9 @@ export const dict: Record<string, string> = {
   'すべてのスペース': 'All spaces',
   'スペース': 'Space',
   '無題': 'Untitled',
+  'ピン留め': 'Pinned',
+  '今日': 'Today',
+  '昨日': 'Yesterday',
+  '今週': 'This week',
+  'それ以前': 'Earlier',
 };
