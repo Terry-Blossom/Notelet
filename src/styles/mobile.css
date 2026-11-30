@@ -390,9 +390,13 @@ html.android-runtime .main-area {
   padding: var(--sp-3);
 }
 
-.app-shell.mobile .chat-proposal-row {
+.app-shell.mobile .chat-proposal-line {
   flex-direction: column;
   align-items: flex-start;
+}
+
+.app-shell.mobile .chat-proposal-target {
+  max-width: 100%;
 }
 
 /* Note Editor & Space view — 縦画面向けに余白・ツールバー・ポップオーバー・チャットを調整 */

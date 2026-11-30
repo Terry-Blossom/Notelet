@@ -1551,19 +1551,105 @@ select.input.select-sm {
   color: var(--text-primary);
 }
 
-.chat-proposal-row {
+.chat-proposal-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-proposal-line {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 4px 6px;
   font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.chat-proposal-line--destructive {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+}
+
+.chat-proposal-line--fail {
+  border-left: 2px solid var(--danger);
+  padding-left: 6px;
+}
+
+.chat-proposal-line--ok {
+  border-left: 2px solid var(--accent);
+  padding-left: 6px;
+}
+
+.chat-proposal-destructive-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  flex-shrink: 0;
+}
+
+.chat-proposal-kind {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.chat-proposal-target {
+  color: var(--text-muted);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-proposal-desc {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.chat-proposal-sep {
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.chat-proposal-outcome {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  margin-top: 2px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
-.chat-proposal-actions {
+.chat-proposal-footer {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.chat-proposal-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.chat-proposal-destructive-icon {
+  color: var(--danger);
   flex-shrink: 0;
 }
 
