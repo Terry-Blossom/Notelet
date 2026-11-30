@@ -606,7 +606,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span className="text-muted" style={{ fontWeight: 500 }}>{t('認識言語（全モデル共通）')}</span>
               <select
                 className="select"
-                style={{ width: '160px', height: '34px', padding: '0 12px', lineHeight: '1.2' }}
+                style={{ width: '160px', minHeight: '34px' }}
                 value={settings.language}
                 onChange={(e) => update({ language: e.target.value })}
               >
@@ -678,7 +678,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <select
                   aria-label={t('マイク入力元')}
                   className="select"
-                  style={{ flex: 1, minWidth: '180px', height: '32px', padding: '0 8px' }}
+                  style={{ flex: 1, minWidth: '180px', minHeight: '32px', padding: '4px 8px' }}
                   value={settings.preferred_mic_device_id ?? ''}
                   onChange={(e) => update({ preferred_mic_device_id: e.target.value || null })}
                 >
@@ -1420,8 +1420,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
                 <span>{t('カラーテーマ')}</span>
                 <select
+                  aria-label={t('カラーテーマ')}
                   className="select"
-                  style={{ width: '180px', height: '32px' }}
+                  style={{ width: '180px' }}
                   value={settings.theme ?? 'light'}
                   onChange={(e) => update({ theme: e.target.value as 'light' | 'dark' | 'system' })}
                 >
@@ -1433,8 +1434,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
                 <span>{t('表示言語')}</span>
                 <select
+                  aria-label={t('表示言語')}
                   className="select"
-                  style={{ width: '180px', height: '32px' }}
+                  style={{ width: '180px' }}
                   value={settings.ui_language ?? 'en'}
                   onChange={(e) => update({ ui_language: e.target.value as 'en' | 'ja' })}
                 >

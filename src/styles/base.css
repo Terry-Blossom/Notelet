@@ -45,6 +45,11 @@ textarea {
   color: inherit;
 }
 
+select {
+  line-height: normal;
+  vertical-align: middle;
+}
+
 button {
   cursor: pointer;
   border: none;
@@ -975,9 +980,17 @@ button:disabled {
   transition: border-color var(--dur-fast) var(--ease-out);
 }
 
-.input,
-.select {
+.input {
   height: 36px;
+}
+
+.select,
+select.input {
+  height: auto;
+  min-height: 36px;
+  padding: 6px var(--sp-3);
+  line-height: normal;
+  vertical-align: middle;
 }
 
 .textarea {

@@ -63,7 +63,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
           <select
             aria-label={t('要約テンプレート')}
             className="input"
-            style={{ width: '160px', height: '28px', fontSize: '12px', padding: '0 8px', lineHeight: '1.2' }}
+            style={{ width: '160px', minHeight: '28px', fontSize: '12px', padding: '3px 8px' }}
             value={selectedTemplateId}
             onChange={(e) => setSelectedTemplateId(e.target.value)}
           >

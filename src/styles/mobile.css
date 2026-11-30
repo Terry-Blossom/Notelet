@@ -190,7 +190,8 @@ html.android-runtime .main-area {
 
 .mobile-more-row .input {
   flex: 1;
-  height: 36px;
+  height: auto;
+  min-height: 36px;
 }
 
 /* Settings — フルスクリーン＋横スクロールタブ */

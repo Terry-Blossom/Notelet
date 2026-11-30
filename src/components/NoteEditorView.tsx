@@ -1744,7 +1744,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                         <select
                           aria-label={t('結合先スペース')}
                           className="input"
-                          style={{ width: '180px', height: '32px', lineHeight: '1.2' }}
+                          style={{ width: '180px', minHeight: '32px', padding: '4px 10px' }}
                           value={effectiveMergeTargetId}
                           onChange={(e) => setMergeTargetId(e.target.value)}
                         >
@@ -1820,7 +1820,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     <select
                       aria-label={t('並び替え')}
                       className="input"
-                      style={{ width: '132px', height: '36px', lineHeight: '1.2' }}
+                      style={{ width: '132px', minHeight: '36px' }}
                       value={spaceSortOrder}
                       onChange={(e) =>
                         setSpaceSortOrder(e.target.value as 'newest' | 'oldest' | 'title')
@@ -1879,7 +1879,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                             <select
                               aria-label={t('一括移動先のスペース')}
                               className="input"
-                              style={{ width: '150px', height: '32px', lineHeight: '1.2' }}
+                              style={{ width: '150px', minHeight: '32px', padding: '4px 10px' }}
                               value={effectiveMoveTargetId}
                               onChange={(e) => setBulkMoveTargetId(e.target.value)}
                             >
@@ -3202,7 +3202,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     <select
                       aria-label={t('要約テンプレート選択')}
                       className="input"
-                      style={{ width: '148px', height: '32px', fontSize: '12px', padding: '0 8px', lineHeight: '1.2' }}
+                      style={{ width: '148px', minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
                       value={selectedTemplateId}
                       onChange={(e) => setSelectedTemplateId(e.target.value)}
                     >

@@ -1738,7 +1738,7 @@ const MainApp: React.FC = () => {
                   <select
                     aria-label={t('使用するマイク')}
                     className="input"
-                    style={{ height: '32px', fontSize: '12px', padding: '0 8px', lineHeight: '1.2' }}
+                    style={{ minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
                     value={selectedDeviceId}
                     onChange={(e) => {
                       const deviceId = e.target.value;
@@ -1776,7 +1776,7 @@ const MainApp: React.FC = () => {
                   <select
                     aria-label={t('使用するシステム音声入力')}
                     className="input"
-                    style={{ height: '32px', fontSize: '12px', padding: '0 8px', lineHeight: '1.2' }}
+                    style={{ minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
                     value={selectedDeviceId}
                     onChange={(e) => setSelectedDeviceId(e.target.value)}
                   >
@@ -1799,7 +1799,7 @@ const MainApp: React.FC = () => {
                 <select
                   aria-label={t('録音先のスペース')}
                   className="input"
-                  style={{ height: '32px', fontSize: '12px', padding: '0 8px', lineHeight: '1.2' }}
+                  style={{ minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
                   value={recordingSpaceId}
                   onChange={(e) => setRecordingSpaceId(e.target.value)}
                 >

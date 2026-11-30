@@ -762,4 +762,50 @@ describe('Regression fixes for #25-#31', () => {
     expect(screen.getByText('recovered ok')).toBeInTheDocument();
     spy.mockRestore();
   });
+
+  it('#105: settings select controls avoid fixed inline height that clips text', async () => {
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'list_audio_devices' ? [] : null));
+
+    const { container } = render(
+      <SettingsView
+        settings={{ ...baseSettings, ui_language: 'en', theme: 'light' }}
+        models={[]}
+        secretStatus={null}
+        downloadProgress={{}}
+        updateProgress={null}
+        onSaveSettings={onSaveSettings}
+        onDownloadModel={vi.fn()}
+        onInstallRuntime={vi.fn()}
+        onCheckUpdate={vi.fn()}
+        onInstallUpdate={vi.fn()}
+        onSetSecret={vi.fn()}
+        onExportAll={vi.fn()}
+        onPurgeAll={vi.fn()}
+      />
+    );
+
+    // ASR タブ上の select（認識言語・マイク入力元）に固定 height が付いていないこと
+    const asrSelects = Array.from(container.querySelectorAll('select'));
+    expect(asrSelects.length).toBeGreaterThanOrEqual(2);
+    for (const sel of asrSelects) {
+      expect(sel).toHaveClass('select');
+      expect(sel.style.height).toBe('');
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'ショートカット・再生' }));
+
+    const languageSelect = screen.getByRole('combobox', { name: '表示言語' }) as HTMLSelectElement;
+    const themeSelect = screen.getByRole('combobox', { name: 'カラーテーマ' }) as HTMLSelectElement;
+
+    expect(languageSelect).toHaveClass('select');
+    expect(themeSelect).toHaveClass('select');
+    expect(languageSelect.style.height).toBe('');
+    expect(themeSelect.style.height).toBe('');
+
+    fireEvent.change(languageSelect, { target: { value: 'ja' } });
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenCalledWith(expect.objectContaining({ ui_language: 'ja' }));
+    });
+  });
 });
