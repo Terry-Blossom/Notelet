@@ -87,7 +87,7 @@ impl Default for LlmEndpoints {
 }
 
 fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
-    let connect_ms = timeout_ms.min(15_000).max(50);
+    let connect_ms = timeout_ms.clamp(50, 15_000);
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(connect_ms))
         .timeout(std::time::Duration::from_millis(timeout_ms.max(50)))
@@ -1566,10 +1566,12 @@ mod tests {
     }
 
     fn cloud_only_settings(provider: &str, model: &str, endpoint: &str) -> AppSettings {
-        let mut s = AppSettings::default();
-        s.allow_cloud_asr = true;
-        s.active_asr_provider = AsrProviderKind::CloudOpenAi;
-        s.active_asr_model_id = "openai-whisper-1".to_string();
+        let mut s = AppSettings {
+            allow_cloud_asr: true,
+            active_asr_provider: AsrProviderKind::CloudOpenAi,
+            active_asr_model_id: "openai-whisper-1".to_string(),
+            ..Default::default()
+        };
         s.whisper_cli_path.clear();
         s.parakeet_cli_path.clear();
         s.llm_provider = provider.to_string();
