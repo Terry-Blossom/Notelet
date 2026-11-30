@@ -535,12 +535,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeLlmSecretMeta =
     settings.llm_provider === 'openai'
-      ? { key: 'llm_openai_api_key', label: 'OpenAI API Key', saved: secretStatus?.llm_openai_api_key }
+      ? {
+          key: 'llm_openai_api_key',
+          label: 'OpenAI API Key',
+          saved: secretStatus?.llm_openai_api_key || secretStatus?.openai_api_key,
+        }
       : settings.llm_provider === 'openai_compatible'
       ? {
           key: 'llm_openai_compatible_api_key',
           label: t('OpenAI互換 API Key'),
-          saved: secretStatus?.llm_openai_compatible_api_key || secretStatus?.llm_openai_api_key,
+          saved:
+            secretStatus?.llm_openai_compatible_api_key ||
+            secretStatus?.llm_openai_api_key ||
+            secretStatus?.openai_api_key,
         }
       : settings.llm_provider === 'anthropic'
       ? { key: 'llm_anthropic_api_key', label: 'Anthropic API Key', saved: secretStatus?.llm_anthropic_api_key }
@@ -1059,6 +1066,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className={`category-tab ${settings.llm_provider === p.id ? 'active' : ''}`}
                   onClick={() => {
                     const patch: Partial<AppSettings> = { llm_provider: p.id };
+                    const curModel = (settings.llm_model || '').trim();
+                    const defaultModelsByProvider: Record<string, string> = {
+                      openai: 'gpt-4o-mini',
+                      openai_compatible: 'openai/gpt-4o-mini',
+                      gemini: 'gemini-2.5-flash',
+                      anthropic: 'claude-3-5-sonnet-latest',
+                      ollama: 'qwen2.5:7b',
+                    };
+                    const knownDefaults = new Set([
+                      'gpt-4o-mini',
+                      'gpt-4o',
+                      'openai/gpt-4o-mini',
+                      'gemini-2.5-flash',
+                      'gemini-2.5-pro',
+                      'claude-3-5-sonnet-latest',
+                      'claude-3-5-haiku-latest',
+                      'qwen2.5:7b',
+                      'llama3.2',
+                    ]);
                     if (p.id === 'ollama') {
                       if (
                         !settings.llm_endpoint ||
@@ -1067,12 +1093,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       ) {
                         patch.llm_endpoint = 'http://localhost:11434';
                       }
-                      if (!settings.llm_model || settings.llm_model === 'gpt-4o-mini' || settings.llm_model.includes('/')) {
-                        patch.llm_model = 'qwen2.5:7b';
+                      if (!curModel || knownDefaults.has(curModel) || curModel.includes('/')) {
+                        patch.llm_model = defaultModelsByProvider.ollama;
                       }
                     } else if (p.id === 'openai_compatible') {
                       if (!settings.llm_endpoint || settings.llm_endpoint === 'http://localhost:11434') {
                         patch.llm_endpoint = 'https://openrouter.ai/api/v1';
+                      }
+                      if (!curModel || knownDefaults.has(curModel)) {
+                        patch.llm_model = defaultModelsByProvider.openai_compatible;
+                      }
+                    } else if (p.id in defaultModelsByProvider) {
+                      if (!curModel || knownDefaults.has(curModel) || curModel.includes('/') || curModel.includes(':')) {
+                        patch.llm_model = defaultModelsByProvider[p.id];
                       }
                     }
                     update(patch);

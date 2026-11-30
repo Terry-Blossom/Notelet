@@ -1673,6 +1673,11 @@ async fn summarize_note_cmd(
                 generated_title,
                 &format!("{}:{}", settings.llm_provider, settings.llm_model),
             );
+            if latest.notion_sync.status == "synced" {
+                mark_notion_pending(latest);
+            } else {
+                clear_notion_retry(latest);
+            }
             latest.clone()
         };
         if let Some(ref tid) = template_id {
@@ -3250,6 +3255,29 @@ mod tests {
         assert_eq!(note.summary_history[0].summary, "latest summary");
         assert_eq!(note.decisions, ["decision"]);
         assert_ne!(note.updated_at, "before");
+    }
+
+    #[test]
+    fn summary_update_marks_synced_note_pending_for_notion() {
+        let mut note = test_note();
+        note.notion_sync.status = "synced".to_string();
+        let snapshot = note.clone();
+
+        apply_summary_result(
+            &mut note,
+            &snapshot,
+            "## 概要\nクラウド要約".to_string(),
+            vec!["決定1".to_string()],
+            Vec::new(),
+            None,
+            "openai:gpt-4o-mini",
+        );
+        if note.notion_sync.status == "synced" {
+            mark_notion_pending(&mut note);
+        }
+
+        assert_eq!(note.summary, "## 概要\nクラウド要約");
+        assert_eq!(note.notion_sync.status, "not_synced");
     }
 
     #[test]

@@ -68,12 +68,156 @@ pub fn note_context_text(note: &Note) -> String {
     out
 }
 
+struct LlmEndpoints {
+    openai: String,
+    anthropic: String,
+    gemini_base: String,
+}
+
+impl Default for LlmEndpoints {
+    fn default() -> Self {
+        Self {
+            openai: "https://api.openai.com/v1/chat/completions".to_string(),
+            anthropic: "https://api.anthropic.com/v1/messages".to_string(),
+            gemini_base: "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
+        }
+    }
+}
+
+fn sanitize_error_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("bearer ") {
+            out.push_str("Bearer [REDACTED]");
+            let after_prefix = &rest["bearer ".len()..];
+            let token_len = after_prefix
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}'))
+                .unwrap_or(after_prefix.len());
+            rest = &after_prefix[token_len..];
+            continue;
+        }
+        if lower.starts_with("key=") || lower.starts_with("api_key=") {
+            let eq = rest.find('=').unwrap_or(0) + 1;
+            out.push_str(&rest[..eq]);
+            out.push_str("[REDACTED]");
+            let after_eq = &rest[eq..];
+            let token_len = after_eq
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ')' | '}'))
+                .unwrap_or(after_eq.len());
+            rest = &after_eq[token_len..];
+            continue;
+        }
+        if rest.starts_with("sk-") || rest.starts_with("AIza") {
+            let token_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | '&'))
+                .unwrap_or(rest.len());
+            if token_len >= 12 {
+                out.push_str("[REDACTED]");
+                rest = &rest[token_len..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    let single_line = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut truncated: String = single_line.chars().take(400).collect();
+    if single_line.chars().count() > 400 {
+        truncated.push('…');
+    }
+    truncated
+}
+
+fn extract_openai_message_text(v: &Value) -> String {
+    let content = &v["choices"][0]["message"]["content"];
+    if let Some(s) = content.as_str() {
+        return s.trim().to_string();
+    }
+    if let Some(parts) = content.as_array() {
+        let joined: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| p["text"].as_str().or_else(|| p.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return joined.join("\n").trim().to_string();
+    }
+    String::new()
+}
+
+fn extract_anthropic_text(v: &Value) -> String {
+    if let Some(blocks) = v["content"].as_array() {
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b["type"].as_str().map(|t| t == "text").unwrap_or(true))
+            .filter_map(|b| b["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return texts.join("\n").trim().to_string();
+    }
+    v["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn extract_gemini_text(v: &Value) -> String {
+    if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+        let texts: Vec<&str> = parts
+            .iter()
+            .filter(|p| !p["thought"].as_bool().unwrap_or(false))
+            .filter_map(|p| p["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !texts.is_empty() {
+            return texts.join("\n").trim().to_string();
+        }
+    }
+    v["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let Ok(v) = serde_json::from_str::<Value>(stripped) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
+        if start < end {
+            if let Ok(v) = serde_json::from_str::<Value>(&stripped[start..=end]) {
+                if v.is_object() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn call_openai_compatible_endpoint(
     client: &reqwest::Client,
     base_raw: &str,
     model_raw: &str,
     system_prompt: &str,
     user_prompt: &str,
+    key_override: Option<&str>,
 ) -> Result<String, String> {
     let base = base_raw.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -93,16 +237,19 @@ async fn call_openai_compatible_endpoint(
     } else {
         model_raw.trim()
     };
-    let key = resolve_secret_candidates(
-        &[
-            "llm_openai_compatible_api_key",
-            "llm_openai_api_key",
-            "openai_api_key",
-            "groq_api_key",
-        ],
-        &["OPENROUTER_API_KEY", "OPENAI_API_KEY"],
-    )
-    .unwrap_or_default();
+    let key = match key_override {
+        Some(k) => clean_bearer_key(k),
+        None => resolve_secret_candidates(
+            &[
+                "llm_openai_compatible_api_key",
+                "llm_openai_api_key",
+                "openai_api_key",
+                "groq_api_key",
+            ],
+            &["OPENROUTER_API_KEY", "OPENAI_API_KEY"],
+        )
+        .unwrap_or_default(),
+    };
 
     let is_local = base.contains("localhost") || base.contains("127.0.0.1");
     if key.is_empty() && !is_local {
@@ -127,27 +274,43 @@ async fn call_openai_compatible_endpoint(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("OpenAI 互換 API 通信エラー ({url}): {e}"))?;
+        .map_err(|e| format!("OpenAI 互換 API 通信エラー ({url}): {}", sanitize_error_message(&e.to_string())))?;
     if !resp.status().is_success() {
         let s = resp.status();
-        let b = resp.text().await.unwrap_or_default();
+        let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
         if s.as_u16() == 401 {
             return Err("OpenAI 互換 API の認証エラー (401): APIキーが未設定か無効です。設定＞AI・LLMで「OpenAI互換 API Key」を入力し「保存」を押してください。".to_string());
         }
         return Err(format!("OpenAI 互換 API エラー ({s}): {b}"));
     }
-    let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-    Ok(v["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string())
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+    Ok(extract_openai_message_text(&v))
 }
 
 pub async fn call_llm(
     settings: &AppSettings,
     system_prompt: &str,
     user_prompt: &str,
+) -> Result<String, String> {
+    call_llm_with_config(
+        settings,
+        system_prompt,
+        user_prompt,
+        &LlmEndpoints::default(),
+        None,
+    )
+    .await
+}
+
+async fn call_llm_with_config(
+    settings: &AppSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    endpoints: &LlmEndpoints,
+    key_override: Option<&str>,
 ) -> Result<String, String> {
     if settings.llm_provider == "none" || settings.llm_provider.trim().is_empty() {
         return Err("LLMが未設定です。設定＞AI・LLMでプロバイダーとAPIキー（またはローカルOllama）を設定してください。".to_string());
@@ -166,25 +329,34 @@ pub async fn call_llm(
     let client = reqwest::Client::new();
     match settings.llm_provider.as_str() {
         "openai" => {
-            let key = resolve_secret_candidates(
-                &[
-                    "llm_openai_api_key",
-                    "openai_api_key",
-                    "llm_openai_compatible_api_key",
-                ],
-                &["OPENAI_API_KEY"],
-            )
-            .ok_or_else(|| {
-                "OpenAI APIキーが未設定です。設定＞AI・LLMでAPIキーを入力し「保存」を押してください。"
-                    .to_string()
-            })?;
+            let key = match key_override {
+                Some(k) if !clean_bearer_key(k).is_empty() => clean_bearer_key(k),
+                Some(_) => {
+                    return Err(
+                        "OpenAI APIキーが未設定です。設定＞AI・LLMでAPIキーを入力し「保存」を押してください。"
+                            .to_string(),
+                    );
+                }
+                None => resolve_secret_candidates(
+                    &[
+                        "llm_openai_api_key",
+                        "openai_api_key",
+                        "llm_openai_compatible_api_key",
+                    ],
+                    &["OPENAI_API_KEY"],
+                )
+                .ok_or_else(|| {
+                    "OpenAI APIキーが未設定です。設定＞AI・LLMでAPIキーを入力し「保存」を押してください。"
+                        .to_string()
+                })?,
+            };
             let model = if settings.llm_model.trim().is_empty() {
                 "gpt-4o-mini"
             } else {
                 settings.llm_model.trim()
             };
             let resp = client
-                .post("https://api.openai.com/v1/chat/completions")
+                .post(&endpoints.openai)
                 .bearer_auth(key)
                 .json(&json!({
                     "model": model,
@@ -196,18 +368,17 @@ pub async fn call_llm(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("OpenAI 通信エラー: {e}"))?;
+                .map_err(|e| format!("OpenAI 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
             if !resp.status().is_success() {
                 let s = resp.status();
-                let b = resp.text().await.unwrap_or_default();
+                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
                 return Err(format!("OpenAI API エラー ({s}): {b}"));
             }
-            let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-            Ok(v["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string())
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+            Ok(extract_openai_message_text(&v))
         }
         "openai_compatible" => {
             call_openai_compatible_endpoint(
@@ -216,22 +387,27 @@ pub async fn call_llm(
                 &settings.llm_model,
                 system_prompt,
                 user_prompt,
+                key_override,
             )
             .await
         }
         "anthropic" => {
-            let key = resolve_secret_candidates(
-                &["llm_anthropic_api_key"],
-                &["ANTHROPIC_API_KEY"],
-            )
-            .ok_or_else(|| "Anthropic APIキーが未設定です。".to_string())?;
+            let key = match key_override {
+                Some(k) if !clean_bearer_key(k).is_empty() => clean_bearer_key(k),
+                Some(_) => return Err("Anthropic APIキーが未設定です。".to_string()),
+                None => resolve_secret_candidates(
+                    &["llm_anthropic_api_key"],
+                    &["ANTHROPIC_API_KEY"],
+                )
+                .ok_or_else(|| "Anthropic APIキーが未設定です。".to_string())?,
+            };
             let model = if settings.llm_model.trim().is_empty() {
                 "claude-3-5-sonnet-latest"
             } else {
                 settings.llm_model.trim()
             };
             let resp = client
-                .post("https://api.anthropic.com/v1/messages")
+                .post(&endpoints.anthropic)
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
@@ -242,50 +418,52 @@ pub async fn call_llm(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Anthropic 通信エラー: {e}"))?;
+                .map_err(|e| format!("Anthropic 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
             if !resp.status().is_success() {
                 let s = resp.status();
-                let b = resp.text().await.unwrap_or_default();
+                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
                 return Err(format!("Anthropic API エラー ({s}): {b}"));
             }
-            let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-            Ok(v["content"][0]["text"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string())
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+            Ok(extract_anthropic_text(&v))
         }
         "gemini" => {
-            let key = resolve_secret_candidates(&["llm_gemini_api_key"], &["GEMINI_API_KEY"])
-                .ok_or_else(|| "Gemini APIキーが未設定です。".to_string())?;
+            let key = match key_override {
+                Some(k) if !clean_bearer_key(k).is_empty() => clean_bearer_key(k),
+                Some(_) => return Err("Gemini APIキーが未設定です。".to_string()),
+                None => resolve_secret_candidates(&["llm_gemini_api_key"], &["GEMINI_API_KEY"])
+                    .ok_or_else(|| "Gemini APIキーが未設定です。".to_string())?,
+            };
             let model = if settings.llm_model.trim().is_empty() {
                 "gemini-2.5-flash"
             } else {
                 settings.llm_model.trim()
             };
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            );
+            let base = endpoints.gemini_base.trim_end_matches('/');
+            let url = format!("{base}/{model}:generateContent");
             let resp = client
-                .post(url)
+                .post(&url)
+                .header("x-goog-api-key", &key)
                 .json(&json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
                     "contents": [{ "parts": [{ "text": user_prompt }] }]
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Gemini 通信エラー: {e}"))?;
+                .map_err(|e| format!("Gemini 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
             if !resp.status().is_success() {
                 let s = resp.status();
-                let b = resp.text().await.unwrap_or_default();
+                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
                 return Err(format!("Gemini API エラー ({s}): {b}"));
             }
-            let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-            Ok(v["candidates"][0]["content"]["parts"][0]["text"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string())
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+            Ok(extract_gemini_text(&v))
         }
         "ollama" => {
             let raw_ep = settings.llm_endpoint.trim().trim_end_matches('/');
@@ -295,17 +473,21 @@ pub async fn call_llm(
                 || raw_ep.contains("openai.com")
                 || raw_ep.ends_with("/v1");
             if looks_openai_compat {
-                let has_key = resolve_secret_candidates(
-                    &[
-                        "llm_openai_compatible_api_key",
-                        "llm_openai_api_key",
-                        "openai_api_key",
-                        "groq_api_key",
-                    ],
-                    &["OPENROUTER_API_KEY", "OPENAI_API_KEY"],
-                )
-                .map(|k| !k.is_empty())
-                .unwrap_or(false);
+                let has_key = key_override
+                    .map(|k| !clean_bearer_key(k).is_empty())
+                    .unwrap_or_else(|| {
+                        resolve_secret_candidates(
+                            &[
+                                "llm_openai_compatible_api_key",
+                                "llm_openai_api_key",
+                                "openai_api_key",
+                                "groq_api_key",
+                            ],
+                            &["OPENROUTER_API_KEY", "OPENAI_API_KEY"],
+                        )
+                        .map(|k| !k.is_empty())
+                        .unwrap_or(false)
+                    });
                 if has_key || raw_ep.contains("localhost") || raw_ep.contains("127.0.0.1") {
                     if let Ok(ans) = call_openai_compatible_endpoint(
                         &client,
@@ -313,6 +495,7 @@ pub async fn call_llm(
                         &settings.llm_model,
                         system_prompt,
                         user_prompt,
+                        key_override,
                     )
                     .await
                     {
@@ -347,7 +530,7 @@ pub async fn call_llm(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("ローカル Ollama への接続に失敗しました ({endpoint}): {e}"))?;
+                .map_err(|e| format!("ローカル Ollama への接続に失敗しました ({endpoint}): {}", sanitize_error_message(&e.to_string())))?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 // Model may not exist in local Ollama (e.g. "gpt-4o-mini"); query /api/tags for installed models
@@ -371,7 +554,7 @@ pub async fn call_llm(
                                 }))
                                 .send()
                                 .await
-                                .map_err(|e| format!("Ollama 再試行通信エラー: {e}"))?;
+                                .map_err(|e| format!("Ollama 再試行通信エラー: {}", sanitize_error_message(&e.to_string())))?;
                             if retry.status().is_success() {
                                 let v: Value = retry.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
                                 return Ok(v["message"]["content"]
@@ -390,6 +573,7 @@ pub async fn call_llm(
                     &model,
                     system_prompt,
                     user_prompt,
+                    key_override,
                 )
                 .await
                 {
@@ -399,7 +583,7 @@ pub async fn call_llm(
 
             if !resp.status().is_success() {
                 let s = resp.status();
-                let b = resp.text().await.unwrap_or_default();
+                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
                 return Err(format!("Ollama エラー ({s}): {b}"));
             }
             let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
@@ -417,6 +601,16 @@ pub async fn summarize_note(
     settings: &AppSettings,
     note: &Note,
     template_id: Option<&str>,
+) -> Result<(String, Vec<String>, Vec<ActionItem>), String> {
+    summarize_note_with_config(settings, note, template_id, &LlmEndpoints::default(), None).await
+}
+
+async fn summarize_note_with_config(
+    settings: &AppSettings,
+    note: &Note,
+    template_id: Option<&str>,
+    endpoints: &LlmEndpoints,
+    key_override: Option<&str>,
 ) -> Result<(String, Vec<String>, Vec<ActionItem>), String> {
     let tpl = template_id
         .filter(|s| !s.trim().is_empty())
@@ -450,15 +644,12 @@ pub async fn summarize_note(
         "あなたは正確な議事録・ノート要約アシスタントです。与えられた文字起こしとメモのみを根拠にし、会話にない事実を推測で補わないでください。{tpl_instruction} 必ずJSONのみで返答し、summaryフィールドは見出し(## )や箇条書き(- )、太字(**強調**)を用いた読みやすいMarkdown記事形式で記述してください: {{\"summary\": \"## 概要\\n...\\n\\n## 要点\\n- ...\", \"decisions\": [\"...\"], \"action_items\": [{{\"text\": \"...\", \"assignee\": \"...\"}}]}}"
     );
     let user = note_context_text(note);
-    let raw = call_llm(settings, &sys, &user).await?;
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-    if let Ok(v) = serde_json::from_str::<Value>(cleaned) {
-        let summary = v["summary"].as_str().unwrap_or("").to_string();
+    let raw = call_llm_with_config(settings, &sys, &user, endpoints, key_override).await?;
+    if raw.trim().is_empty() {
+        return Err("LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。".to_string());
+    }
+    if let Some(v) = extract_json_object(&raw) {
+        let summary = v["summary"].as_str().unwrap_or("").trim().to_string();
         let decisions = v["decisions"]
             .as_array()
             .map(|arr| {
@@ -482,9 +673,12 @@ pub async fn summarize_note(
                     .collect()
             })
             .unwrap_or_default();
+        if summary.is_empty() {
+            return Err("LLM の応答に要約本文が含まれていませんでした。モデル設定を確認して再試行してください。".to_string());
+        }
         Ok((summary, decisions, action_items))
     } else {
-        Ok((raw, Vec::new(), Vec::new()))
+        Ok((raw.trim().to_string(), Vec::new(), Vec::new()))
     }
 }
 
@@ -1213,5 +1407,315 @@ pub async fn test_llm_connection(settings: &AppSettings) -> Result<String, Strin
     .await?;
     let preview: String = reply.trim().chars().take(40).collect();
     Ok(format!("LLM ({}) への接続に成功しました: {preview}", settings.llm_provider))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AsrProviderKind, NotionSyncState};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MockLlmServer {
+        addr: std::net::SocketAddr,
+        requests: Arc<Mutex<Vec<String>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockLlmServer {
+        async fn spawn(status: u16, body: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let reqs_clone = Arc::clone(&requests);
+            let handle = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 16384];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    reqs_clone.lock().unwrap().push(raw_req);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        429 => "Too Many Requests",
+                        _ => "Internal Server Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self {
+                addr,
+                requests,
+                handle,
+            }
+        }
+
+        fn stop(self) {
+            self.handle.abort();
+        }
+    }
+
+    fn cloud_only_settings(provider: &str, model: &str, endpoint: &str) -> AppSettings {
+        let mut s = AppSettings::default();
+        s.allow_cloud_asr = true;
+        s.active_asr_provider = AsrProviderKind::CloudOpenAi;
+        s.active_asr_model_id = "openai-whisper-1".to_string();
+        s.whisper_cli_path.clear();
+        s.parakeet_cli_path.clear();
+        s.llm_provider = provider.to_string();
+        s.llm_model = model.to_string();
+        s.llm_endpoint = endpoint.to_string();
+        s
+    }
+
+    fn sample_note() -> Note {
+        Note {
+            id: "note-cloud-1".to_string(),
+            title: "クラウド会議".to_string(),
+            created_at: "2026-11-30T00:00:00Z".to_string(),
+            updated_at: "2026-11-30T00:00:00Z".to_string(),
+            duration_sec: 12,
+            folder_id: "personal".to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: String::new(),
+            segments: vec![TranscriptSegment {
+                id: "seg-1".to_string(),
+                start_ms: 0,
+                end_ms: 3000,
+                speaker: "話者1".to_string(),
+                text: "来週水曜日にリリース判断を行うことになりました。".to_string(),
+            }],
+            summary: String::new(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: "openai-whisper-1".to_string(),
+            asr_provider_label: "OpenAI Whisper API".to_string(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            notion_sync: NotionSyncState::default(),
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+            notion_remote_recording: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_only_openai_compatible_summarize_succeeds_and_parses_json() {
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"summary\":\"## 概要\\nリリース判断日程を合意。\",\"decisions\":[\"来週水曜日にリリース判断\"],\"action_items\":[{\"text\":\"リリースチェックリスト作成\",\"assignee\":\"田中\"}]}"
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn(200, payload).await;
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let note = sample_note();
+
+        let res = summarize_note_with_config(
+            &settings,
+            &note,
+            Some("standard"),
+            &LlmEndpoints::default(),
+            Some("mock-api-key"),
+        )
+        .await;
+
+        let reqs = mock.requests.lock().unwrap().clone();
+        mock.stop();
+
+        let (summary, decisions, actions) = res.expect("expected summary to succeed");
+        assert!(summary.contains("リリース判断日程を合意"));
+        assert_eq!(decisions, vec!["来週水曜日にリリース判断"]);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].text, "リリースチェックリスト作成");
+        assert_eq!(actions[0].assignee, "田中");
+        assert!(reqs[0].starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer mock-api-key"));
+    }
+
+    #[tokio::test]
+    async fn cloud_only_openai_summarize_handles_fenced_json_and_array_content() {
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "結果は以下の通りです。\n```json\n{\"summary\":\"## 概要\\n配列形式の要約\",\"decisions\":[\"合意A\"],\"action_items\":[]}\n```"
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn(200, payload).await;
+        let settings = cloud_only_settings("openai", "gpt-4o-mini", "");
+        let endpoints = LlmEndpoints {
+            openai: format!("http://{}/v1/chat/completions", mock.addr),
+            ..LlmEndpoints::default()
+        };
+
+        let res = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &endpoints,
+            Some("mock-openai-key"),
+        )
+        .await;
+        mock.stop();
+
+        let (summary, decisions, _) = res.expect("expected fenced JSON in array content to parse");
+        assert_eq!(summary, "## 概要\n配列形式の要約");
+        assert_eq!(decisions, vec!["合意A"]);
+    }
+
+    #[tokio::test]
+    async fn cloud_only_gemini_sends_key_in_header_and_sanitizes_errors() {
+        let mock = MockLlmServer::spawn(
+            401,
+            "{\"error\":\"invalid key=AIzaFakeSecretKey1234567890\"}".to_string(),
+        )
+        .await;
+        let settings = cloud_only_settings("gemini", "gemini-2.5-flash", "");
+        let endpoints = LlmEndpoints {
+            gemini_base: format!("http://{}/v1beta/models", mock.addr),
+            ..LlmEndpoints::default()
+        };
+
+        let err = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &endpoints,
+            Some("AIzaFakeSecretKey1234567890"),
+        )
+        .await
+        .expect_err("expected 401 error");
+
+        let reqs = mock.requests.lock().unwrap().clone();
+        mock.stop();
+
+        assert!(reqs[0].starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent HTTP/1.1"));
+        assert!(!reqs[0].contains("?key="), "API key must not be sent in query string");
+        assert!(reqs[0]
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: aizafakesecretkey1234567890"));
+        assert!(err.contains("Gemini API エラー (401"));
+        assert!(!err.contains("AIzaFakeSecretKey1234567890"));
+        assert!(err.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn summarize_rejects_empty_llm_response_and_empty_summary_json() {
+        let mock_empty = MockLlmServer::spawn(
+            200,
+            json!({ "choices": [{ "message": { "content": "" } }] }).to_string(),
+        )
+        .await;
+        let settings_empty = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_empty.addr),
+        );
+        let err_empty = summarize_note_with_config(
+            &settings_empty,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect_err("empty content should error");
+        mock_empty.stop();
+        assert!(err_empty.contains("空の応答"));
+
+        let mock_empty_field = MockLlmServer::spawn(
+            200,
+            json!({
+                "choices": [{
+                    "message": { "content": "{\"summary\":\"\",\"decisions\":[],\"action_items\":[]}" }
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        let settings_empty_field = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_empty_field.addr),
+        );
+        let err_empty_field = summarize_note_with_config(
+            &settings_empty_field,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect_err("empty summary json field should error");
+        mock_empty_field.stop();
+        assert!(err_empty_field.contains("要約本文が含まれていません"));
+    }
+
+    #[tokio::test]
+    async fn summarize_returns_error_when_llm_provider_is_none() {
+        let settings = cloud_only_settings("none", "", "");
+        let err = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            None,
+        )
+        .await
+        .expect_err("provider=none should fail");
+        assert!(err.contains("LLMが未設定"));
+    }
+
+    #[tokio::test]
+    async fn summarize_propagates_http_error_without_leaking_bearer_secret() {
+        let mock = MockLlmServer::spawn(
+            500,
+            "upstream failed for Bearer sk-secret-token-999999999".to_string(),
+        )
+        .await;
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let err = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            Some("sk-secret-token-999999999"),
+        )
+        .await
+        .expect_err("500 should error");
+        mock.stop();
+        assert!(err.contains("500"));
+        assert!(!err.contains("sk-secret-token-999999999"));
+        assert!(err.contains("[REDACTED]"));
+    }
 }
 

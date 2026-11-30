@@ -97,4 +97,7 @@ export const dict: Record<string, string> = {
   '{0} を保存しました（保存先: {1}）': 'Saved {0} (Location: {1})',
   '{0} をエクスポートしました': 'Exported {0}',
   'エクスポートに失敗しました: {0}': 'Export failed: {0}',
+  '自動要約を実行できませんでした: LLMが未設定です。設定画面の「エージェント (LLM)」でプロバイダーを設定してください。':
+    'Could not auto-generate summary: LLM is not configured. Select a provider under Settings → Agent (LLM).',
+  '要約の自動生成に失敗しました: {0}': 'Auto-summary failed: {0}',
 };

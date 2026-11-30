@@ -119,6 +119,9 @@ interface NoteEditorViewProps {
   transcribing: boolean;
   transcribeProgress?: { note_id: string; progress: number; label: string } | null;
   transcribeError: string | null;
+  externalSummarizing?: boolean;
+  externalSummaryError?: string | null;
+  onClearSummaryError?: (noteId: string) => void;
   recordingStatus?: RecordingStatus;
   liveSegments?: TranscriptSegment[];
   onStartRecording?: () => Promise<void> | void;
@@ -167,6 +170,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   transcribing,
   transcribeProgress = null,
   transcribeError,
+  externalSummarizing = false,
+  externalSummaryError = null,
+  onClearSummaryError,
   recordingStatus,
   liveSegments: externalLiveSegments = [],
   onStartRecording,
@@ -638,16 +644,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [dismissedSuggestByNote, setDismissedSuggestByNote] = useState<Record<string, boolean>>({});
   const [question, setQuestion] = useState('');
 
-  const isSummarizingThisNote = Boolean(summarizingByNote[note.id]);
+  const isSummarizingThisNote = Boolean(summarizingByNote[note.id]) || Boolean(externalSummarizing);
   const isAskingThisNote = Boolean(askingByNote[note.id]);
-  const aiError = aiErrorByNote[note.id] ?? null;
+  const aiError = aiErrorByNote[note.id] ?? externalSummaryError ?? null;
 
   const handleRunSummarize = async () => {
     const targetNoteId = note.id;
-    if (summarizingByNote[targetNoteId]) return;
+    if (summarizingByNote[targetNoteId] || externalSummarizing) return;
     setActiveTab('summary');
     setSummarizingByNote((prev) => ({ ...prev, [targetNoteId]: true }));
     setAiErrorByNote((prev) => ({ ...prev, [targetNoteId]: null }));
+    onClearSummaryError?.(targetNoteId);
     try {
       await onSummarize(targetNoteId, selectedTemplateId);
     } catch (err) {

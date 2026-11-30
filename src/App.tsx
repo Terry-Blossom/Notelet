@@ -612,6 +612,15 @@ export function isNotionSyncConfigured(
   return Boolean(secretStatus?.notion_access_token && settings.notion_target_id.trim());
 }
 
+export function sanitizeUserErrorText(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:api_)?key=)[^&\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-|AIza)[A-Za-z0-9_\-]{10,}\b/g, '[REDACTED]')
+    .trim();
+}
+
 const MainApp: React.FC = () => {
   const mobile = useMobileLayout();
   const android = isAndroidRuntime();
@@ -799,7 +808,18 @@ const MainApp: React.FC = () => {
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
-  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
+  const setBannerMessage = useCallback(
+    (message: string | null, tone: 'info' | 'error' = 'info') => {
+      setBanner(message ? { message, tone } : null);
+    },
+    []
+  );
+  const [autoSummarizingByNote, setAutoSummarizingByNote] = useState<Record<string, boolean>>({});
+  const [summaryErrorByNote, setSummaryErrorByNote] = useState<Record<string, string | null>>({});
+  const summarizingInFlightRef = React.useRef<Set<string>>(new Set());
+  const settingsRef = React.useRef(snapshot.settings);
+  settingsRef.current = snapshot.settings;
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const notionDebounceTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const notionSyncInFlightRef = React.useRef<Set<string>>(new Set());
@@ -917,6 +937,52 @@ const MainApp: React.FC = () => {
       }
     },
     [secretStatus?.notion_access_token, snapshot.settings.notion_target_id, syncNoteToNotion]
+  );
+
+  const runAutoSummarize = useCallback(
+    async (note: Note, settingsOverride?: AppSettings) => {
+      if (!isTauriRuntime()) return;
+      const hasTranscript = note.segments.some((s) => s.text.trim().length > 0);
+      const hasManualNotes = note.manual_notes.trim().length > 0;
+      if (!hasTranscript && !hasManualNotes) return;
+      if (summarizingInFlightRef.current.has(note.id)) return;
+
+      const currentSettings = settingsOverride ?? settingsRef.current;
+      const provider = (currentSettings.llm_provider || '').trim();
+      if (!provider || provider === 'none') {
+        const reason = t(
+          '自動要約を実行できませんでした: LLMが未設定です。設定画面の「エージェント (LLM)」でプロバイダーを設定してください。'
+        );
+        setSummaryErrorByNote((prev) => ({ ...prev, [note.id]: reason }));
+        setBannerMessage(reason, 'error');
+        return;
+      }
+
+      summarizingInFlightRef.current.add(note.id);
+      setAutoSummarizingByNote((prev) => ({ ...prev, [note.id]: true }));
+      setSummaryErrorByNote((prev) => ({ ...prev, [note.id]: null }));
+      try {
+        const templateId = currentSettings.active_template_id?.trim() || undefined;
+        const updated = await apiSummarizeNote(note.id, templateId);
+        if (updated && updated.id) {
+          setSnapshot((prev) => ({
+            ...prev,
+            notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
+          }));
+          setBanner((prev) => (prev?.tone === 'error' ? null : prev));
+          scheduleAutoNotionSync(note.id, true);
+        }
+      } catch (err) {
+        const detail = sanitizeUserErrorText(err);
+        const reason = t('要約の自動生成に失敗しました: {0}', [detail]);
+        setSummaryErrorByNote((prev) => ({ ...prev, [note.id]: reason }));
+        setBannerMessage(reason, 'error');
+      } finally {
+        summarizingInFlightRef.current.delete(note.id);
+        setAutoSummarizingByNote((prev) => ({ ...prev, [note.id]: false }));
+      }
+    },
+    [scheduleAutoNotionSync, setBannerMessage]
   );
 
   const pullFromNotionIfConfigured = useCallback(
@@ -1324,6 +1390,8 @@ const MainApp: React.FC = () => {
       if (finalStatus.temp_wav_path) {
         setTranscribing(true);
         setTranscribeError(null);
+        let noteForAutoSummary: Note | null = null;
+        let settingsForAutoSummary: AppSettings | undefined;
         try {
           const updatedNote = await apiTranscribeRecording(
             finalStatus.temp_wav_path,
@@ -1354,6 +1422,9 @@ const MainApp: React.FC = () => {
               setBannerMessage(t('発話が検出されませんでした。'));
             }
             voiceTypingRef.current = false;
+          } else {
+            noteForAutoSummary = finalNote;
+            settingsForAutoSummary = savedSnap.settings;
           }
           scheduleAutoNotionSync(finalNote.id, true);
         } catch (err) {
@@ -1363,10 +1434,16 @@ const MainApp: React.FC = () => {
         } finally {
           setTranscribing(false);
         }
+        if (noteForAutoSummary) {
+          await runAutoSummarize(noteForAutoSummary, settingsForAutoSummary);
+        }
       } else {
         setLiveSegments([]);
         voiceTypingRef.current = false;
         scheduleAutoNotionSync(targetNote.id, true);
+        if (!isVoiceTyping) {
+          await runAutoSummarize(targetNote, nextSnap.settings);
+        }
       }
     } else {
       setSnapshot((prev) => ({
@@ -1390,6 +1467,7 @@ const MainApp: React.FC = () => {
     if (!isTauriRuntime()) return;
     setTranscribing(true);
     setTranscribeError(null);
+    let completedNote: Note | null = null;
     try {
       const updatedNote = await apiTranscribeRecording('', noteId);
       setSnapshot((prev) => ({
@@ -1397,10 +1475,14 @@ const MainApp: React.FC = () => {
         notes: prev.notes.map((n) => (n.id === updatedNote.id ? updatedNote : n)),
       }));
       scheduleAutoNotionSync(updatedNote.id, true);
+      completedNote = updatedNote;
     } catch (err) {
       setTranscribeError(String(err));
     } finally {
       setTranscribing(false);
+    }
+    if (completedNote) {
+      await runAutoSummarize(completedNote);
     }
   };
 
@@ -1437,6 +1519,7 @@ const MainApp: React.FC = () => {
     setSnapshot(nextSnap);
     setActiveNoteId(newNote.id);
     setTranscribing(true);
+    let completedNote: Note | null = null;
     try {
       const buffer = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buffer));
@@ -1447,10 +1530,14 @@ const MainApp: React.FC = () => {
       }));
       setView('editor');
       scheduleAutoNotionSync(updated.id, true);
+      completedNote = updated;
     } catch (err) {
       setTranscribeError(String(err));
     } finally {
       setTranscribing(false);
+    }
+    if (completedNote) {
+      await runAutoSummarize(completedNote, nextSnap.settings);
     }
   };
 
@@ -1471,6 +1558,7 @@ const MainApp: React.FC = () => {
     setSnapshot(nextSnap);
     setActiveNoteId(newNote.id);
     setTranscribing(true);
+    let completedNote: Note | null = null;
     try {
       const updated = await apiTranscribeUploadedUrl(url, newNote.id);
       setSnapshot((prev) => ({
@@ -1479,10 +1567,14 @@ const MainApp: React.FC = () => {
       }));
       setView('editor');
       scheduleAutoNotionSync(updated.id, true);
+      completedNote = updated;
     } catch (err) {
       setTranscribeError(String(err));
     } finally {
       setTranscribing(false);
+    }
+    if (completedNote) {
+      await runAutoSummarize(completedNote, nextSnap.settings);
     }
   };
 
@@ -2299,19 +2391,29 @@ const MainApp: React.FC = () => {
             </div>
           </div>
         )}
-        {bannerMessage && (
+        {banner && (
           <div
+            role={banner.tone === 'error' ? 'alert' : 'status'}
             style={{
               padding: '12px 24px',
-              backgroundColor: 'var(--accent-tint)',
-              borderBottom: '1px solid var(--accent-border)',
+              backgroundColor: banner.tone === 'error' ? 'var(--danger-bg)' : 'var(--accent-tint)',
+              color: banner.tone === 'error' ? 'var(--danger)' : undefined,
+              borderBottom:
+                banner.tone === 'error'
+                  ? '1px solid var(--danger)'
+                  : '1px solid var(--accent-border)',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              gap: '12px',
             }}
           >
-            <span>{bannerMessage}</span>
-            <button type="button" className="btn btn-ghost" onClick={() => setBannerMessage(null)}>
+            <span>{banner.message}</span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setBanner(null)}
+            >
               {t('閉じる')}
             </button>
           </div>
@@ -2627,6 +2729,11 @@ const MainApp: React.FC = () => {
             transcribing={transcribing && (!recordingNoteId || activeNote.id === recordingNoteId)}
             transcribeProgress={transcribeProgress}
             transcribeError={transcribeError}
+            externalSummarizing={Boolean(autoSummarizingByNote[activeNote.id])}
+            externalSummaryError={summaryErrorByNote[activeNote.id] ?? null}
+            onClearSummaryError={(noteId) =>
+              setSummaryErrorByNote((prev) => ({ ...prev, [noteId]: null }))
+            }
             recordingStatus={
               isRecordingActive && (!recordingNoteId || activeNote.id === recordingNoteId)
                 ? recStatus
@@ -2678,12 +2785,20 @@ const MainApp: React.FC = () => {
               await syncNoteToNotion(noteId, false);
             }}
             onSummarize={async (noteId, templateId) => {
-              const updated = await apiSummarizeNote(noteId, templateId);
-              setSnapshot((prev) => ({
-                ...prev,
-                notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
-              }));
-              scheduleAutoNotionSync(noteId, true);
+              setSummaryErrorByNote((prev) => ({ ...prev, [noteId]: null }));
+              try {
+                const updated = await apiSummarizeNote(noteId, templateId);
+                if (updated && updated.id) {
+                  setSnapshot((prev) => ({
+                    ...prev,
+                    notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
+                  }));
+                  setBanner((prev) => (prev?.tone === 'error' ? null : prev));
+                  scheduleAutoNotionSync(noteId, true);
+                }
+              } catch (err) {
+                throw new Error(sanitizeUserErrorText(err));
+              }
             }}
             onUploadFile={handleUploadAndTranscribe}
             onDraftFollowup={async (noteId) => {

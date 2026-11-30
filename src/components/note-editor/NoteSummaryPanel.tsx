@@ -183,6 +183,6 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
       </section>
     )}
 
-    {aiError && <div className="note-summary-error">{aiError}</div>}
+    {aiError && <div role="alert" className="note-summary-error">{aiError}</div>}
   </div>
 );
