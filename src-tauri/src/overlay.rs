@@ -419,6 +419,7 @@ pub fn collect_monitor_areas(app: &tauri::AppHandle) -> Vec<MonitorArea> {
 }
 
 pub fn apply_window_constraints(win: &WebviewWindow) {
+    #[cfg(desktop)]
     let _ = win.set_decorations(false);
     let _ = win.set_min_size(Some(Size::Logical(LogicalSize::new(
         OVERLAY_MIN_WIDTH,
