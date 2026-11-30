@@ -903,15 +903,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     if (parts.length <= 1) return text;
     return parts.map((part, i) =>
       part.toLowerCase() === q.toLowerCase() ? (
-        <mark
-          key={i}
-          style={{
-            backgroundColor: '#FEF08A',
-            color: 'inherit',
-            borderRadius: '3px',
-            padding: '0 2px',
-          }}
-        >
+        <mark key={i} className="search-highlight-inline">
           {part}
         </mark>
       ) : (
@@ -2071,15 +2063,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                                         </span>
                                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                           {m.before}
-                                          <mark
-                                            style={{
-                                              backgroundColor: '#FEF08A',
-                                              color: 'var(--text-primary)',
-                                              padding: '0 4px',
-                                              borderRadius: '4px',
-                                              fontWeight: 600,
-                                            }}
-                                          >
+                                          <mark className="search-highlight">
                                             {m.match}
                                           </mark>
                                           {m.after}
@@ -2189,7 +2173,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 (dateInputRef.current as (HTMLInputElement & { showPicker?: () => void }) | null)?.showPicker?.();
               }}
             >
-              <Calendar size={15} strokeWidth={1.75} color="#5F5F5F" aria-hidden="true" />
+              <Calendar size={15} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
               <span>{note.created_at ? note.created_at.slice(0, 10).replace(/-/g, '/') : t('日付を選択')}</span>
               <input
                 ref={dateInputRef}
@@ -2225,7 +2209,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   setFolderMenuOpen((o) => !o);
                 }}
               >
-                <FolderIcon size={15} strokeWidth={1.75} color="#5F5F5F" aria-hidden="true" />
+                <FolderIcon size={15} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
                 <span>{folderDisplayName}</span>
               </button>
 
@@ -2431,7 +2415,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   }
                 }}
               >
-                <Calendar size={14} strokeWidth={1.75} color="#5F5F5F" aria-hidden="true" />
+                <Calendar size={14} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
                 <span>{t('予定紐付け')}</span>
               </button>
 
@@ -2906,7 +2890,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               marginTop: '12px',
               padding: '12px 16px',
               borderRadius: '10px',
-              backgroundColor: 'var(--bg-subtle, #F8FAFC)',
+              backgroundColor: 'var(--bg-subtle)',
               border: '1px solid var(--border-subtle)',
               display: 'flex',
               flexDirection: 'column',
@@ -2929,7 +2913,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 width: '100%',
                 height: '4px',
                 borderRadius: '999px',
-                backgroundColor: 'var(--border-subtle, #E2E8F0)',
+                backgroundColor: 'var(--border-subtle)',
                 overflow: 'hidden',
               }}
             >

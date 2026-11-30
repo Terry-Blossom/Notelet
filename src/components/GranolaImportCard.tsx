@@ -267,7 +267,7 @@ export const GranolaImportCard: React.FC<GranolaImportCardProps> = ({
           </div>
 
           {parseResult.warnings.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--warning, #b45309)', fontSize: '12px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--warning)', fontSize: '12px' }}>
               {parseResult.warnings.map((w, idx) => (
                 <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <AlertTriangle size={13} strokeWidth={1.5} />
@@ -289,7 +289,7 @@ export const GranolaImportCard: React.FC<GranolaImportCardProps> = ({
                     gap: '8px',
                     padding: '8px 12px',
                     borderRadius: 'var(--radius-sm)',
-                    backgroundColor: 'var(--bg-surface)',
+                    backgroundColor: 'var(--bg-canvas)',
                     border: '1px solid var(--border-subtle)',
                     fontSize: '13px',
                   }}

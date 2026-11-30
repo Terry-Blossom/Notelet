@@ -51,15 +51,15 @@ export const NoteWaveform: React.FC<NoteWaveformProps> = ({
           height = sample >= 0.04 ? Math.max(4, Math.min(18, Math.round(3 + sample * 15))) : 4;
         }
 
-        let backgroundColor = 'rgba(17, 17, 17, 0.28)';
+        let backgroundColor = 'var(--wave-idle)';
         if (mode === 'completed') {
           const barThreshold = (i + 1) / BAR_COUNT;
           backgroundColor =
             playbackProgress > 0 && barThreshold <= playbackProgress
-              ? '#111111'
-              : 'rgba(17, 17, 17, 0.28)';
+              ? 'var(--wave-active)'
+              : 'var(--wave-idle)';
         } else if (mode === 'recording') {
-          backgroundColor = hasVoiceSignal ? '#111111' : 'rgba(17, 17, 17, 0.35)';
+          backgroundColor = hasVoiceSignal ? 'var(--wave-active)' : 'var(--wave-idle)';
         }
 
         return (

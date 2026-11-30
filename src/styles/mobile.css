@@ -136,7 +136,7 @@ html.android-runtime .main-area {
   z-index: 55;
   display: flex;
   align-items: flex-end;
-  background-color: rgba(17, 17, 17, 0.28);
+  background-color: var(--backdrop);
 }
 
 .mobile-more-sheet {

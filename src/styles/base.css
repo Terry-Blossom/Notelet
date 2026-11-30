@@ -222,7 +222,7 @@ button:disabled {
 }
 
 .btn-sidebar-record:hover {
-  background-color: #2b2b2b;
+  background-color: var(--bg-inverse-hover);
 }
 
 .btn-sidebar-record.recording {
@@ -264,7 +264,7 @@ button:disabled {
 }
 
 .record-split-btn:hover {
-  background-color: rgba(255, 255, 255, 0.12);
+  background-color: var(--bg-inverse-subtle);
 }
 
 .record-split-chevron {
@@ -274,12 +274,12 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-left: 1px solid rgba(255, 255, 255, 0.22);
+  border-left: 1px solid var(--border-inverse);
   color: var(--text-inverse);
 }
 
 .record-split-chevron:hover {
-  background-color: rgba(255, 255, 255, 0.12);
+  background-color: var(--bg-inverse-subtle);
 }
 
 .record-options-popover {
@@ -305,7 +305,7 @@ button:disabled {
   min-width: 0;
   height: 100%;
   border: none;
-  border-left: 1px solid rgba(255, 255, 255, 0.22);
+  border-left: 1px solid var(--border-inverse);
   background: transparent;
   color: var(--text-inverse);
   font-size: 12px;
@@ -326,7 +326,7 @@ button:disabled {
   display: grid;
   place-items: center;
   padding: var(--sp-4);
-  background-color: rgba(17, 17, 17, 0.28);
+  background-color: var(--backdrop);
   backdrop-filter: blur(10px) saturate(115%);
   -webkit-backdrop-filter: blur(10px) saturate(115%);
 }
@@ -938,7 +938,7 @@ button:disabled {
 }
 
 .btn-record:hover:not(:disabled) {
-  background-color: #2b2b2b;
+  background-color: var(--bg-inverse-hover);
 }
 
 .btn-danger {
@@ -1067,7 +1067,7 @@ select.input {
   gap: var(--sp-4);
   padding: var(--sp-3) var(--sp-6);
   background-color: var(--danger-bg);
-  border-bottom: 1px solid rgba(198, 40, 40, 0.2);
+  border-bottom: 1px solid var(--danger-border);
 }
 
 .recording-live-dot {
@@ -1096,7 +1096,7 @@ select.input {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background-color: rgba(17, 17, 17, 0.42);
+  background-color: var(--backdrop);
   display: grid;
   place-items: center;
   padding: var(--sp-4);
@@ -1232,7 +1232,7 @@ select.input {
 
 .inline-citation-badge:hover {
   background-color: var(--accent);
-  color: #ffffff;
+  color: var(--text-inverse);
   border-color: var(--accent);
   transform: translateY(-1px);
 }
@@ -1309,11 +1309,11 @@ select.input {
 }
 
 .wiki-term-text {
-  border-bottom: 1.5px dotted var(--text-muted, #737373);
+  border-bottom: 1.5px dotted var(--text-muted);
 }
 
 .wiki-term-btn:hover .wiki-term-text {
-  border-bottom-color: var(--text-primary, #111111);
+  border-bottom-color: var(--text-primary);
 }
 
 .wiki-term-mark {
@@ -1327,16 +1327,233 @@ select.input {
   font-size: 9px;
   font-weight: 700;
   line-height: 1;
-  background-color: #f3f4f6;
-  color: #374151;
-  border: 1px solid #d1d5db;
+  background-color: var(--bg-muted);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
   vertical-align: super;
   margin-left: 1px;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
 .wiki-term-btn:hover .wiki-term-mark {
-  background-color: #111111;
-  color: #ffffff;
-  border-color: #111111;
+  background-color: var(--bg-inverse);
+  color: var(--text-inverse);
+  border-color: var(--bg-inverse);
+}
+
+/* Chat Bubbles */
+.chat-bubble-user {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: 12px 16px;
+  border-radius: 14px 14px 4px 14px;
+  background-color: var(--chat-user-bg);
+  color: var(--chat-user-text);
+  border: 1px solid var(--chat-user-border);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.chat-bubble-assistant {
+  align-self: flex-start;
+  max-width: 92%;
+  padding: 12px 16px;
+  border-radius: 14px 14px 14px 4px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Search Highlight */
+.search-highlight {
+  background-color: var(--highlight-bg);
+  color: var(--highlight-text);
+  padding: 0 4px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.search-highlight-inline {
+  background-color: var(--highlight-bg);
+  color: var(--highlight-text);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+/* Floating Overlay HUDs (RecordingOverlay, MeetingNotifyOverlay, Global Drag Overlay) */
+.recording-overlay-pill {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-3);
+  border-radius: var(--radius-pill);
+  background-color: var(--overlay-bg);
+  border: 1px solid var(--overlay-border);
+  box-shadow: var(--overlay-shadow);
+  color: var(--overlay-text);
+  font-size: 12px;
+  font-weight: 500;
+  user-select: none;
+  cursor: grab;
+  box-sizing: border-box;
+}
+
+.recording-overlay-grip {
+  color: var(--overlay-icon-muted);
+  flex-shrink: 0;
+}
+
+.recording-overlay-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--overlay-danger-dot);
+  flex-shrink: 0;
+}
+
+.recording-overlay-dot.paused {
+  background-color: var(--overlay-warning-dot);
+}
+
+.recording-overlay-wave-bar {
+  width: 2px;
+  border-radius: 2px;
+  background-color: var(--overlay-wave-active);
+  transition: height 80ms ease-out;
+}
+
+.recording-overlay-wave-bar.paused {
+  background-color: var(--overlay-wave-paused);
+}
+
+.recording-overlay-timer {
+  font-variant-numeric: tabular-nums;
+  color: var(--overlay-text-muted);
+  font-size: 12px;
+  margin-left: var(--sp-1);
+  flex-shrink: 0;
+}
+
+.recording-overlay-live {
+  color: var(--overlay-icon-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+  margin-left: var(--sp-1);
+}
+
+.recording-overlay-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background-color: var(--overlay-control-bg);
+  color: var(--overlay-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.recording-overlay-btn.danger {
+  background-color: var(--overlay-danger);
+  color: var(--overlay-text);
+}
+
+.meeting-notify-overlay {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-4);
+  border-radius: var(--radius-lg);
+  background-color: var(--overlay-bg);
+  border: 1px solid var(--overlay-border);
+  box-shadow: var(--overlay-shadow);
+  color: var(--overlay-text);
+  user-select: none;
+  box-sizing: border-box;
+}
+
+.meeting-notify-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background-color: var(--overlay-control-bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.meeting-notify-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--overlay-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meeting-notify-sub {
+  font-size: 12px;
+  color: var(--overlay-text-muted);
+}
+
+.meeting-notify-cta {
+  height: 32px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--radius-pill);
+  border: none;
+  background-color: var(--overlay-cta-bg);
+  color: var(--overlay-cta-text);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  cursor: pointer;
+}
+
+.meeting-notify-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background-color: transparent;
+  color: var(--overlay-icon-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.global-drag-overlay {
+  position: fixed;
+  inset: var(--sp-3);
+  z-index: 9999;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--accent);
+  background-color: var(--overlay-bg-translucent);
+  color: var(--overlay-text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  pointer-events: none;
+}
+
+.global-drag-overlay-sub {
+  font-size: 12px;
+  color: var(--overlay-text-muted);
 }

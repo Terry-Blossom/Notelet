@@ -275,37 +275,11 @@ const RecordingOverlay: React.FC = () => {
     <div
       data-tauri-drag-region
       onMouseDown={startWindowDragIfNotInteractive}
-      style={{
-        width: '100vw',
-        height: '100vh',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '8px',
-        padding: '0 12px',
-        borderRadius: '999px',
-        backgroundColor: '#18181B',
-        border: '1px solid rgba(255, 255, 255, 0.14)',
-        boxShadow: '0 8px 24px rgba(0, 0, 0, 0.32)',
-        color: '#FFFFFF',
-        fontSize: '12px',
-        fontWeight: 500,
-        userSelect: 'none',
-        cursor: 'grab',
-        boxSizing: 'border-box',
-      }}
+      className="recording-overlay-pill"
     >
       <div data-tauri-drag-region style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-        <GripVertical size={14} strokeWidth={1.75} style={{ color: '#71717A', flexShrink: 0 }} />
-        <span
-          style={{
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            backgroundColor: isPaused ? '#F59E0B' : '#EF4444',
-            flexShrink: 0,
-          }}
-        />
+        <GripVertical size={14} strokeWidth={1.75} className="recording-overlay-grip" />
+        <span className={`recording-overlay-dot ${isPaused ? 'paused' : ''}`} />
         <div
           data-tauri-drag-region
           style={{ display: 'flex', alignItems: 'center', gap: '4px', height: '20px' }}
@@ -317,37 +291,17 @@ const RecordingOverlay: React.FC = () => {
             return (
               <span
                 key={idx}
-                style={{
-                  width: '2px',
-                  height: `${h}px`,
-                  borderRadius: '2px',
-                  backgroundColor: isPaused ? '#A1A1AA' : '#F4F4F5',
-                  transition: 'height 80ms ease-out',
-                }}
+                className={`recording-overlay-wave-bar ${isPaused ? 'paused' : ''}`}
+                style={{ height: `${h}px` }}
               />
             );
           })}
         </div>
-        <span
-          data-tauri-drag-region
-          style={{ fontVariantNumeric: 'tabular-nums', color: '#E4E4E7', fontSize: '12px', marginLeft: '4px', flexShrink: 0 }}
-        >
+        <span data-tauri-drag-region className="recording-overlay-timer">
           {formatMs(status.elapsed_ms)}
         </span>
         {liveText && (
-          <span
-            data-tauri-drag-region
-            title={liveText}
-            style={{
-              color: '#A1A1AA',
-              fontSize: '11px',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              maxWidth: '180px',
-              marginLeft: '4px',
-            }}
-          >
+          <span data-tauri-drag-region title={liveText} className="recording-overlay-live">
             {liveText}
           </span>
         )}
@@ -358,22 +312,11 @@ const RecordingOverlay: React.FC = () => {
           type="button"
           aria-label={isPaused ? t('再開') : t('一時停止')}
           title={isPaused ? t('再開') : t('一時停止')}
+          className="recording-overlay-btn"
           onClick={async () => {
             if (!isTauriRuntime()) return;
             const st = isPaused ? await apiResumeRecording() : await apiPauseRecording();
             setStatus(st);
-          }}
-          style={{
-            width: '28px',
-            height: '28px',
-            borderRadius: '50%',
-            border: 'none',
-            backgroundColor: 'rgba(255, 255, 255, 0.12)',
-            color: '#FFFFFF',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            cursor: 'pointer',
           }}
         >
           {isPaused ? <Play size={12} strokeWidth={2} /> : <Pause size={12} strokeWidth={2} />}
@@ -382,26 +325,15 @@ const RecordingOverlay: React.FC = () => {
           type="button"
           aria-label={t('録音を停止')}
           title={t('録音を停止')}
+          className="recording-overlay-btn danger"
           onClick={async () => {
             if (isTauriRuntime()) {
               const { emit } = await import('@tauri-apps/api/event');
               await emit('overlay-stop-recording');
             }
           }}
-          style={{
-            width: '28px',
-            height: '28px',
-            borderRadius: '50%',
-            border: 'none',
-            backgroundColor: '#DC2626',
-            color: '#FFFFFF',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            cursor: 'pointer',
-          }}
         >
-          <Square size={11} strokeWidth={2.2} fill="#FFFFFF" />
+          <Square size={11} strokeWidth={2.2} fill="currentColor" />
         </button>
       </div>
     </div>
@@ -438,43 +370,17 @@ const MeetingNotifyOverlay: React.FC = () => {
     <div
       data-tauri-drag-region
       onMouseDown={startWindowDragIfNotInteractive}
-      style={{
-        width: '100vw',
-        height: '100vh',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '12px',
-        padding: '0 16px',
-        borderRadius: '16px',
-        backgroundColor: '#18181B',
-        border: '1px solid rgba(255, 255, 255, 0.14)',
-        boxShadow: '0 12px 28px rgba(0, 0, 0, 0.35)',
-        color: '#FFFFFF',
-        userSelect: 'none',
-        boxSizing: 'border-box',
-      }}
+      className="meeting-notify-overlay"
     >
       <div data-tauri-drag-region style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
-        <div
-          style={{
-            width: '32px',
-            height: '32px',
-            borderRadius: '8px',
-            backgroundColor: 'rgba(255, 255, 255, 0.1)',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-          }}
-        >
+        <div className="meeting-notify-icon">
           <Video size={16} strokeWidth={1.75} />
         </div>
         <div data-tauri-drag-region style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 }}>
-          <span style={{ fontSize: '12px', fontWeight: 600, color: '#FFFFFF', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          <span className="meeting-notify-title">
             {t('{0} を検出', [meetingTitle])}
           </span>
-          <span style={{ fontSize: '11px', color: '#A1A1AA' }}>
+          <span className="meeting-notify-sub">
             {t('Notelet で録音・文字起こし')}
           </span>
         </div>
@@ -483,26 +389,13 @@ const MeetingNotifyOverlay: React.FC = () => {
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
         <button
           type="button"
+          className="meeting-notify-cta"
           onClick={async () => {
             if (isTauriRuntime()) {
               const { emit } = await import('@tauri-apps/api/event');
               await emit('overlay-start-recording');
               await closeSelf();
             }
-          }}
-          style={{
-            height: '32px',
-            padding: '0 12px',
-            borderRadius: '999px',
-            border: 'none',
-            backgroundColor: '#FFFFFF',
-            color: '#18181B',
-            fontSize: '12px',
-            fontWeight: 600,
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '4px',
-            cursor: 'pointer',
           }}
         >
           <Mic size={12} strokeWidth={2} />
@@ -511,19 +404,8 @@ const MeetingNotifyOverlay: React.FC = () => {
         <button
           type="button"
           aria-label={t('閉じる')}
+          className="meeting-notify-close"
           onClick={() => void closeSelf()}
-          style={{
-            width: '24px',
-            height: '24px',
-            borderRadius: '50%',
-            border: 'none',
-            backgroundColor: 'transparent',
-            color: '#A1A1AA',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            cursor: 'pointer',
-          }}
         >
           <X size={14} strokeWidth={1.75} />
         </button>
@@ -1829,28 +1711,12 @@ const MainApp: React.FC = () => {
       }}
     >
       {globalDragOver && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: '12px',
-            zIndex: 9999,
-            borderRadius: '16px',
-            border: '2px dashed var(--accent)',
-            backgroundColor: 'rgba(24, 24, 27, 0.72)',
-            color: '#FFFFFF',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: '12px',
-            pointerEvents: 'none',
-          }}
-        >
+        <div className="global-drag-overlay">
           <Upload size={32} strokeWidth={1.75} />
           <strong style={{ fontSize: '16px' }}>
             {t('音声・動画ファイルをドロップして新規ノートを作成＆文字起こし')}
           </strong>
-          <span style={{ fontSize: '12px', color: '#E4E4E7' }}>
+          <span className="global-drag-overlay-sub">
             {t('対応形式: WAV / MP3 / M4A / MP4 / MOV / WebM / OGG / FLAC')}
           </span>
         </div>
@@ -2867,15 +2733,7 @@ const MainApp: React.FC = () => {
                                 </span>
                                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                   {m.before}
-                                  <mark
-                                    style={{
-                                      backgroundColor: '#FEF08A',
-                                      color: 'var(--text-primary)',
-                                      padding: '0 4px',
-                                      borderRadius: '4px',
-                                      fontWeight: 600,
-                                    }}
-                                  >
+                                  <mark className="search-highlight">
                                     {m.match}
                                   </mark>
                                   {m.after}

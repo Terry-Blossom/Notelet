@@ -5,15 +5,20 @@
   /* Palette — Neutral Ramp (OpenWhispr + Base inspired) */
   --bg-window: #f7f7f7;
   --bg-canvas: #ffffff;
+  --bg-elevated: #ffffff;
   --bg-subtle: #fafafa;
   --bg-muted: #f2f2f2;
   --bg-hover: rgba(17, 17, 17, 0.045);
   --bg-active: rgba(17, 17, 17, 0.08);
+  --bg-inverse: #111111;
+  --bg-inverse-hover: #2b2b2b;
+  --bg-inverse-subtle: rgba(255, 255, 255, 0.12);
+  --border-inverse: rgba(255, 255, 255, 0.22);
 
-  /* Text — Three Roles */
+  /* Text — Three Roles (WCAG AA/AAA compliant on all light surfaces) */
   --text-primary: #111111;
   --text-secondary: #545454;
-  --text-muted: #757575;
+  --text-muted: #636363;
   --text-inverse: #ffffff;
 
   /* Accent — Single Product Color (Deep Indigo-Teal) */
@@ -25,15 +30,44 @@
   /* Semantic — Desaturated & Functional */
   --danger: #c62828;
   --danger-bg: rgba(198, 40, 40, 0.08);
+  --danger-border: rgba(198, 40, 40, 0.28);
   --success: #0e7c47;
   --success-bg: rgba(14, 124, 71, 0.09);
   --warning: #9a5b00;
   --warning-bg: rgba(154, 91, 0, 0.09);
+  --warning-border: rgba(154, 91, 0, 0.28);
 
-  /* Hairline Borders */
+  /* Component Semantic Surfaces */
+  --chat-user-bg: #0f5c6e;
+  --chat-user-text: #ffffff;
+  --chat-user-border: transparent;
+  --highlight-bg: #fef08a;
+  --highlight-text: #111111;
+  --wave-active: #111111;
+  --wave-idle: #767676;
+  --backdrop: rgba(17, 17, 17, 0.36);
+
+  /* Floating Overlay HUD (Always-dark high-contrast surface) */
+  --overlay-bg: #181b20;
+  --overlay-bg-translucent: rgba(18, 20, 23, 0.78);
+  --overlay-text: #f1f5f9;
+  --overlay-text-muted: #cbd5e1;
+  --overlay-icon-muted: #94a3b8;
+  --overlay-border: rgba(255, 255, 255, 0.16);
+  --overlay-control-bg: rgba(255, 255, 255, 0.12);
+  --overlay-cta-bg: #f1f5f9;
+  --overlay-cta-text: #0f172a;
+  --overlay-danger: #dc2626;
+  --overlay-danger-dot: #ef4444;
+  --overlay-warning-dot: #fbbf24;
+  --overlay-wave-active: #f1f5f9;
+  --overlay-wave-paused: #94a3b8;
+  --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+
+  /* Hairline & Interactive Borders (--border-strong >= 3:1 on canvas) */
   --border-subtle: rgba(17, 17, 17, 0.08);
-  --border-default: rgba(17, 17, 17, 0.14);
-  --border-strong: rgba(17, 17, 17, 0.26);
+  --border-default: rgba(17, 17, 17, 0.16);
+  --border-strong: rgba(17, 17, 17, 0.46);
 
   /* Typography */
   --font-sans: "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -68,10 +102,15 @@
 :root[data-theme="dark"] {
   --bg-window: #121417;
   --bg-canvas: #181b20;
+  --bg-elevated: #1e2229;
   --bg-subtle: #1e2229;
   --bg-muted: #242933;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-active: rgba(255, 255, 255, 0.11);
+  --bg-inverse: #f1f5f9;
+  --bg-inverse-hover: #e2e8f0;
+  --bg-inverse-subtle: rgba(15, 23, 42, 0.08);
+  --border-inverse: rgba(15, 23, 42, 0.22);
 
   --text-primary: #f1f5f9;
   --text-secondary: #cbd5e1;
@@ -85,14 +124,25 @@
 
   --danger: #f87171;
   --danger-bg: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.36);
   --success: #34d399;
   --success-bg: rgba(52, 211, 153, 0.14);
   --warning: #fbbf24;
   --warning-bg: rgba(251, 191, 36, 0.14);
+  --warning-border: rgba(251, 191, 36, 0.36);
+
+  --chat-user-bg: rgba(56, 189, 248, 0.16);
+  --chat-user-text: #f1f5f9;
+  --chat-user-border: rgba(56, 189, 248, 0.36);
+  --highlight-bg: rgba(250, 204, 21, 0.28);
+  --highlight-text: #fef9c3;
+  --wave-active: #f1f5f9;
+  --wave-idle: #64748b;
+  --backdrop: rgba(0, 0, 0, 0.6);
 
   --border-subtle: rgba(255, 255, 255, 0.09);
-  --border-default: rgba(255, 255, 255, 0.16);
-  --border-strong: rgba(255, 255, 255, 0.28);
+  --border-default: rgba(255, 255, 255, 0.18);
+  --border-strong: rgba(255, 255, 255, 0.36);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.45);

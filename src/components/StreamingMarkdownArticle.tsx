@@ -308,7 +308,7 @@ export const StreamingMarkdownArticle: React.FC<StreamingMarkdownArticleProps> =
             borderRadius: '8px',
             backgroundColor: 'var(--bg-canvas)',
             border: '1px solid var(--border-subtle)',
-            color: 'var(--text-muted, #6b7280)',
+            color: 'var(--text-muted)',
             fontSize: '12px',
             lineHeight: 1.55,
             whiteSpace: 'pre-wrap',

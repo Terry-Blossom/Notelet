@@ -578,33 +578,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
           {activeHistoryItem ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div
-                style={{
-                  alignSelf: 'flex-end',
-                  maxWidth: '82%',
-                  padding: '12px 16px',
-                  borderRadius: '14px 14px 4px 14px',
-                  backgroundColor: '#111111',
-                  color: '#ffffff',
-                  fontSize: '13.5px',
-                  lineHeight: 1.5,
-                }}
-              >
+              <div className="chat-bubble-user">
                 {activeHistoryItem.question}
               </div>
-              <div
-                style={{
-                  alignSelf: 'flex-start',
-                  maxWidth: '92%',
-                  padding: '12px 16px',
-                  borderRadius: '14px 14px 14px 4px',
-                  border: '1px solid var(--border-subtle)',
-                  backgroundColor: 'var(--bg-subtle)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                }}
-              >
+              <div className="chat-bubble-assistant">
                 <StreamingMarkdownArticle
                   content={activeHistoryItem.answer}
                   isGenerating={false}
@@ -621,33 +598,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
               {turns.map((turn) => (
                 <div key={turn.id} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div
-                    style={{
-                      alignSelf: 'flex-end',
-                      maxWidth: '82%',
-                      padding: '12px 16px',
-                      borderRadius: '14px 14px 4px 14px',
-                      backgroundColor: '#111111',
-                      color: '#ffffff',
-                      fontSize: '13.5px',
-                      lineHeight: 1.5,
-                    }}
-                  >
+                  <div className="chat-bubble-user">
                     {turn.question}
                   </div>
-                  <div
-                    style={{
-                      alignSelf: 'flex-start',
-                      maxWidth: '92%',
-                      padding: '12px 16px',
-                      borderRadius: '14px 14px 14px 4px',
-                      border: '1px solid var(--border-subtle)',
-                      backgroundColor: 'var(--bg-subtle)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '8px',
-                    }}
-                  >
+                  <div className="chat-bubble-assistant">
                     {turn.pending ? (
                       <StreamingMarkdownArticle
                         content={streamingText}

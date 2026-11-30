@@ -306,15 +306,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                                 </span>
                                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                   {m.before}
-                                  <mark
-                                    style={{
-                                      backgroundColor: '#FEF08A',
-                                      color: 'var(--text-primary)',
-                                      padding: '0 4px',
-                                      borderRadius: '4px',
-                                      fontWeight: 600,
-                                    }}
-                                  >
+                                  <mark className="search-highlight">
                                     {m.match}
                                   </mark>
                                   {m.after}

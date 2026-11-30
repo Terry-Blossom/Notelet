@@ -100,7 +100,7 @@ export const RecordingView: React.FC<RecordingViewProps> = ({
               gap: '12px',
               backgroundColor: 'var(--warning-bg)',
               color: 'var(--warning)',
-              borderColor: 'rgba(154, 91, 0, 0.24)',
+              borderColor: 'var(--warning-border)',
             }}
           >
             <AlertTriangle size={16} strokeWidth={1.5} />
@@ -119,7 +119,7 @@ export const RecordingView: React.FC<RecordingViewProps> = ({
               gap: '8px',
               backgroundColor: 'var(--danger-bg)',
               color: 'var(--danger)',
-              borderColor: 'rgba(198, 40, 40, 0.25)',
+              borderColor: 'var(--danger-border)',
             }}
           >
             <div style={{ fontWeight: 600, fontSize: '14px' }}>{status.error_message}</div>
