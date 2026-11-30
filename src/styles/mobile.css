@@ -392,6 +392,15 @@ html.android-runtime .main-area {
   right: 12px;
 }
 
+.app-shell.mobile .note-toast {
+  bottom: calc(var(--mobile-tabbar-height, 56px) + var(--sp-3));
+}
+
+.app-shell.mobile .note-turn-actions {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+
 .app-shell.mobile .note-composer-box {
   width: calc(100vw - 24px);
   max-width: calc(100vw - 24px);

@@ -75,7 +75,7 @@ button:disabled {
 }
 
 .sidebar {
-  width: 212px;
+  width: var(--sidebar-width);
   flex-shrink: 0;
   background-color: var(--bg-window);
   display: flex;

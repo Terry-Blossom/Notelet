@@ -30,6 +30,7 @@ import {
   Trash2,
   Upload,
   UploadCloud,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -202,6 +203,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeTargetId, setMergeTargetId] = useState('');
   const [noteContextMenu, setNoteContextMenu] = useState<{ noteId: string; x: number; y: number } | null>(null);
+  const [metaDetailsOpen, setMetaDetailsOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [dictSuggestionsOpen, setDictSuggestionsOpen] = useState(false);
+  const [dictSuggestionsDismissed, setDictSuggestionsDismissed] = useState(false);
 
   useEffect(() => {
     if (!noteContextMenu) return;
@@ -255,6 +260,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     skipTitleBlurSaveRef.current = false;
     setTitleDraft(note.title);
     titleSnapshotRef.current = note.title;
+    setMetaDetailsOpen(false);
+    setExportMenuOpen(false);
+    setDictSuggestionsOpen(false);
+    setDictSuggestionsDismissed(false);
   }, [note.id, openNoteSeq]);
 
   useEffect(() => {
@@ -2389,78 +2398,25 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               </button>
             )}
 
-            {/* Calendar Event Linking Pill */}
-            <div className="note-meta-pill-wrap">
-              <button
-                type="button"
-                className="note-meta-pill"
-                style={{ padding: '0 12px' }}
-                title={t('カレンダー予定からタイトル・参加者を設定')}
-                aria-expanded={calendarMenuOpen}
-                onClick={async () => {
-                  const nextOpen = !calendarMenuOpen;
-                  setCalendarMenuOpen(nextOpen);
-                  if (nextOpen) {
-                    if (isTauriRuntime()) {
-                      try {
-                        const evs = await apiGetUpcomingCalendarEvents();
-                        setCalendarEvents(evs);
-                      } catch {
-                        setCalendarEvents([]);
-                      }
-                    } else {
-                      setCalendarEvents([]);
-                    }
-                  }
+            {/* Collapsible Secondary Metadata Toggle (Participants / Calendar / ASR Model) */}
+            <button
+              type="button"
+              className={`note-meta-pill ${metaDetailsOpen ? 'active' : ''}`}
+              aria-expanded={metaDetailsOpen}
+              aria-controls="note-meta-details-bar"
+              onClick={() => setMetaDetailsOpen((open) => !open)}
+            >
+              <span>{t('詳細')}</span>
+              <ChevronDown
+                size={13}
+                strokeWidth={1.75}
+                style={{
+                  transform: metaDetailsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transition: 'transform 150ms ease',
                 }}
-              >
-                <Calendar size={14} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
-                <span>{t('予定紐付け')}</span>
-              </button>
-
-              {calendarMenuOpen && (
-                <div
-                  className="note-popover"
-                  role="menu"
-                  aria-label={t('カレンダー予定を選択')}
-                >
-                  <div style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600, color: 'var(--ns-text-muted)' }}>
-                    {t('現在の会議・予定から自動セット')}
-                  </div>
-                  {calendarEvents.length === 0 ? (
-                    <div className="text-muted" style={{ padding: '8px', fontSize: '12px' }}>
-                      {t('表示できる予定はありません（連携設定から ICS URL を登録できます）')}
-                    </div>
-                  ) : (
-                    calendarEvents.map((ev) => (
-                      <button
-                        key={ev.id}
-                        type="button"
-                        className="note-sidebar-item"
-                        style={{ height: 'auto', padding: '8px', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}
-                        onClick={() => {
-                          setTitleDraft(ev.title);
-                          titleSnapshotRef.current = ev.title;
-                          onUpdateNote({
-                            ...note,
-                            title: ev.title,
-                            participants: Array.from(new Set([...note.participants, ...ev.participants])),
-                            updated_at: new Date().toISOString(),
-                          });
-                          setCalendarMenuOpen(false);
-                          notify(t('予定「{0}」を紐付けました', [ev.title]));
-                        }}
-                      >
-                        <strong style={{ fontSize: '12px', fontWeight: 600 }}>{ev.title}</strong>
-                        <span className="text-muted mono-num">
-                          {ev.start_time} - {ev.end_time} ・ {ev.provider}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
+                aria-hidden="true"
+              />
+            </button>
 
             {suggestedCategory && (
               <div className="category-suggest-pill" role="status">
@@ -2491,6 +2447,115 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               </div>
             )}
           </div>
+
+          {metaDetailsOpen && (
+            <div
+              id="note-meta-details-bar"
+              className="note-meta-details-bar"
+              aria-label={t('詳細メタデータ')}
+            >
+              {note.participants.length > 0 && (
+                <span className="note-meta-participants">
+                  <Users size={13} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t('参加者: {0}', [note.participants.join(', ')])}</span>
+                </span>
+              )}
+
+              {/* Calendar Event Linking Pill */}
+              <div className="note-meta-pill-wrap">
+                <button
+                  type="button"
+                  className="note-meta-pill"
+                  title={t('カレンダー予定からタイトル・参加者を設定')}
+                  aria-expanded={calendarMenuOpen}
+                  onClick={async () => {
+                    const nextOpen = !calendarMenuOpen;
+                    setCalendarMenuOpen(nextOpen);
+                    if (nextOpen) {
+                      if (isTauriRuntime()) {
+                        try {
+                          const evs = await apiGetUpcomingCalendarEvents();
+                          setCalendarEvents(evs);
+                        } catch {
+                          setCalendarEvents([]);
+                        }
+                      } else {
+                        setCalendarEvents([]);
+                      }
+                    }
+                  }}
+                >
+                  <Calendar size={14} strokeWidth={1.75} style={{ color: 'var(--text-secondary)' }} aria-hidden="true" />
+                  <span>{t('予定紐付け')}</span>
+                </button>
+
+                {calendarMenuOpen && (
+                  <div
+                    className="note-popover"
+                    role="menu"
+                    aria-label={t('カレンダー予定を選択')}
+                  >
+                    <div style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600, color: 'var(--ns-text-muted)' }}>
+                      {t('現在の会議・予定から自動セット')}
+                    </div>
+                    {calendarEvents.length === 0 ? (
+                      <div className="text-muted" style={{ padding: '8px', fontSize: '12px' }}>
+                        {t('表示できる予定はありません（連携設定から ICS URL を登録できます）')}
+                      </div>
+                    ) : (
+                      calendarEvents.map((ev) => (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          className="note-sidebar-item"
+                          style={{ height: 'auto', padding: '8px', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}
+                          onClick={() => {
+                            setTitleDraft(ev.title);
+                            titleSnapshotRef.current = ev.title;
+                            onUpdateNote({
+                              ...note,
+                              title: ev.title,
+                              participants: Array.from(new Set([...note.participants, ...ev.participants])),
+                              updated_at: new Date().toISOString(),
+                            });
+                            setCalendarMenuOpen(false);
+                            notify(t('予定「{0}」を紐付けました', [ev.title]));
+                          }}
+                        >
+                          <strong style={{ fontSize: '12px', fontWeight: 600 }}>{ev.title}</strong>
+                          <span className="text-muted mono-num">
+                            {ev.start_time} - {ev.end_time} ・ {ev.provider}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Active ASR Model Pill */}
+              <button
+                type="button"
+                className="note-meta-pill"
+                title={t('使用中の音声認識 (ASR) モデル（クリックで設定を開く）')}
+                onClick={onGoSettings}
+              >
+                <Mic size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {(() => {
+                    const id = note.asr_model_id || settings.active_asr_model_id;
+                    if (id === 'stepfun-stepaudio-3-asr-max') return 'StepAudio 3 Max';
+                    if (id === 'stepfun-stepaudio-2.5-asr') return 'StepAudio 2.5';
+                    if (id === 'google-cloud-stt') return 'Google Cloud STT';
+                    if (id === 'groq-whisper-large-v3-turbo') return 'Groq Whisper';
+                    if (id === 'openai-whisper-1') return 'OpenAI Whisper';
+                    if (id === 'deepgram-nova-2') return 'Deepgram Nova-2';
+                    return id || t('モデル未選択');
+                  })()}
+                </span>
+              </button>
+            </div>
+          )}
 
           {inNoteSearchOpen && (
             <div
@@ -2793,29 +2858,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 </div>
               )}
             </div>
-
-            {/* Active ASR Model Pill */}
-            <button
-              type="button"
-              className="note-meta-pill"
-              style={{ padding: '0 12px', fontSize: '12px', color: 'var(--ns-text-secondary)' }}
-              title={t('使用中の音声認識 (ASR) モデル（クリックで設定を開く）')}
-              onClick={onGoSettings}
-            >
-              <Mic size={13} strokeWidth={1.75} aria-hidden="true" />
-              <span>
-                {(() => {
-                  const id = note.asr_model_id || settings.active_asr_model_id;
-                  if (id === 'stepfun-stepaudio-3-asr-max') return 'StepAudio 3 Max';
-                  if (id === 'stepfun-stepaudio-2.5-asr') return 'StepAudio 2.5';
-                  if (id === 'google-cloud-stt') return 'Google Cloud STT';
-                  if (id === 'groq-whisper-large-v3-turbo') return 'Groq Whisper';
-                  if (id === 'openai-whisper-1') return 'OpenAI Whisper';
-                  if (id === 'deepgram-nova-2') return 'Deepgram Nova-2';
-                  return id || t('モデル未選択');
-                })()}
-              </span>
-            </button>
           </div>
         </div>
 
@@ -2842,17 +2884,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         )}
 
         {toast && (
-          <div
-            style={{
-              marginTop: '10px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              fontSize: '14px',
-              color: 'var(--ns-text-secondary)',
-            }}
-          >
-            <Check size={14} strokeWidth={1.75} />
+          <div className="note-toast" role="status" aria-live="polite">
+            <Check size={14} strokeWidth={2} aria-hidden="true" />
             <span>{toast}</span>
           </div>
         )}
@@ -2974,50 +3007,116 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             {activeTab === 'transcript' && (
               <div aria-live="polite" aria-relevant="additions" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 {(isRecording || displayedSegments.length > 0) && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      {isRecording && (
-                        <span className="status-chip accent">
-                          {t('暫定ライブ文字起こし（録音停止後に確定・整形）')}
-                        </span>
-                      )}
-                      {dictionaryCandidates.length > 0 && (
-                        <div className="row-center row-wrap">
-                          <span className="text-muted">{t('辞書候補:')}</span>
-                          {dictionaryCandidates.map((term) => (
+                  <>
+                    <div className="note-transcript-toolbar">
+                      <div className="row-center row-wrap">
+                        {isRecording && (
+                          <span className="status-chip accent">
+                            {t('暫定ライブ文字起こし（録音停止後に確定・整形）')}
+                          </span>
+                        )}
+                        {dictionaryCandidates.length > 0 && !dictSuggestionsDismissed && (
+                          <div className="row-center">
                             <button
-                              key={term}
                               type="button"
-                              className="chip-filter btn-sm"
-                              title={t('「{0}」を辞書に追加', [term])}
-                              onClick={async () => {
-                                await onAddDictionaryTerm(term);
-                                setDismissedCandidates((prev) => ({ ...prev, [term]: true }));
-                                notify(t('「{0}」を辞書に追加しました', [term]));
+                              className={`chip-filter btn-sm ${dictSuggestionsOpen ? 'active' : ''}`}
+                              aria-expanded={dictSuggestionsOpen}
+                              onClick={() => setDictSuggestionsOpen((open) => !open)}
+                            >
+                              <span>{t('辞書候補 ({0})', [dictionaryCandidates.length])}</span>
+                              <ChevronDown
+                                size={12}
+                                strokeWidth={1.75}
+                                style={{
+                                  transform: dictSuggestionsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                                  transition: 'transform 150ms ease',
+                                }}
+                                aria-hidden="true"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon"
+                              aria-label={t('辞書候補を閉じる')}
+                              title={t('辞書候補を閉じる')}
+                              onClick={() => {
+                                setDictSuggestionsDismissed(true);
+                                setDictSuggestionsOpen(false);
                               }}
                             >
-                              + {term}
+                              <X size={13} strokeWidth={1.75} />
                             </button>
-                          ))}
+                          </div>
+                        )}
+                      </div>
+                      {displayedSegments.length > 0 && (
+                        <div className="note-export-wrap">
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            aria-expanded={exportMenuOpen}
+                            aria-haspopup="menu"
+                            aria-label={t('文字起こしをエクスポート')}
+                            onClick={() => setExportMenuOpen((open) => !open)}
+                          >
+                            <Download size={13} strokeWidth={1.75} aria-hidden="true" />
+                            <span>{t('エクスポート')}</span>
+                            <ChevronDown size={12} strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                          {exportMenuOpen && (
+                            <div
+                              className="note-popover right compact"
+                              role="menu"
+                              aria-label={t('文字起こしをエクスポート')}
+                            >
+                              {(
+                                [
+                                  { fmt: 'srt', label: t('SRT 字幕 (.srt)') },
+                                  { fmt: 'vtt', label: t('WebVTT 字幕 (.vtt)') },
+                                  { fmt: 'txt', label: t('テキスト (.txt)') },
+                                  { fmt: 'md', label: t('Markdown (.md)') },
+                                ] as const
+                              ).map(({ fmt, label }) => (
+                                <button
+                                  key={fmt}
+                                  type="button"
+                                  role="menuitem"
+                                  className="note-sidebar-item"
+                                  onClick={() => {
+                                    exportTranscriptAs(fmt);
+                                    setExportMenuOpen(false);
+                                  }}
+                                >
+                                  <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+                                  <span>{label}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
-                    {displayedSegments.length > 0 && (
-                      <div className="row-center">
-                        <Download size={13} strokeWidth={1.75} className="text-muted" />
-                        {(['srt', 'vtt', 'txt', 'md'] as const).map((fmt) => (
+                    {dictSuggestionsOpen && dictionaryCandidates.length > 0 && !dictSuggestionsDismissed && (
+                      <div className="note-dict-candidates-panel" role="region" aria-label={t('辞書候補:')}>
+                        <span className="text-muted">{t('辞書候補:')}</span>
+                        {dictionaryCandidates.map((term) => (
                           <button
-                            key={fmt}
+                            key={term}
                             type="button"
-                            className="chip-filter btn-sm mono-num"
-                            onClick={() => exportTranscriptAs(fmt)}
+                            className="chip-filter btn-sm"
+                            title={t('「{0}」を辞書に追加', [term])}
+                            onClick={async () => {
+                              await onAddDictionaryTerm(term);
+                              setDismissedCandidates((prev) => ({ ...prev, [term]: true }));
+                              notify(t('「{0}」を辞書に追加しました', [term]));
+                            }}
                           >
-                            .{fmt}
+                            + {term}
                           </button>
                         ))}
                       </div>
                     )}
-                  </div>
+                  </>
                 )}
 
                 {displayedSegments.length === 0 ? (
@@ -3122,18 +3221,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             const showSummarizeBtn = !note.summary.trim() && hasTranscript;
             if (!showSummarizeBtn && chatPopupOpen) return null;
             return (
-              <div
-                style={{
-                  width: '100%',
-                  maxWidth: '840px',
-                  display: 'flex',
-                  justifyContent: showSummarizeBtn ? 'space-between' : 'flex-end',
-                  alignItems: 'center',
-                  marginBottom: '8px',
-                  gap: '8px',
-                  flexWrap: 'wrap',
-                }}
-              >
+              <div className={`note-summary-prompt-bar ${showSummarizeBtn ? 'has-action' : ''}`}>
                 {showSummarizeBtn && (
                   <div className="note-summary-popup-row" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <select
