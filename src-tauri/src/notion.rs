@@ -1,4 +1,6 @@
-use crate::models::{AppSettings, Note, NotionSyncState, TranscriptSegment};
+use crate::models::{
+    AppSettings, Note, NotionSyncState, PopupChatMessage, PopupChatSession, TranscriptSegment,
+};
 use crate::secrets;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
@@ -7,6 +9,36 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 const NOTION_VERSION: &str = "2022-06-28";
+const DEFAULT_NOTION_API_BASE: &str = "https://api.notion.com/v1";
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchedNotionPage {
+    pub title: String,
+    pub summary: String,
+    pub manual_notes: String,
+    pub segments: Vec<TranscriptSegment>,
+    pub chat_sessions: Vec<PopupChatSession>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PulledNotionNote {
+    pub note: Note,
+    pub space_name: String,
+    pub blocks_loaded: bool,
+    pub chat_sessions: Vec<PopupChatSession>,
+}
+
+fn build_http_client(base_url: &str) -> reqwest::Client {
+    if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+        reqwest::Client::new()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotionTarget {
@@ -210,11 +242,23 @@ pub async fn ensure_database_schema(database_id: &str) -> Result<(), String> {
         Some(t) => t,
         None => return Ok(()),
     };
-    let client = reqwest::Client::new();
-    let db_url = format!("https://api.notion.com/v1/databases/{database_id}");
+    let client = build_http_client(DEFAULT_NOTION_API_BASE);
+    ensure_database_schema_with_base_url(&client, DEFAULT_NOTION_API_BASE, &token, database_id).await
+}
+
+async fn ensure_database_schema_with_base_url(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    database_id: &str,
+) -> Result<(), String> {
+    if database_id.trim().is_empty() {
+        return Ok(());
+    }
+    let db_url = format!("{base_url}/databases/{database_id}");
     let resp = client
         .get(&db_url)
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .header("Notion-Version", NOTION_VERSION)
         .send()
         .await
@@ -243,7 +287,7 @@ pub async fn ensure_database_schema(database_id: &str) -> Result<(), String> {
     if !patch_props.is_empty() {
         let _ = client
             .patch(&db_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("Notion-Version", NOTION_VERSION)
             .json(&json!({ "properties": patch_props }))
             .send()
@@ -252,7 +296,38 @@ pub async fn ensure_database_schema(database_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn build_children_blocks(note: &Note, folder_name: &str) -> Vec<Value> {
+fn push_chat_message_blocks(blocks: &mut Vec<Value>, msg: &PopupChatMessage) {
+    let role_label = if msg.role == "user" { "ユーザー" } else { "AI" };
+    let ts = msg.created_at.trim();
+    let prefix = if ts.is_empty() {
+        format!("[{role_label}] ")
+    } else {
+        format!("[{role_label}] ({ts}) ")
+    };
+    let text = msg.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let prefix_chars = prefix.chars().count();
+    let first_budget = 1900usize.saturating_sub(prefix_chars).max(200);
+    let mut chars = text.chars();
+    let first_part: String = chars.by_ref().take(first_budget).collect();
+    blocks.push(json!({
+        "object": "block",
+        "type": "paragraph",
+        "paragraph": { "rich_text": [{ "type": "text", "text": { "content": format!("{prefix}{first_part}") } }] }
+    }));
+    let rest: String = chars.collect();
+    if !rest.is_empty() {
+        push_paragraph_chunks(blocks, &rest);
+    }
+}
+
+fn build_children_blocks(
+    note: &Note,
+    folder_name: &str,
+    chat_sessions: &[PopupChatSession],
+) -> Vec<Value> {
     let mut blocks = Vec::new();
 
     // 0. スペース情報
@@ -310,15 +385,63 @@ fn build_children_blocks(note: &Note, folder_name: &str) -> Vec<Value> {
             push_paragraph_chunks(&mut blocks, &line);
         }
     }
+
+    // 4. チャット履歴（ノートに紐づく AI チャットセッション）
+    let mut non_empty_sessions: Vec<&PopupChatSession> = chat_sessions
+        .iter()
+        .filter(|s| !s.messages.is_empty())
+        .collect();
+    if !non_empty_sessions.is_empty() {
+        non_empty_sessions.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
+        blocks.push(json!({
+            "object": "block",
+            "type": "heading_2",
+            "heading_2": { "rich_text": [{ "type": "text", "text": { "content": "チャット履歴" } }] }
+        }));
+        for session in non_empty_sessions {
+            let heading_title = if session.title.trim().is_empty() {
+                "チャット"
+            } else {
+                session.title.trim()
+            };
+            let title_truncated: String = heading_title.chars().take(1800).collect();
+            blocks.push(json!({
+                "object": "block",
+                "type": "heading_3",
+                "heading_3": { "rich_text": [{ "type": "text", "text": { "content": title_truncated } }] }
+            }));
+            blocks.push(json!({
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [{
+                        "type": "text",
+                        "text": {
+                            "content": format!("セッションID: {} | 更新: {}", session.id, session.updated_at)
+                        }
+                    }]
+                }
+            }));
+            for msg in &session.messages {
+                push_chat_message_blocks(&mut blocks, msg);
+            }
+        }
+    }
+
     blocks
 }
 
-async fn resolve_db_title_prop(client: &reqwest::Client, token: &str, settings: &AppSettings) -> String {
+async fn resolve_db_title_prop(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    settings: &AppSettings,
+) -> String {
     let mut resolved = settings.notion_mapping.title_prop.clone();
     if settings.notion_target_type != "database" {
         return resolved;
     }
-    let db_url = format!("https://api.notion.com/v1/databases/{}", settings.notion_target_id);
+    let db_url = format!("{base_url}/databases/{}", settings.notion_target_id);
     if let Ok(db_resp) = client
         .get(&db_url)
         .bearer_auth(token)
@@ -340,31 +463,100 @@ async fn resolve_db_title_prop(client: &reqwest::Client, token: &str, settings: 
     resolved
 }
 
+async fn delete_all_child_blocks(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    page_id: &str,
+) {
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let blocks_url = if let Some(ref c) = cursor {
+            format!("{base_url}/blocks/{page_id}/children?page_size=100&start_cursor={c}")
+        } else {
+            format!("{base_url}/blocks/{page_id}/children?page_size=100")
+        };
+        let Ok(list_resp) = client
+            .get(&blocks_url)
+            .bearer_auth(token)
+            .header("Notion-Version", NOTION_VERSION)
+            .send()
+            .await
+        else {
+            break;
+        };
+        let Ok(list_json) = list_resp.json::<Value>().await else {
+            break;
+        };
+        if let Some(results) = list_json["results"].as_array() {
+            for b in results {
+                if let Some(bid) = b["id"].as_str() {
+                    let del_url = format!("{base_url}/blocks/{bid}");
+                    let _ = client
+                        .delete(&del_url)
+                        .bearer_auth(token)
+                        .header("Notion-Version", NOTION_VERSION)
+                        .send()
+                        .await;
+                }
+            }
+        }
+        if list_json["has_more"].as_bool() == Some(true) {
+            cursor = list_json["next_cursor"].as_str().map(|s| s.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
 pub async fn save_note_to_notion(
     note: &Note,
     folder_name: &str,
+    chat_sessions: &[PopupChatSession],
     settings: &AppSettings,
 ) -> Result<(String, String, String), String> {
     let token = secrets::get_secret("notion_access_token")?
         .ok_or_else(|| "Notion が未接続です。設定＞Notion連携から接続してください。".to_string())?;
+    save_note_to_notion_with_base_url(
+        DEFAULT_NOTION_API_BASE,
+        &token,
+        note,
+        folder_name,
+        chat_sessions,
+        settings,
+    )
+    .await
+}
+
+pub(crate) async fn save_note_to_notion_with_base_url(
+    base_url: &str,
+    token: &str,
+    note: &Note,
+    folder_name: &str,
+    chat_sessions: &[PopupChatSession],
+    settings: &AppSettings,
+) -> Result<(String, String, String), String> {
     if settings.notion_target_id.trim().is_empty() {
         return Err("Notion の保存先ページまたはデータベースが未選択です。".to_string());
     }
 
-    let client = reqwest::Client::new();
+    let client = build_http_client(base_url);
     let title_text = if note.title.trim().is_empty() {
         "無題のノート"
     } else {
         note.title.trim()
     };
-    let title_prop_name = resolve_db_title_prop(&client, &token, settings).await;
+    let title_prop_name = resolve_db_title_prop(&client, base_url, token, settings).await;
 
-    // 既に notion_page_id がある場合は重複作成を防ぎ、既存ページのタイトルと3種ブロック（要約・メモ・文字起こし）を更新する
+    // 既に notion_page_id がある場合は重複作成を防ぎ、既存ページのタイトルと全セクション（要約・メモ・文字起こし・チャット履歴）を更新する
     if let Some(ref existing_page_id) = note.notion_sync.page_id {
-        let page_url = format!("https://api.notion.com/v1/pages/{existing_page_id}");
+        let page_url = format!("{base_url}/pages/{existing_page_id}");
         let resp = client
             .patch(&page_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("Notion-Version", NOTION_VERSION)
             .json(&json!({
                 "properties": {
@@ -381,35 +573,28 @@ pub async fn save_note_to_notion(
             let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
             let url = v["url"].as_str().unwrap_or("").to_string();
 
-            let blocks_url = format!("https://api.notion.com/v1/blocks/{existing_page_id}/children?page_size=100");
-            if let Ok(list_resp) = client
-                .get(&blocks_url)
-                .bearer_auth(&token)
-                .header("Notion-Version", NOTION_VERSION)
-                .send()
-                .await
-            {
-                if let Ok(list_json) = list_resp.json::<Value>().await {
-                    if let Some(results) = list_json["results"].as_array() {
-                        for b in results {
-                            if let Some(bid) = b["id"].as_str() {
-                                let del_url = format!("https://api.notion.com/v1/blocks/{bid}");
-                                let _ = client
-                                    .delete(&del_url)
-                                    .bearer_auth(&token)
-                                    .header("Notion-Version", NOTION_VERSION)
-                                    .send()
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
+            delete_all_child_blocks(&client, base_url, token, existing_page_id).await;
 
-            let all_blocks = build_children_blocks(note, folder_name);
-            let total_pages = write_blocks_with_portal(&client, &token, existing_page_id, title_text, note, folder_name, &all_blocks).await?;
+            let all_blocks = build_children_blocks(note, folder_name, chat_sessions);
+            let total_pages = write_blocks_with_portal(
+                &client,
+                base_url,
+                token,
+                existing_page_id,
+                title_text,
+                note,
+                folder_name,
+                &all_blocks,
+            )
+            .await?;
             if settings.notion_target_type == "database" {
-                let _ = ensure_database_schema(&settings.notion_target_id).await;
+                let _ = ensure_database_schema_with_base_url(
+                    &client,
+                    base_url,
+                    token,
+                    &settings.notion_target_id,
+                )
+                .await;
                 let space_label = if folder_name.trim().is_empty() { "一般" } else { folder_name.trim() };
                 let mut patch_props = json!({
                     &title_prop_name: { "title": [{ "text": { "content": title_text } }] },
@@ -420,8 +605,8 @@ pub async fn save_note_to_notion(
                     patch_props["日付"] = json!({ "date": { "start": note.created_at } });
                 }
                 let _ = client
-                    .patch(format!("https://api.notion.com/v1/pages/{existing_page_id}"))
-                    .bearer_auth(&token)
+                    .patch(format!("{base_url}/pages/{existing_page_id}"))
+                    .bearer_auth(token)
                     .header("Notion-Version", NOTION_VERSION)
                     .json(&json!({ "properties": patch_props }))
                     .send()
@@ -433,7 +618,13 @@ pub async fn save_note_to_notion(
     }
 
     if settings.notion_target_type == "database" {
-        let _ = ensure_database_schema(&settings.notion_target_id).await;
+        let _ = ensure_database_schema_with_base_url(
+            &client,
+            base_url,
+            token,
+            &settings.notion_target_id,
+        )
+        .await;
     }
 
     let parent = if settings.notion_target_type == "database" {
@@ -442,7 +633,7 @@ pub async fn save_note_to_notion(
         json!({ "page_id": settings.notion_target_id })
     };
 
-    let all_blocks = build_children_blocks(note, folder_name);
+    let all_blocks = build_children_blocks(note, folder_name, chat_sessions);
     let total_pages = if all_blocks.len() <= 100 {
         1usize
     } else {
@@ -486,9 +677,10 @@ pub async fn save_note_to_notion(
         "children": initial_children
     });
 
+    let pages_url = format!("{base_url}/pages");
     let mut resp = client
-        .post("https://api.notion.com/v1/pages")
-        .bearer_auth(&token)
+        .post(&pages_url)
+        .bearer_auth(token)
         .header("Notion-Version", NOTION_VERSION)
         .json(&payload)
         .send()
@@ -497,7 +689,7 @@ pub async fn save_note_to_notion(
 
     // DB側のプロパティ名が一致しない(400)場合は、DBスキーマから実際のtitleプロパティ名を取得して再試行
     if resp.status() == reqwest::StatusCode::BAD_REQUEST && settings.notion_target_type == "database" {
-        let resolved_title_prop = resolve_db_title_prop(&client, &token, settings).await;
+        let resolved_title_prop = resolve_db_title_prop(&client, base_url, token, settings).await;
         let mut fallback_props = json!({
             resolved_title_prop: {
                 "title": [{ "text": { "content": title_text } }]
@@ -514,8 +706,8 @@ pub async fn save_note_to_notion(
             "children": initial_children
         });
         resp = client
-            .post("https://api.notion.com/v1/pages")
-            .bearer_auth(&token)
+            .post(&pages_url)
+            .bearer_auth(token)
             .header("Notion-Version", NOTION_VERSION)
             .json(&fallback_payload)
             .send()
@@ -534,7 +726,17 @@ pub async fn save_note_to_notion(
     let url = v["url"].as_str().unwrap_or("").to_string();
 
     if total_pages > 1 && !page_id.is_empty() {
-        let _ = write_blocks_with_portal(&client, &token, &page_id, title_text, note, folder_name, &all_blocks).await?;
+        let _ = write_blocks_with_portal(
+            &client,
+            base_url,
+            token,
+            &page_id,
+            title_text,
+            note,
+            folder_name,
+            &all_blocks,
+        )
+        .await?;
     }
 
     Ok((page_id, url, Utc::now().to_rfc3339()))
@@ -542,11 +744,12 @@ pub async fn save_note_to_notion(
 
 async fn append_blocks_chunked(
     client: &reqwest::Client,
+    base_url: &str,
     token: &str,
     page_id: &str,
     blocks: &[Value],
 ) -> Result<(), String> {
-    let url = format!("https://api.notion.com/v1/blocks/{page_id}/children");
+    let url = format!("{base_url}/blocks/{page_id}/children");
     for chunk in blocks.chunks(100) {
         let resp = client
             .patch(&url)
@@ -565,8 +768,10 @@ async fn append_blocks_chunked(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_blocks_with_portal(
     client: &reqwest::Client,
+    base_url: &str,
     token: &str,
     portal_page_id: &str,
     title: &str,
@@ -575,7 +780,7 @@ async fn write_blocks_with_portal(
     all_blocks: &[Value],
 ) -> Result<usize, String> {
     if all_blocks.len() <= 100 {
-        append_blocks_chunked(client, token, portal_page_id, all_blocks).await?;
+        append_blocks_chunked(client, base_url, token, portal_page_id, all_blocks).await?;
         return Ok(1);
     }
 
@@ -616,8 +821,9 @@ async fn write_blocks_with_portal(
         "heading_2": { "rich_text": [{ "type": "text", "text": { "content": "分割ページ一覧" } }] }
     }));
 
-    append_blocks_chunked(client, token, portal_page_id, &portal_blocks).await?;
+    append_blocks_chunked(client, base_url, token, portal_page_id, &portal_blocks).await?;
 
+    let pages_url = format!("{base_url}/pages");
     for (idx, part_blocks) in parts.iter().enumerate() {
         let part_title = format!("Part {}/{total_pages} — {title}", idx + 1);
         let child_payload = json!({
@@ -630,7 +836,7 @@ async fn write_blocks_with_portal(
             "children": part_blocks
         });
         let _ = client
-            .post("https://api.notion.com/v1/pages")
+            .post(&pages_url)
             .bearer_auth(token)
             .header("Notion-Version", NOTION_VERSION)
             .json(&child_payload)
@@ -690,21 +896,56 @@ where
     }
 }
 
-fn parse_blocks_into_note_parts(
-    blocks: &[Value],
-    space_name: &mut String,
-    summary: &mut String,
-    manual_notes: &mut String,
-    segments: &mut Vec<TranscriptSegment>,
-    child_page_ids: &mut Vec<String>,
-) {
-    let mut section = "";
+struct ParsedBlocksState {
+    section: &'static str,
+    space_name: String,
+    summary: String,
+    manual_notes: String,
+    segments: Vec<TranscriptSegment>,
+    chat_sessions: Vec<PopupChatSession>,
+    child_page_ids: Vec<String>,
+}
+
+impl Default for ParsedBlocksState {
+    fn default() -> Self {
+        Self {
+            section: "",
+            space_name: "一般".to_string(),
+            summary: String::new(),
+            manual_notes: String::new(),
+            segments: Vec::new(),
+            chat_sessions: Vec::new(),
+            child_page_ids: Vec::new(),
+        }
+    }
+}
+
+fn parse_chat_message_line(trimmed: &str) -> Option<(&'static str, String, String)> {
+    let (role, rest) = if let Some(r) = trimmed.strip_prefix("[ユーザー]") {
+        ("user", r.trim_start())
+    } else {
+        let r = trimmed.strip_prefix("[AI]")?;
+        ("assistant", r.trim_start())
+    };
+    if let Some(after_open) = rest.strip_prefix('(') {
+        if let Some(close_idx) = after_open.find(')') {
+            let ts = after_open[..close_idx].trim().to_string();
+            let text = after_open[close_idx + 1..].trim_start().to_string();
+            return Some((role, ts, text));
+        }
+    }
+    Some((role, String::new(), rest.to_string()))
+}
+
+fn parse_blocks_into_note_parts(blocks: &[Value], state: &mut ParsedBlocksState, collect_children: bool) {
     for b in blocks {
         let btype = b["type"].as_str().unwrap_or("");
         if btype == "child_page" {
-            if let Some(cid) = b["id"].as_str() {
-                if !cid.is_empty() {
-                    child_page_ids.push(cid.to_string());
+            if collect_children {
+                if let Some(cid) = b["id"].as_str() {
+                    if !cid.is_empty() {
+                        state.child_page_ids.push(cid.to_string());
+                    }
                 }
             }
             continue;
@@ -712,12 +953,30 @@ fn parse_blocks_into_note_parts(
         if btype == "heading_2" {
             let h = extract_rich_text(b["heading_2"]["rich_text"].as_array());
             if h.contains("要約") {
-                section = "summary";
+                state.section = "summary";
             } else if h.contains("メモ") {
-                section = "memo";
+                state.section = "memo";
             } else if h.contains("文字起こし") {
-                section = "transcript";
+                state.section = "transcript";
+            } else if h.contains("チャット") {
+                state.section = "chat";
             }
+            continue;
+        }
+        if btype == "heading_3" && state.section == "chat" {
+            let h = extract_rich_text(b["heading_3"]["rich_text"].as_array());
+            let title = if h.trim().is_empty() {
+                "チャット".to_string()
+            } else {
+                h.trim().to_string()
+            };
+            state.chat_sessions.push(PopupChatSession {
+                id: format!("notion-chat-{}", state.chat_sessions.len() + 1),
+                scope_key: String::new(),
+                title,
+                updated_at: String::new(),
+                messages: Vec::new(),
+            });
             continue;
         }
         if btype == "paragraph" {
@@ -729,22 +988,22 @@ fn parse_blocks_into_note_parts(
             if let Some(sp) = trimmed.strip_prefix("スペース:") {
                 let sp_trim = sp.trim();
                 if !sp_trim.is_empty() {
-                    *space_name = sp_trim.to_string();
+                    state.space_name = sp_trim.to_string();
                 }
                 continue;
             }
-            match section {
+            match state.section {
                 "summary" if trimmed != "（要約なし）" => {
-                    if !summary.is_empty() {
-                        summary.push('\n');
+                    if !state.summary.is_empty() {
+                        state.summary.push('\n');
                     }
-                    summary.push_str(trimmed);
+                    state.summary.push_str(trimmed);
                 }
                 "memo" if trimmed != "（メモなし）" && trimmed != "（手入力メモなし）" => {
-                    if !manual_notes.is_empty() {
-                        manual_notes.push_str("<br>");
+                    if !state.manual_notes.is_empty() {
+                        state.manual_notes.push_str("<br>");
                     }
-                    manual_notes.push_str(trimmed);
+                    state.manual_notes.push_str(trimmed);
                 }
                 "transcript" if trimmed != "（文字起こしなし）" => {
                     let body = if let Some(rest) = trimmed.strip_prefix('[') {
@@ -757,13 +1016,82 @@ fn parse_blocks_into_note_parts(
                         trimmed
                     };
                     if !body.is_empty() {
-                        segments.push(TranscriptSegment {
+                        state.segments.push(TranscriptSegment {
                             id: Uuid::new_v4().to_string(),
-                            start_ms: (segments.len() as u64) * 5000,
-                            end_ms: ((segments.len() as u64) + 1) * 5000,
+                            start_ms: (state.segments.len() as u64) * 5000,
+                            end_ms: ((state.segments.len() as u64) + 1) * 5000,
                             speaker: String::new(),
                             text: body.to_string(),
                         });
+                    }
+                }
+                "chat" if trimmed != "（チャット履歴なし）" => {
+                    if let Some(meta) = trimmed.strip_prefix("セッションID:") {
+                        if state.chat_sessions.is_empty() {
+                            state.chat_sessions.push(PopupChatSession {
+                                id: Uuid::new_v4().to_string(),
+                                scope_key: String::new(),
+                                title: "チャット".to_string(),
+                                updated_at: String::new(),
+                                messages: Vec::new(),
+                            });
+                        }
+                        if let Some(current) = state.chat_sessions.last_mut() {
+                            if let Some((id_part, upd_part)) = meta.split_once("| 更新:") {
+                                let id_trimmed = id_part.trim();
+                                if !id_trimmed.is_empty() {
+                                    current.id = id_trimmed.to_string();
+                                }
+                                let upd_trimmed = upd_part.trim();
+                                if !upd_trimmed.is_empty() {
+                                    current.updated_at = upd_trimmed.to_string();
+                                }
+                            } else {
+                                let id_trimmed = meta.trim();
+                                if !id_trimmed.is_empty() {
+                                    current.id = id_trimmed.to_string();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((role, ts, msg_text)) = parse_chat_message_line(trimmed) {
+                        if state.chat_sessions.is_empty() {
+                            state.chat_sessions.push(PopupChatSession {
+                                id: format!("notion-chat-{}", state.chat_sessions.len() + 1),
+                                scope_key: String::new(),
+                                title: msg_text.chars().take(28).collect(),
+                                updated_at: ts.clone(),
+                                messages: Vec::new(),
+                            });
+                        }
+                        if let Some(current) = state.chat_sessions.last_mut() {
+                            let created_at = if !ts.is_empty() {
+                                ts
+                            } else if !current.updated_at.is_empty() {
+                                current.updated_at.clone()
+                            } else {
+                                Utc::now().to_rfc3339()
+                            };
+                            if current.updated_at.is_empty() {
+                                current.updated_at = created_at.clone();
+                            }
+                            current.messages.push(PopupChatMessage {
+                                role: role.to_string(),
+                                text: msg_text,
+                                citations: Vec::new(),
+                                actions: Vec::new(),
+                                thinking: None,
+                                created_at,
+                            });
+                        }
+                    } else if let Some(current) = state.chat_sessions.last_mut() {
+                        if let Some(last_msg) = current.messages.last_mut() {
+                            if !last_msg.text.is_empty() {
+                                last_msg.text.push('\n');
+                            }
+                            last_msg.text.push_str(trimmed);
+                        }
                     }
                 }
                 _ => {}
@@ -772,81 +1100,86 @@ fn parse_blocks_into_note_parts(
     }
 }
 
-async fn fetch_page_blocks_parsed(
+async fn fetch_block_children_all(
     client: &reqwest::Client,
+    base_url: &str,
     token: &str,
-    page_id: &str,
-) -> (String, String, String, Vec<TranscriptSegment>) {
-    let mut space_name = "一般".to_string();
-    let mut summary = String::new();
-    let mut manual_notes = String::new();
-    let mut segments = Vec::new();
-    let mut child_page_ids = Vec::new();
-
-    let blocks_url = format!("https://api.notion.com/v1/blocks/{page_id}/children?page_size=100");
-    if let Ok(b_resp) = notion_send_with_retry(|| {
-        client
-            .get(&blocks_url)
-            .bearer_auth(token)
-            .header("Notion-Version", NOTION_VERSION)
-    })
-    .await
-    {
-        if let Ok(b_json) = b_resp.json::<Value>().await {
-            if let Some(blocks) = b_json["results"].as_array() {
-                parse_blocks_into_note_parts(
-                    blocks,
-                    &mut space_name,
-                    &mut summary,
-                    &mut manual_notes,
-                    &mut segments,
-                    &mut child_page_ids,
-                );
-            }
-        }
-    }
-
-    // If this page is a portal with Part X/Y child pages, fetch their blocks too
-    for cid in child_page_ids {
-        let child_url = format!("https://api.notion.com/v1/blocks/{cid}/children?page_size=100");
-        if let Ok(c_resp) = notion_send_with_retry(|| {
+    block_id: &str,
+) -> Vec<Value> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let blocks_url = if let Some(ref c) = cursor {
+            format!("{base_url}/blocks/{block_id}/children?page_size=100&start_cursor={c}")
+        } else {
+            format!("{base_url}/blocks/{block_id}/children?page_size=100")
+        };
+        let Ok(b_resp) = notion_send_with_retry(|| {
             client
-                .get(&child_url)
+                .get(&blocks_url)
                 .bearer_auth(token)
                 .header("Notion-Version", NOTION_VERSION)
         })
         .await
-        {
-            if let Ok(c_json) = c_resp.json::<Value>().await {
-                if let Some(blocks) = c_json["results"].as_array() {
-                    let mut dummy_children = Vec::new();
-                    parse_blocks_into_note_parts(
-                        blocks,
-                        &mut space_name,
-                        &mut summary,
-                        &mut manual_notes,
-                        &mut segments,
-                        &mut dummy_children,
-                    );
-                }
+        else {
+            break;
+        };
+        let Ok(b_json) = b_resp.json::<Value>().await else {
+            break;
+        };
+        if let Some(blocks) = b_json["results"].as_array() {
+            all.extend(blocks.iter().cloned());
+        }
+        if b_json["has_more"].as_bool() == Some(true) {
+            cursor = b_json["next_cursor"].as_str().map(|s| s.to_string());
+            if cursor.is_none() {
+                break;
             }
+        } else {
+            break;
         }
     }
-
-    (space_name, summary, manual_notes, segments)
+    all
 }
 
-pub async fn fetch_notion_page_for_viewer(
+async fn fetch_page_blocks_parsed(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
     page_id: &str,
-) -> Result<(String, String, String, String, Vec<TranscriptSegment>, String), String> {
+) -> ParsedBlocksState {
+    let mut state = ParsedBlocksState::default();
+    let root_blocks = fetch_block_children_all(client, base_url, token, page_id).await;
+    parse_blocks_into_note_parts(&root_blocks, &mut state, true);
+
+    // If this page is a portal with Part X/Y child pages, fetch their blocks too
+    let child_ids = std::mem::take(&mut state.child_page_ids);
+    for cid in child_ids {
+        let child_blocks = fetch_block_children_all(client, base_url, token, &cid).await;
+        parse_blocks_into_note_parts(&child_blocks, &mut state, false);
+    }
+
+    state.chat_sessions.retain(|s| !s.messages.is_empty());
+    state
+}
+
+pub async fn fetch_notion_page_for_viewer(page_id: &str) -> Result<FetchedNotionPage, String> {
     let token = secrets::get_secret("notion_access_token")?
         .ok_or_else(|| "Notion が未接続です。".to_string())?;
-    let client = reqwest::Client::new();
-    let page_url = format!("https://api.notion.com/v1/pages/{page_id}");
+    fetch_notion_page_for_viewer_with_base_url(DEFAULT_NOTION_API_BASE, &token, page_id).await
+}
+
+pub(crate) async fn fetch_notion_page_for_viewer_with_base_url(
+    base_url: &str,
+    token: &str,
+    page_id: &str,
+) -> Result<FetchedNotionPage, String> {
+    let client = build_http_client(base_url);
+    let page_url = format!("{base_url}/pages/{page_id}");
     let resp = notion_send_with_retry(|| {
         client
             .get(&page_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("Notion-Version", NOTION_VERSION)
     })
     .await?;
@@ -872,26 +1205,44 @@ pub async fn fetch_notion_page_for_viewer(
     if title.trim().is_empty() {
         title = "無題のノート".to_string();
     }
-    let (space_name, summary, manual_notes, segments) =
-        fetch_page_blocks_parsed(&client, &token, page_id).await;
-    Ok((title, space_name, summary, manual_notes, segments, updated_at))
+    let parsed = fetch_page_blocks_parsed(&client, base_url, token, page_id).await;
+    Ok(FetchedNotionPage {
+        title,
+        summary: parsed.summary,
+        manual_notes: parsed.manual_notes,
+        segments: parsed.segments,
+        chat_sessions: parsed.chat_sessions,
+        updated_at,
+    })
 }
 
 pub async fn pull_notes_from_notion(
     settings: &AppSettings,
     known_timestamps: &std::collections::HashMap<String, String>,
-) -> Result<Vec<(Note, String, bool)>, String> {
+) -> Result<Vec<PulledNotionNote>, String> {
     let token = secrets::get_secret("notion_access_token")?
         .ok_or_else(|| "Notion が未接続です。".to_string())?;
+    pull_notes_from_notion_with_base_url(
+        DEFAULT_NOTION_API_BASE,
+        &token,
+        settings,
+        known_timestamps,
+    )
+    .await
+}
+
+pub(crate) async fn pull_notes_from_notion_with_base_url(
+    base_url: &str,
+    token: &str,
+    settings: &AppSettings,
+    known_timestamps: &std::collections::HashMap<String, String>,
+) -> Result<Vec<PulledNotionNote>, String> {
     if settings.notion_target_id.trim().is_empty() || settings.notion_target_type != "database" {
         return Ok(Vec::new());
     }
 
-    let client = reqwest::Client::new();
-    let query_url = format!(
-        "https://api.notion.com/v1/databases/{}/query",
-        settings.notion_target_id
-    );
+    let client = build_http_client(base_url);
+    let query_url = format!("{base_url}/databases/{}/query", settings.notion_target_id);
 
     let mut all_pages: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -904,7 +1255,7 @@ pub async fn pull_notes_from_notion(
         let resp = notion_send_with_retry(|| {
             client
                 .post(&query_url)
-                .bearer_auth(&token)
+                .bearer_auth(token)
                 .header("Notion-Version", NOTION_VERSION)
                 .json(&body)
         })
@@ -976,11 +1327,13 @@ pub async fn pull_notes_from_notion(
             })
             .unwrap_or(false);
 
-        let (space_name, summary, manual_notes, segments, blocks_loaded) = if unchanged {
-            ("一般".to_string(), String::new(), String::new(), Vec::new(), false)
+        let (parsed, blocks_loaded) = if unchanged {
+            (ParsedBlocksState::default(), false)
         } else {
-            let (sp, sum, man, segs) = fetch_page_blocks_parsed(&client, &token, &page_id).await;
-            (sp, sum, man, segs, true)
+            (
+                fetch_page_blocks_parsed(&client, base_url, token, &page_id).await,
+                true,
+            )
         };
 
         let note = Note {
@@ -988,13 +1341,13 @@ pub async fn pull_notes_from_notion(
             title,
             created_at,
             updated_at,
-            duration_sec: (segments.len() as u64) * 5,
+            duration_sec: (parsed.segments.len() as u64) * 5,
             folder_id: "personal".to_string(),
             tags: Vec::new(),
             participants: Vec::new(),
-            manual_notes,
-            segments,
-            summary,
+            manual_notes: parsed.manual_notes,
+            segments: parsed.segments,
+            summary: parsed.summary,
             decisions: Vec::new(),
             action_items: Vec::new(),
             follow_up_draft: String::new(),
@@ -1016,7 +1369,12 @@ pub async fn pull_notes_from_notion(
             pinned: false,
             summary_history: Vec::new(),
         };
-        out.push((note, space_name, blocks_loaded));
+        out.push(PulledNotionNote {
+            note,
+            space_name: parsed.space_name,
+            blocks_loaded,
+            chat_sessions: parsed.chat_sessions,
+        });
     }
 
     Ok(out)
@@ -1072,4 +1430,411 @@ pub async fn fetch_page_archive_status(page_id: &str) -> Result<Option<(bool, St
         .unwrap_or(&Utc::now().to_rfc3339())
         .to_string();
     Ok(Some((archived, last_edited)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct MockNotionState {
+        next_page_seq: usize,
+        next_block_seq: usize,
+        pages: HashMap<String, Value>,
+        blocks: HashMap<String, Vec<Value>>,
+        deleted_block_ids: Vec<String>,
+    }
+
+    fn normalize_block_for_read(mut block: Value, id: String) -> Value {
+        block["id"] = json!(id);
+        let btype = block["type"].as_str().unwrap_or("").to_string();
+        if let Some(arr) = block[&btype]["rich_text"].as_array_mut() {
+            for rt in arr {
+                if let Some(content) = rt["text"]["content"].as_str() {
+                    let owned = content.to_string();
+                    rt["plain_text"] = json!(owned);
+                }
+            }
+        }
+        block
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_str.lines();
+        let first = lines.next()?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = buf[header_end..header_end + content_length.min(buf.len() - header_end)].to_vec();
+        Some((method, path, body))
+    }
+
+    async fn spawn_mock_notion_server(
+        state: Arc<Mutex<MockNotionState>>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let Some((method, raw_path, body)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let path = raw_path.split('?').next().unwrap_or(&raw_path);
+                    let body_json: Value =
+                        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+
+                    let (status, resp_json) = {
+                        let mut guard = st.lock().unwrap();
+                        if method == "GET" && path.starts_with("/v1/databases/") {
+                            (
+                                200,
+                                json!({
+                                    "id": "db-mock",
+                                    "properties": {
+                                        "Name": { "type": "title" },
+                                        "カテゴリ": { "type": "select" },
+                                        "日付": { "type": "date" },
+                                        "ページ数": { "type": "number" }
+                                    }
+                                }),
+                            )
+                        } else if method == "POST" && path == "/v1/databases/db-mock/query" {
+                            let pages: Vec<Value> = guard.pages.values().cloned().collect();
+                            (200, json!({ "results": pages, "has_more": false }))
+                        } else if method == "POST" && path == "/v1/pages" {
+                            guard.next_page_seq += 1;
+                            let pid = format!("page-{}", guard.next_page_seq);
+                            let title_text = body_json["properties"]["Name"]["title"][0]["text"]["content"]
+                                .as_str()
+                                .unwrap_or("無題のノート")
+                                .to_string();
+                            let page = json!({
+                                "id": pid,
+                                "url": format!("https://notion.so/{pid}"),
+                                "created_time": "2026-01-01T00:00:00.000Z",
+                                "last_edited_time": "2026-01-01T01:00:00.000Z",
+                                "properties": {
+                                    "Name": {
+                                        "type": "title",
+                                        "title": [{ "plain_text": title_text }]
+                                    }
+                                }
+                            });
+                            let mut stored_blocks = Vec::new();
+                            if let Some(children) = body_json["children"].as_array() {
+                                for c in children {
+                                    guard.next_block_seq += 1;
+                                    let bid = format!("blk-{}", guard.next_block_seq);
+                                    stored_blocks.push(normalize_block_for_read(c.clone(), bid));
+                                }
+                            }
+                            guard.pages.insert(pid.clone(), page.clone());
+                            guard.blocks.insert(pid.clone(), stored_blocks);
+                            (200, page)
+                        } else if method == "GET" && path.starts_with("/v1/pages/") {
+                            let pid = path.trim_start_matches("/v1/pages/");
+                            if let Some(p) = guard.pages.get(pid) {
+                                (200, p.clone())
+                            } else {
+                                (404, json!({ "error": "not found" }))
+                            }
+                        } else if method == "PATCH" && path.starts_with("/v1/pages/") {
+                            let pid = path.trim_start_matches("/v1/pages/").to_string();
+                            if let Some(p) = guard.pages.get_mut(&pid) {
+                                if let Some(t) =
+                                    body_json["properties"]["Name"]["title"][0]["text"]["content"]
+                                        .as_str()
+                                {
+                                    p["properties"]["Name"]["title"][0]["plain_text"] = json!(t);
+                                }
+                                p["last_edited_time"] = json!("2026-01-01T02:00:00.000Z");
+                                (200, p.clone())
+                            } else {
+                                (404, json!({ "error": "not found" }))
+                            }
+                        } else if method == "GET" && path.starts_with("/v1/blocks/") && path.ends_with("/children") {
+                            let pid = path
+                                .trim_start_matches("/v1/blocks/")
+                                .trim_end_matches("/children");
+                            let list = guard.blocks.get(pid).cloned().unwrap_or_default();
+                            (200, json!({ "results": list, "has_more": false }))
+                        } else if method == "PATCH" && path.starts_with("/v1/blocks/") && path.ends_with("/children") {
+                            let pid = path
+                                .trim_start_matches("/v1/blocks/")
+                                .trim_end_matches("/children")
+                                .to_string();
+                            let mut appended = Vec::new();
+                            if let Some(children) = body_json["children"].as_array() {
+                                for c in children {
+                                    guard.next_block_seq += 1;
+                                    let bid = format!("blk-{}", guard.next_block_seq);
+                                    appended.push(normalize_block_for_read(c.clone(), bid));
+                                }
+                            }
+                            guard.blocks.entry(pid).or_default().extend(appended);
+                            (200, json!({ "results": [] }))
+                        } else if method == "DELETE" && path.starts_with("/v1/blocks/") {
+                            let bid = path.trim_start_matches("/v1/blocks/").to_string();
+                            guard.deleted_block_ids.push(bid.clone());
+                            for list in guard.blocks.values_mut() {
+                                list.retain(|b| b["id"].as_str() != Some(bid.as_str()));
+                            }
+                            (200, json!({ "archived": true }))
+                        } else {
+                            (200, json!({}))
+                        }
+                    };
+
+                    let resp_body = serde_json::to_vec(&resp_json).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn make_test_note() -> Note {
+        Note {
+            id: "note-chat-1".to_string(),
+            title: "開発定例".to_string(),
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            updated_at: "2026-01-01T00:10:00.000Z".to_string(),
+            duration_sec: 120,
+            folder_id: "personal".to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: "<p>メモ本文</p>".to_string(),
+            segments: vec![TranscriptSegment {
+                id: "seg-1".to_string(),
+                start_ms: 0,
+                end_ms: 5000,
+                speaker: "田中".to_string(),
+                text: "進捗を共有します。".to_string(),
+            }],
+            summary: "リリース予定を確認した。".to_string(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: String::new(),
+            asr_provider_label: String::new(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            notion_sync: NotionSyncState::default(),
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn save_and_update_note_syncs_chat_without_duplication_and_restores_on_pull() {
+        let mock_state = Arc::new(Mutex::new(MockNotionState::default()));
+        let base_url = spawn_mock_notion_server(Arc::clone(&mock_state)).await;
+
+        let settings = AppSettings {
+            notion_target_id: "db-mock".to_string(),
+            notion_target_type: "database".to_string(),
+            notion_target_name: "議事録DB".to_string(),
+            ..Default::default()
+        };
+
+        let mut note = make_test_note();
+        let mut sessions = vec![PopupChatSession {
+            id: "sess-1".to_string(),
+            scope_key: "note:note-chat-1".to_string(),
+            title: "リリース日について".to_string(),
+            updated_at: "2026-01-01T00:20:00.000Z".to_string(),
+            messages: vec![
+                PopupChatMessage {
+                    role: "user".to_string(),
+                    text: "リリース日はいつ？".to_string(),
+                    citations: Vec::new(),
+                    actions: Vec::new(),
+                    thinking: None,
+                    created_at: "2026-01-01T00:19:00.000Z".to_string(),
+                },
+                PopupChatMessage {
+                    role: "assistant".to_string(),
+                    text: "来週水曜日の予定です。".to_string(),
+                    citations: Vec::new(),
+                    actions: Vec::new(),
+                    thinking: None,
+                    created_at: "2026-01-01T00:20:00.000Z".to_string(),
+                },
+            ],
+        }];
+
+        // 1回目の同期（新規ページ作成）
+        let (page_id, _url, _synced_at) = save_note_to_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &note,
+            "開発",
+            &sessions,
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page_id, "page-1");
+
+        // 2回目の同期（チャットに追記して既存ページを更新 -> 重複追記せず最新に追従）
+        note.notion_sync.page_id = Some(page_id.clone());
+        sessions[0].updated_at = "2026-01-01T00:30:00.000Z".to_string();
+        sessions[0].messages.push(PopupChatMessage {
+            role: "user".to_string(),
+            text: "担当者は誰？".to_string(),
+            citations: Vec::new(),
+            actions: Vec::new(),
+            thinking: None,
+            created_at: "2026-01-01T00:29:00.000Z".to_string(),
+        });
+        sessions[0].messages.push(PopupChatMessage {
+            role: "assistant".to_string(),
+            text: "田中さんが担当です。".to_string(),
+            citations: Vec::new(),
+            actions: Vec::new(),
+            thinking: None,
+            created_at: "2026-01-01T00:30:00.000Z".to_string(),
+        });
+
+        let (updated_page_id, _, _) = save_note_to_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &note,
+            "開発",
+            &sessions,
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_page_id, "page-1");
+
+        // ブロック数・重複チェック: 「チャット履歴」見出しは1つだけ、旧ブロックは削除済み
+        {
+            let guard = mock_state.lock().unwrap();
+            assert!(!guard.deleted_block_ids.is_empty());
+            let page_blocks = guard.blocks.get("page-1").unwrap();
+            let chat_heading_count = page_blocks
+                .iter()
+                .filter(|b| {
+                    b["type"].as_str() == Some("heading_2")
+                        && extract_rich_text(b["heading_2"]["rich_text"].as_array()) == "チャット履歴"
+                })
+                .count();
+            assert_eq!(chat_heading_count, 1);
+        }
+
+        // Viewer Fetch で本文とチャット履歴（4メッセージ）が復元されること
+        let fetched =
+            fetch_notion_page_for_viewer_with_base_url(&base_url, "test-token", "page-1")
+                .await
+                .unwrap();
+        assert_eq!(fetched.title, "開発定例");
+        assert_eq!(fetched.summary, "リリース予定を確認した。");
+        assert_eq!(fetched.chat_sessions.len(), 1);
+        assert_eq!(fetched.chat_sessions[0].id, "sess-1");
+        assert_eq!(fetched.chat_sessions[0].title, "リリース日について");
+        assert_eq!(fetched.chat_sessions[0].updated_at, "2026-01-01T00:30:00.000Z");
+        assert_eq!(fetched.chat_sessions[0].messages.len(), 4);
+        assert_eq!(fetched.chat_sessions[0].messages[0].role, "user");
+        assert_eq!(fetched.chat_sessions[0].messages[0].text, "リリース日はいつ？");
+        assert_eq!(fetched.chat_sessions[0].messages[3].role, "assistant");
+        assert_eq!(fetched.chat_sessions[0].messages[3].text, "田中さんが担当です。");
+
+        // Pull でもチャット履歴が一緒に取得されること
+        let pulled = pull_notes_from_notion_with_base_url(
+            &base_url,
+            "test-token",
+            &settings,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert!(pulled[0].blocks_loaded);
+        assert_eq!(pulled[0].chat_sessions.len(), 1);
+        assert_eq!(pulled[0].chat_sessions[0].messages.len(), 4);
+    }
+
+    #[test]
+    fn long_chat_message_chunks_roundtrip_without_truncation() {
+        let note = make_test_note();
+        let long_reply = "あ".repeat(2400);
+        let sessions = vec![PopupChatSession {
+            id: "sess-long".to_string(),
+            scope_key: "note:note-chat-1".to_string(),
+            title: "長文チャット".to_string(),
+            updated_at: "2026-01-01T01:00:00.000Z".to_string(),
+            messages: vec![PopupChatMessage {
+                role: "assistant".to_string(),
+                text: long_reply.clone(),
+                citations: Vec::new(),
+                actions: Vec::new(),
+                thinking: None,
+                created_at: "2026-01-01T01:00:00.000Z".to_string(),
+            }],
+        }];
+
+        let raw_blocks = build_children_blocks(&note, "開発", &sessions);
+        let readable_blocks: Vec<Value> = raw_blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| normalize_block_for_read(b, format!("b-{i}")))
+            .collect();
+
+        let mut parsed = ParsedBlocksState::default();
+        parse_blocks_into_note_parts(&readable_blocks, &mut parsed, true);
+        assert_eq!(parsed.chat_sessions.len(), 1);
+        assert_eq!(parsed.chat_sessions[0].messages.len(), 1);
+        assert_eq!(
+            parsed.chat_sessions[0].messages[0].text.replace('\n', ""),
+            long_reply
+        );
+    }
 }

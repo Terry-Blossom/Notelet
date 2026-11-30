@@ -114,7 +114,7 @@ export const NotionSetupSection: React.FC<NotionSetupSectionProps> = ({
         <div>
           <h2 className="section-title">{t('Notion 同期')}</h2>
           <p className="text-muted" style={{ margin: '4px 0 0' }}>
-            {t('文字起こし・要約・メモを Notion データベースまたはページへ同期します。')}
+            {t('文字起こし・要約・メモ・チャット履歴を Notion データベースまたはページへ同期します。')}
           </p>
         </div>
         <span className={`status-chip ${hasToken ? 'ok' : 'warn'}`}>

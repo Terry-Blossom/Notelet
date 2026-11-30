@@ -543,7 +543,7 @@ export const App: React.FC = () => {
   return <MainApp />;
 };
 
-function mergePulledNotionSnapshot(
+export function mergePulledNotionSnapshot(
   prev: AppDataSnapshot,
   incoming: AppDataSnapshot
 ): AppDataSnapshot {
@@ -582,7 +582,34 @@ function mergePulledNotionSnapshot(
     folders = incoming.folders;
     changed = true;
   }
-  return changed ? { ...prev, notes, folders } : prev;
+
+  let popupChatSessions = prev.popup_chat_sessions || [];
+  const incomingSessions = incoming.popup_chat_sessions || [];
+  if (incomingSessions.length > 0) {
+    const mergedMap = new Map(popupChatSessions.map((s) => [s.id, s]));
+    let sessionsChanged = false;
+    for (const nextSess of incomingSessions) {
+      const cur = mergedMap.get(nextSess.id);
+      if (!cur) {
+        mergedMap.set(nextSess.id, nextSess);
+        sessionsChanged = true;
+      } else if (
+        nextSess.updatedAt > cur.updatedAt ||
+        (nextSess.updatedAt === cur.updatedAt && nextSess.messages.length > cur.messages.length)
+      ) {
+        mergedMap.set(nextSess.id, nextSess);
+        sessionsChanged = true;
+      }
+    }
+    if (sessionsChanged) {
+      popupChatSessions = Array.from(mergedMap.values())
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 100);
+      changed = true;
+    }
+  }
+
+  return changed ? { ...prev, notes, folders, popup_chat_sessions: popupChatSessions } : prev;
 }
 
 export function isNotionSyncConfigured(
@@ -744,6 +771,8 @@ const MainApp: React.FC = () => {
   const lastNotionPullAtRef = React.useRef(0);
   const snapshotNotesRef = React.useRef(snapshot.notes);
   snapshotNotesRef.current = snapshot.notes;
+  const snapshotPopupSessionsRef = React.useRef(snapshot.popup_chat_sessions || []);
+  snapshotPopupSessionsRef.current = snapshot.popup_chat_sessions || [];
 
   const noteSaveSeqRef = React.useRef<Record<string, number>>({});
   const noteSaveTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -2440,11 +2469,46 @@ const MainApp: React.FC = () => {
             chatHistory={snapshot.chat_history || []}
             popupChatSessions={snapshot.popup_chat_sessions || []}
             onSavePopupChatSessions={async (sessions) => {
+              const prevSessions = snapshotPopupSessionsRef.current;
+              const dirtyNoteIds = new Set<string>();
+              const scopeIds = new Set<string>();
+              for (const s of [...prevSessions, ...sessions]) {
+                if (s.scopeKey.startsWith('note:')) {
+                  const nid = s.scopeKey.slice('note:'.length);
+                  if (nid) scopeIds.add(nid);
+                }
+              }
+              for (const nid of scopeIds) {
+                const key = `note:${nid}`;
+                const prevSig = JSON.stringify(
+                  prevSessions
+                    .filter((s) => s.scopeKey === key)
+                    .map((s) => ({ id: s.id, title: s.title, messages: s.messages.map((m) => [m.role, m.text, m.createdAt]) }))
+                );
+                const nextSig = JSON.stringify(
+                  sessions
+                    .filter((s) => s.scopeKey === key)
+                    .map((s) => ({ id: s.id, title: s.title, messages: s.messages.map((m) => [m.role, m.text, m.createdAt]) }))
+                );
+                if (prevSig !== nextSig) {
+                  dirtyNoteIds.add(nid);
+                }
+              }
               if (isTauriRuntime()) {
                 const next = await apiSavePopupChatSessions(sessions);
                 if (next) setSnapshot(next);
+                for (const nid of dirtyNoteIds) {
+                  scheduleAutoNotionSync(nid, false);
+                }
               } else {
                 setSnapshot((prev) => ({ ...prev, popup_chat_sessions: sessions }));
+              }
+            }}
+            onNotionViewerLoaded={async () => {
+              if (!isTauriRuntime()) return;
+              const latest = await apiGetSnapshot();
+              if (latest?.popup_chat_sessions) {
+                setSnapshot((prev) => mergePulledNotionSnapshot(prev, latest));
               }
             }}
             initialSearchQuery={pendingSearchQuery || undefined}

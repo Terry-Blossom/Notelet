@@ -101,6 +101,7 @@ interface NoteEditorViewProps {
   chatHistory?: ChatHistoryItem[];
   popupChatSessions?: PopupChatSession[];
   onSavePopupChatSessions?: (sessions: PopupChatSession[]) => Promise<void> | void;
+  onNotionViewerLoaded?: () => Promise<void> | void;
   initialSearchQuery?: string | null;
   openNoteSeq?: number;
   pendingSeekMs?: number | null;
@@ -146,6 +147,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   chatHistory = [],
   popupChatSessions,
   onSavePopupChatSessions,
+  onNotionViewerLoaded,
   initialSearchQuery = null,
   openNoteSeq = 0,
   pendingSeekMs = null,
@@ -331,6 +333,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       setViewerNote(fetched);
       if (fetched.title && fetched.title !== titleDraft) {
         setTitleDraft(fetched.title);
+      }
+      if (onNotionViewerLoaded) {
+        await onNotionViewerLoaded();
       }
     } catch (err) {
       setViewerError(String(err));

@@ -254,13 +254,124 @@ fn delete_chat_history_items(
     Ok(data.clone())
 }
 
+fn note_chat_sessions_for(
+    sessions: &[models::PopupChatSession],
+    note_id: &str,
+) -> Vec<models::PopupChatSession> {
+    let scope_key = format!("note:{note_id}");
+    sessions
+        .iter()
+        .filter(|s| s.scope_key == scope_key && !s.messages.is_empty())
+        .cloned()
+        .collect()
+}
+
+fn merge_note_chat_sessions(
+    existing: &mut Vec<models::PopupChatSession>,
+    note_id: &str,
+    incoming: Vec<models::PopupChatSession>,
+) -> bool {
+    if incoming.is_empty() {
+        return false;
+    }
+    let scope_key = format!("note:{note_id}");
+    let mut changed = false;
+    for mut sess in incoming {
+        if sess.messages.is_empty() {
+            continue;
+        }
+        sess.scope_key = scope_key.clone();
+        if let Some(pos) = existing.iter().position(|s| s.id == sess.id) {
+            let cur = &existing[pos];
+            let incoming_newer = sess.updated_at > cur.updated_at
+                || (sess.updated_at == cur.updated_at && sess.messages.len() > cur.messages.len())
+                || cur.messages.is_empty();
+            if incoming_newer {
+                existing[pos] = sess;
+                changed = true;
+            }
+        } else {
+            existing.push(sess);
+            changed = true;
+        }
+    }
+    if changed {
+        existing.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        if existing.len() > 100 {
+            existing.truncate(100);
+        }
+    }
+    changed
+}
+
+type NormalizedChatSession = (String, String, Vec<(String, String, String)>);
+
+fn sessions_equal_for_sync(
+    a: &[models::PopupChatSession],
+    b: &[models::PopupChatSession],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let normalize = |list: &[models::PopupChatSession]| -> Vec<NormalizedChatSession> {
+        let mut out: Vec<_> = list
+            .iter()
+            .map(|s| {
+                let msgs = s
+                    .messages
+                    .iter()
+                    .map(|m| (m.role.clone(), m.created_at.clone(), m.text.clone()))
+                    .collect();
+                (s.id.clone(), s.title.clone(), msgs)
+            })
+            .collect();
+        out.sort_by(|x, y| x.0.cmp(&y.0));
+        out
+    };
+    normalize(a) == normalize(b)
+}
+
+fn apply_popup_chat_sessions_update(
+    data: &mut AppDataSnapshot,
+    sessions: Vec<models::PopupChatSession>,
+) -> Vec<String> {
+    let next_sessions: Vec<models::PopupChatSession> = sessions.into_iter().take(100).collect();
+    let mut candidate_note_ids = std::collections::HashSet::new();
+    for s in data.popup_chat_sessions.iter().chain(next_sessions.iter()) {
+        if let Some(nid) = s.scope_key.strip_prefix("note:") {
+            if !nid.is_empty() {
+                candidate_note_ids.insert(nid.to_string());
+            }
+        }
+    }
+    let mut dirty_note_ids = Vec::new();
+    for nid in candidate_note_ids {
+        let prev = note_chat_sessions_for(&data.popup_chat_sessions, &nid);
+        let next = note_chat_sessions_for(&next_sessions, &nid);
+        if !sessions_equal_for_sync(&prev, &next) {
+            dirty_note_ids.push(nid);
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    for nid in &dirty_note_ids {
+        if let Some(note) = data.notes.iter_mut().find(|n| n.id == *nid) {
+            if note.notion_sync.status == "synced" {
+                note.notion_sync.status = "not_synced".to_string();
+            }
+            note.updated_at = now.clone();
+        }
+    }
+    data.popup_chat_sessions = next_sessions;
+    dirty_note_ids
+}
+
 #[tauri::command]
 fn save_popup_chat_sessions(
     state: State<AppState>,
     sessions: Vec<models::PopupChatSession>,
 ) -> Result<AppDataSnapshot, String> {
     let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
-    data.popup_chat_sessions = sessions.into_iter().take(100).collect();
+    apply_popup_chat_sessions_update(&mut data, sessions);
     storage::save_snapshot(&data)?;
     Ok(data.clone())
 }
@@ -868,16 +979,16 @@ fn note_changed_since_snapshot(latest: &Note, snapshot: &Note) -> bool {
 fn apply_notion_content(
     latest: &mut Note,
     snapshot: &Note,
-    content: (
-        String,
-        String,
-        String,
-        String,
-        Vec<models::TranscriptSegment>,
-        String,
-    ),
+    content: notion::FetchedNotionPage,
 ) {
-    let (title, _space_name, summary, manual_notes, segments, updated_at) = content;
+    let notion::FetchedNotionPage {
+        title,
+        summary,
+        manual_notes,
+        segments,
+        updated_at,
+        ..
+    } = content;
     let content_unchanged = latest.title == snapshot.title
         && latest.summary == snapshot.summary
         && latest.manual_notes == snapshot.manual_notes
@@ -1492,9 +1603,29 @@ fn strip_local_note_body(note: &mut Note) {
     note.storage_mode = "notion_only".to_string();
 }
 
+async fn hydrate_notion_only_body_before_push(note: &mut Note) {
+    if note.storage_mode != "notion_only" {
+        return;
+    }
+    if !note.summary.is_empty() || !note.manual_notes.is_empty() || !note.segments.is_empty() {
+        return;
+    }
+    let Some(ref page_id) = note.notion_sync.page_id else {
+        return;
+    };
+    if let Ok(page) = notion::fetch_notion_page_for_viewer(page_id).await {
+        if note.title.trim().is_empty() && !page.title.trim().is_empty() {
+            note.title = page.title;
+        }
+        note.summary = page.summary;
+        note.manual_notes = page.manual_notes;
+        note.segments = page.segments;
+    }
+}
+
 #[tauri::command]
 async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result<Note, String> {
-    let (settings, mut note, folder_name) = {
+    let (settings, mut note, folder_name, chat_sessions) = {
         let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         let n = data
             .notes
@@ -1508,10 +1639,13 @@ async fn notion_save_note(state: State<'_, AppState>, note_id: String) -> Result
             .find(|f| f.id == n.folder_id)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "一般".to_string());
-        (data.settings.clone(), n, fname)
+        let chats = note_chat_sessions_for(&data.popup_chat_sessions, &n.id);
+        (data.settings.clone(), n, fname, chats)
     };
 
-    match notion::save_note_to_notion(&note, &folder_name, &settings).await {
+    hydrate_notion_only_body_before_push(&mut note).await;
+
+    match notion::save_note_to_notion(&note, &folder_name, &chat_sessions, &settings).await {
         Ok((page_id, page_url, synced_at)) => {
             let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
             let result_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
@@ -1579,13 +1713,18 @@ async fn fetch_notion_note_content(
         .page_id
         .clone()
         .ok_or_else(|| "このノートはまだ Notion に保存されていません".to_string())?;
-    let (title, _space_name, summary, manual_notes, segments, updated_at) =
-        notion::fetch_notion_page_for_viewer(&page_id).await?;
-    note.title = title;
-    note.summary = summary;
-    note.manual_notes = manual_notes;
-    note.segments = segments;
-    note.updated_at = updated_at;
+    let page = notion::fetch_notion_page_for_viewer(&page_id).await?;
+    if !page.chat_sessions.is_empty() {
+        let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+        if merge_note_chat_sessions(&mut data.popup_chat_sessions, &note.id, page.chat_sessions) {
+            let _ = storage::save_snapshot(&data);
+        }
+    }
+    note.title = page.title;
+    note.summary = page.summary;
+    note.manual_notes = page.manual_notes;
+    note.segments = page.segments;
+    note.updated_at = page.updated_at;
     Ok(note)
 }
 
@@ -1595,7 +1734,7 @@ async fn set_note_storage_mode(
     note_id: String,
     notion_only: bool,
 ) -> Result<Note, String> {
-    let (settings, note, folder_name) = {
+    let (settings, note, folder_name, chat_sessions) = {
         let data = state.data.lock().unwrap_or_else(|e| e.into_inner());
         let n = data
             .notes
@@ -1609,13 +1748,14 @@ async fn set_note_storage_mode(
             .find(|f| f.id == n.folder_id)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "一般".to_string());
-        (data.settings.clone(), n, fname)
+        let chats = note_chat_sessions_for(&data.popup_chat_sessions, &n.id);
+        (data.settings.clone(), n, fname, chats)
     };
 
     let notion_sync_update = if notion_only {
         if note.notion_sync.page_id.is_none() || note.notion_sync.status != "synced" {
             let (page_id, page_url, synced_at) =
-                notion::save_note_to_notion(&note, &folder_name, &settings).await?;
+                notion::save_note_to_notion(&note, &folder_name, &chat_sessions, &settings).await?;
             Some((page_id, page_url, synced_at))
         } else {
             None
@@ -1707,8 +1847,8 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
     let pulled = notion::pull_notes_from_notion(&settings, &known_timestamps).await?;
 
     let mut pulled_page_ids = std::collections::HashSet::new();
-    for (n, _, _) in &pulled {
-        if let Some(pid) = &n.notion_sync.page_id {
+    for item in &pulled {
+        if let Some(pid) = &item.note.notion_sync.page_id {
             pulled_page_ids.insert(pid.clone());
         }
     }
@@ -1740,7 +1880,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
     }
 
     let mut pages_to_archive_in_notion: Vec<String> = Vec::new();
-    let mut notes_to_push_to_notion: Vec<(Note, String)> = Vec::new();
+    let mut notes_to_push_to_notion: Vec<(Note, String, Vec<models::PopupChatSession>)> = Vec::new();
 
     {
         let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -1749,7 +1889,11 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
             storage::delete_note(&mut data, &nid);
         }
 
-        for (mut note, space_name, blocks_loaded) in pulled {
+        for item in pulled {
+            let mut note = item.note;
+            let space_name = item.space_name;
+            let blocks_loaded = item.blocks_loaded;
+            let pulled_chats = item.chat_sessions;
             let notion_ts = parse_rfc3339_millis(&note.updated_at);
             let page_id_opt = note.notion_sync.page_id.clone();
 
@@ -1784,8 +1928,8 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                     let has_pending_local_edits = data.notes[idx].notion_sync.status != "synced";
                     if !blocks_loaded || has_pending_local_edits || local_ts >= notion_ts {
                         // Local is up-to-date, newer, or has pending unpushed edits -> preserve local title & folder_id
-                        if data.notes[idx].storage_mode != "notion_only"
-                            && (has_pending_local_edits || local_ts > notion_ts)
+                        if has_pending_local_edits
+                            || (data.notes[idx].storage_mode != "notion_only" && local_ts > notion_ts)
                         {
                             let existing_clone = data.notes[idx].clone();
                             let folder_name = data
@@ -1794,7 +1938,8 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                                 .find(|f| f.id == existing_clone.folder_id)
                                 .map(|f| f.name.clone())
                                 .unwrap_or_else(|| "一般".to_string());
-                            notes_to_push_to_notion.push((existing_clone, folder_name));
+                            let chats = note_chat_sessions_for(&data.popup_chat_sessions, &existing_clone.id);
+                            notes_to_push_to_notion.push((existing_clone, folder_name, chats));
                         }
                         continue;
                     }
@@ -1812,6 +1957,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                         data.folders.push(new_f);
                         id
                     };
+                    let existing_note_id = data.notes[idx].id.clone();
                     let existing_n = &mut data.notes[idx];
                     existing_n.title = note.title;
                     existing_n.folder_id = resolved_folder_id;
@@ -1819,6 +1965,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                     strip_local_note_body(existing_n);
                     existing_n.notion_sync.status = "synced".to_string();
                     existing_n.notion_sync.last_error = None;
+                    merge_note_chat_sessions(&mut data.popup_chat_sessions, &existing_note_id, pulled_chats);
                     continue;
                 }
             }
@@ -1838,8 +1985,10 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                 };
                 note.folder_id = resolved_folder_id;
             }
+            let new_note_id = note.id.clone();
             strip_local_note_body(&mut note);
             data.notes.push(note);
+            merge_note_chat_sessions(&mut data.popup_chat_sessions, &new_note_id, pulled_chats);
         }
         data.notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         storage::save_snapshot(&data)?;
@@ -1848,9 +1997,10 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
     for pid in pages_to_archive_in_notion {
         let _ = notion::archive_notion_page(&pid).await;
     }
-    for (local_note, folder_name) in notes_to_push_to_notion {
+    for (mut local_note, folder_name, chats) in notes_to_push_to_notion {
+        hydrate_notion_only_body_before_push(&mut local_note).await;
         if let Ok((page_id, page_url, synced_at)) =
-            notion::save_note_to_notion(&local_note, &folder_name, &settings).await
+            notion::save_note_to_notion(&local_note, &folder_name, &chats, &settings).await
         {
             let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = data.notes.iter_mut().find(|n| n.id == local_note.id) {
@@ -1860,6 +2010,7 @@ async fn notion_pull_notes(state: State<'_, AppState>) -> Result<AppDataSnapshot
                 n.notion_sync.last_synced_at = Some(synced_at);
                 n.notion_sync.status = "synced".to_string();
                 n.notion_sync.last_error = None;
+                strip_local_note_body(n);
             }
             let _ = storage::save_snapshot(&data);
         }
@@ -2612,14 +2763,14 @@ mod tests {
         apply_notion_content(
             &mut latest,
             &snapshot,
-            (
-                "Notion title".to_string(),
-                "space".to_string(),
-                "Notion summary".to_string(),
-                "Notion notes".to_string(),
-                Vec::new(),
-                "Notion timestamp".to_string(),
-            ),
+            notion::FetchedNotionPage {
+                title: "Notion title".to_string(),
+                summary: "Notion summary".to_string(),
+                manual_notes: "Notion notes".to_string(),
+                segments: Vec::new(),
+                chat_sessions: Vec::new(),
+                updated_at: "Notion timestamp".to_string(),
+            },
         );
 
         assert_eq!(latest.title, "Concurrent title");
@@ -2661,5 +2812,85 @@ mod tests {
         assert_eq!(snapshot.notes.len(), 1);
         assert_eq!(snapshot.notes[0].summary, "ローカルに保持された要約");
         assert_eq!(snapshot.notes[0].storage_mode, "local");
+    }
+
+    #[test]
+    fn merge_note_chat_sessions_deduplicates_and_updates_newer() {
+        let mut existing = vec![models::PopupChatSession {
+            id: "sess-1".to_string(),
+            scope_key: "note:note-1".to_string(),
+            title: "初回質問".to_string(),
+            updated_at: "2026-01-01T00:10:00.000Z".to_string(),
+            messages: vec![models::PopupChatMessage {
+                role: "user".to_string(),
+                text: "質問1".to_string(),
+                citations: Vec::new(),
+                actions: Vec::new(),
+                thinking: None,
+                created_at: "2026-01-01T00:10:00.000Z".to_string(),
+            }],
+        }];
+        let incoming = vec![models::PopupChatSession {
+            id: "sess-1".to_string(),
+            scope_key: String::new(),
+            title: "初回質問".to_string(),
+            updated_at: "2026-01-01T00:20:00.000Z".to_string(),
+            messages: vec![
+                models::PopupChatMessage {
+                    role: "user".to_string(),
+                    text: "質問1".to_string(),
+                    citations: Vec::new(),
+                    actions: Vec::new(),
+                    thinking: None,
+                    created_at: "2026-01-01T00:10:00.000Z".to_string(),
+                },
+                models::PopupChatMessage {
+                    role: "assistant".to_string(),
+                    text: "回答1".to_string(),
+                    citations: Vec::new(),
+                    actions: Vec::new(),
+                    thinking: None,
+                    created_at: "2026-01-01T00:20:00.000Z".to_string(),
+                },
+            ],
+        }];
+
+        let changed = merge_note_chat_sessions(&mut existing, "note-1", incoming);
+        assert!(changed);
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].scope_key, "note:note-1");
+        assert_eq!(existing[0].messages.len(), 2);
+    }
+
+    #[test]
+    fn popup_chat_update_marks_synced_note_not_synced() {
+        let mut snap = empty_snapshot();
+        let mut note = test_note();
+        note.notion_sync.status = "synced".to_string();
+        note.notion_sync.page_id = Some("page-1".to_string());
+        let note_id = note.id.clone();
+        snap.notes.push(note);
+
+        let dirty = apply_popup_chat_sessions_update(
+            &mut snap,
+            vec![models::PopupChatSession {
+                id: "sess-a".to_string(),
+                scope_key: format!("note:{note_id}"),
+                title: "質問".to_string(),
+                updated_at: "2026-01-01T01:00:00.000Z".to_string(),
+                messages: vec![models::PopupChatMessage {
+                    role: "user".to_string(),
+                    text: "要点は？".to_string(),
+                    citations: Vec::new(),
+                    actions: Vec::new(),
+                    thinking: None,
+                    created_at: "2026-01-01T01:00:00.000Z".to_string(),
+                }],
+            }],
+        );
+
+        assert_eq!(dirty, vec![note_id.clone()]);
+        assert_eq!(snap.notes[0].notion_sync.status, "not_synced");
+        assert_eq!(snap.popup_chat_sessions.len(), 1);
     }
 }

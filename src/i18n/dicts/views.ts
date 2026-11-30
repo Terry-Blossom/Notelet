@@ -44,6 +44,8 @@ export const dict: Record<string, string> = {
   'Notion 同期': 'Notion sync',
   '文字起こし・要約・メモを Notion データベースまたはページへ同期します。':
     'Sync transcripts, summaries, and notes to a Notion database or page.',
+  '文字起こし・要約・メモ・チャット履歴を Notion データベースまたはページへ同期します。':
+    'Sync transcripts, summaries, notes, and chat history to a Notion database or page.',
   'トークン保存済み': 'Token saved',
   'トークン未設定': 'Token not set',
   'Notion Integration Token': 'Notion Integration Token',
