@@ -6,7 +6,12 @@ html.android-runtime .app-shell {
 }
 
 html.android-runtime .sidebar {
-  padding-bottom: calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+  /* env() が 0 を返す WebView でもジェスチャーバーに下部ボタンを隠されないよう最低 24px 確保する。 */
+  padding-bottom: calc(var(--sp-3) + max(env(safe-area-inset-bottom, 0px), 24px));
+}
+
+html.android-runtime .sidebar:not(.collapsed) {
+  padding-left: calc(var(--sp-2) + env(safe-area-inset-left, 0px));
 }
 
 html.android-runtime .main-area {

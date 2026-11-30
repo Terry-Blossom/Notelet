@@ -70,6 +70,7 @@ button:disabled {
 .app-shell {
   display: flex;
   height: 100vh;
+  height: 100dvh;
   width: 100%;
   background-color: var(--bg-window);
 }
@@ -77,6 +78,8 @@ button:disabled {
 .sidebar {
   width: var(--sidebar-width);
   flex-shrink: 0;
+  min-height: 0;
+  overflow: hidden;
   background-color: var(--bg-window);
   display: flex;
   flex-direction: column;
@@ -132,6 +135,10 @@ button:disabled {
 }
 
 .nav-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -140,6 +147,7 @@ button:disabled {
 .nav-item {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: var(--sp-2);
   height: 32px;
   padding: 0 var(--sp-2);
@@ -168,6 +176,7 @@ button:disabled {
 
 .sidebar-footer {
   margin-top: auto;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
