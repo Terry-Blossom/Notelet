@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      include_windows:
+        description: "Include Windows build"
+        type: boolean
+        default: false
       include_macos_linux:
         description: "Include macOS and Linux builds"
         type: boolean
@@ -24,10 +28,11 @@ jobs:
 
   publish-release:
     needs: create-release
+    if: github.event_name == 'workflow_dispatch' && (inputs.include_windows == true || inputs.include_macos_linux == true)
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_macos_linux && '["windows-latest","macos-latest","macos-26-intel","ubuntu-22.04"]' || '["windows-latest"]') }}
+        os: ${{ fromJSON(inputs.include_macos_linux && inputs.include_windows && '["windows-latest","macos-latest","macos-26-intel","ubuntu-22.04"]' || inputs.include_macos_linux && '["macos-latest","macos-26-intel","ubuntu-22.04"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
