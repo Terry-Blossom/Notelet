@@ -68,6 +68,8 @@ pub enum AsrProviderKind {
     CloudGoogleStt,
     #[serde(rename = "cloud_google_ai_studio")]
     CloudGoogleAiStudio,
+    #[serde(rename = "cloud_soniox")]
+    CloudSoniox,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

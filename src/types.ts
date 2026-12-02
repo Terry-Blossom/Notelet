@@ -9,7 +9,8 @@ export type AsrProviderKind =
   | 'cloud_groq'
   | 'cloud_stepfun'
   | 'cloud_google'
-  | 'cloud_google_ai_studio';
+  | 'cloud_google_ai_studio'
+  | 'cloud_soniox';
 
 export interface AudioDeviceInfo {
   id: string;
@@ -437,6 +438,7 @@ export interface SecretStatus {
   stepfun_api_key?: boolean;
   google_stt_api_key?: boolean;
   google_ai_studio_api_key?: boolean;
+  soniox_api_key?: boolean;
   llm_openai_api_key: boolean;
   llm_openai_compatible_api_key: boolean;
   llm_anthropic_api_key: boolean;

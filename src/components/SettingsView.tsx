@@ -297,7 +297,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         keyName === 'groq_api_key' ||
         keyName === 'stepfun_api_key' ||
         keyName === 'google_stt_api_key' ||
-        keyName === 'google_ai_studio_api_key';
+        keyName === 'google_ai_studio_api_key' ||
+        keyName === 'soniox_api_key';
       if (isCloudAsrKey && !settings.allow_cloud_asr) {
         await onSaveSettings({ ...settings, allow_cloud_asr: true });
         flash(t('APIキーを保存し、クラウド音声認識を有効化しました'));
@@ -339,6 +340,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ? { key: 'google_stt_api_key', label: 'Google Cloud OAuth2 Token (ya29...)', saved: secretStatus?.google_stt_api_key }
         : m.provider === 'cloud_google_ai_studio'
         ? { key: 'google_ai_studio_api_key', label: 'Google AI Studio (Gemini) API Key (AIza...)', saved: secretStatus?.google_ai_studio_api_key }
+        : m.provider === 'cloud_soniox'
+        ? { key: 'soniox_api_key', label: 'Soniox API Key', saved: secretStatus?.soniox_api_key }
         : null;
 
     return (
@@ -1006,6 +1009,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         { id: 'cloud_groq', label: 'Groq' },
                         { id: 'cloud_deepgram', label: 'Deepgram' },
                         { id: 'cloud_stepfun', label: 'StepFun' },
+                        { id: 'cloud_soniox', label: 'Soniox' },
                       ].map((p) => (
                         <button
                           key={p.id}

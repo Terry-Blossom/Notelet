@@ -933,6 +933,7 @@ async fn start_recording(
                     | models::AsrProviderKind::CloudStepFun
                     | models::AsrProviderKind::CloudGoogleStt
                     | models::AsrProviderKind::CloudGoogleAiStudio
+                    | models::AsrProviderKind::CloudSoniox
             );
             if is_cloud_provider && !settings.allow_cloud_asr {
                 continue;
@@ -2036,6 +2037,7 @@ fn get_secret_status_cmd() -> serde_json::Value {
         "stepfun_api_key": secrets::has_secret("stepfun_api_key"),
         "google_stt_api_key": secrets::has_secret("google_stt_api_key"),
         "google_ai_studio_api_key": secrets::has_secret("google_ai_studio_api_key") || secrets::has_secret("llm_gemini_api_key"),
+        "soniox_api_key": secrets::has_secret("soniox_api_key"),
         "llm_openai_api_key": secrets::has_secret("llm_openai_api_key"),
         "llm_openai_compatible_api_key": secrets::has_secret("llm_openai_compatible_api_key"),
         "llm_anthropic_api_key": secrets::has_secret("llm_anthropic_api_key"),

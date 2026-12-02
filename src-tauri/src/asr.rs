@@ -673,6 +673,33 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             installed: true,
             data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
         },
+        AsrModelInfo {
+            id: "soniox-stt-async-v4".to_string(),
+            name: "Soniox Async v4 (クラウド・多言語・話者分離)".to_string(),
+            provider: AsrProviderKind::CloudSoniox,
+            is_local: false,
+            languages: vec![
+                "日本語".into(),
+                "英語".into(),
+                "多言語(自動判定)".into(),
+            ],
+            environment: "クラウド API (api.soniox.com)".into(),
+            memory_mb: 0,
+            license: "商用 API (Soniox)".into(),
+            size_mb: 0,
+            download_url: String::new(),
+            filename: String::new(),
+            supports_realtime: true,
+            supports_diarization: true,
+            is_compatible: secrets::has_secret("soniox_api_key"),
+            compatibility_reason: if secrets::has_secret("soniox_api_key") {
+                None
+            } else {
+                Some("Soniox APIキーが未設定です。".into())
+            },
+            installed: true,
+            data_handling: "録音音声ファイルを Soniox API (api.soniox.com) にアップロードして文字起こし（話者分離対応）し、取得後にリモート一時ファイルを削除します。".into(),
+        },
     ]
 }
 
@@ -1458,7 +1485,10 @@ pub async fn transcribe_wav_with_progress(
 
     // Split large (>12MB) recordings into <=12MB / <=4-minute chunks so Cloud ASR providers
     // (StepFun 50MB limit, OpenAI/Groq 25MB limit, HTTP timeouts) handle multi-hour recordings reliably.
-    if !model.is_local && model.provider != AsrProviderKind::CloudGoogleStt {
+    if !model.is_local
+        && model.provider != AsrProviderKind::CloudGoogleStt
+        && model.provider != AsrProviderKind::CloudSoniox
+    {
         let file_bytes = fs::metadata(wav_path).map(|m| m.len()).unwrap_or(0);
         if file_bytes > 12 * 1024 * 1024 {
             if let Ok((sample_rate, channels, all_samples)) = decode_wav_to_pcm_i16(wav_path) {
@@ -2387,6 +2417,337 @@ pub async fn transcribe_wav_with_progress(
                 }
             }
             Ok((segs, false, model.name))
+        }
+        AsrProviderKind::CloudSoniox => {
+            let api_key = secrets::get_secret("soniox_api_key")?
+                .ok_or_else(|| {
+                    "Soniox APIキーが未設定です。設定＞音声認識＞クラウド API＞Soniox から登録してください。"
+                        .to_string()
+                })?;
+            let api_key = api_key.trim().to_string();
+            let (local_wav, should_cleanup) = ensure_local_wav(wav_path).await?;
+            let bytes_res = fs::read(&local_wav);
+            let file_name = local_wav
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("recording.wav")
+                .to_string();
+            if should_cleanup {
+                let _ = fs::remove_file(&local_wav);
+            }
+            let bytes = bytes_res.map_err(|e| format!("音声読み込み失敗: {e}"))?;
+
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 25,
+                        "label": "Soniox へ音声をアップロード中..."
+                    }),
+                );
+            }
+
+            let client = cloud_http_client();
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name(file_name)
+                .mime_str("audio/wav")
+                .map_err(|e| format!("Soniox リクエスト構築失敗: {e}"))?;
+            let form = reqwest::multipart::Form::new().part("file", part);
+            let upload_resp = client
+                .post("https://api.soniox.com/v1/files")
+                .bearer_auth(&api_key)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| format!("Soniox ファイルアップロード通信エラー: {e}"))?;
+            if !upload_resp.status().is_success() {
+                let status = upload_resp.status();
+                let body = upload_resp.text().await.unwrap_or_default();
+                return Err(format!("Soniox ファイルアップロードエラー ({status}): {body}"));
+            }
+            let upload_json: Value = upload_resp
+                .json()
+                .await
+                .map_err(|e| format!("Soniox アップロード応答の解析失敗: {e}"))?;
+            let file_id = upload_json
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Soniox アップロード応答に file id がありません。".to_string())?
+                .to_string();
+
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 40,
+                        "label": "Soniox 文字起こしジョブを作成中..."
+                    }),
+                );
+            }
+
+            let mut create_body = serde_json::json!({
+                "model": "stt-async-v4",
+                "file_id": file_id,
+                "enable_speaker_diarization": true,
+                "enable_language_identification": true,
+            });
+            if settings.language != "auto" && !settings.language.is_empty() {
+                create_body["language_hints"] = serde_json::json!([settings.language]);
+            }
+            let terms: Vec<&str> = dictionary
+                .iter()
+                .map(|d| d.term.trim())
+                .filter(|t| !t.is_empty())
+                .take(500)
+                .collect();
+            if !terms.is_empty() {
+                create_body["context"] = serde_json::json!({ "terms": terms });
+            }
+
+            let create_resp = client
+                .post("https://api.soniox.com/v1/transcriptions")
+                .bearer_auth(&api_key)
+                .json(&create_body)
+                .send()
+                .await
+                .map_err(|e| format!("Soniox ジョブ作成通信エラー: {e}"))?;
+            if !create_resp.status().is_success() {
+                let status = create_resp.status();
+                let body = create_resp.text().await.unwrap_or_default();
+                let _ = client
+                    .delete(format!("https://api.soniox.com/v1/files/{file_id}"))
+                    .bearer_auth(&api_key)
+                    .send()
+                    .await;
+                return Err(format!("Soniox ジョブ作成エラー ({status}): {body}"));
+            }
+            let create_json: Value = create_resp
+                .json()
+                .await
+                .map_err(|e| format!("Soniox ジョブ作成応答の解析失敗: {e}"))?;
+            let transcription_id = create_json
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Soniox ジョブ応答に transcription id がありません。".to_string())?
+                .to_string();
+
+            let mut completed = false;
+            for attempt in 0..600u32 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                }
+                if let Some((app, note_id)) = progress_target {
+                    let pct = (45 + ((attempt.min(40) * 40) / 40)) as u8;
+                    let _ = app.emit(
+                        "asr-transcribe-progress",
+                        serde_json::json!({
+                            "note_id": note_id,
+                            "progress": pct,
+                            "label": "Soniox で文字起こし中..."
+                        }),
+                    );
+                }
+                let poll_resp = client
+                    .get(format!(
+                        "https://api.soniox.com/v1/transcriptions/{transcription_id}"
+                    ))
+                    .bearer_auth(&api_key)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Soniox ステータス取得通信エラー: {e}"))?;
+                if !poll_resp.status().is_success() {
+                    let status = poll_resp.status();
+                    let body = poll_resp.text().await.unwrap_or_default();
+                    return Err(format!("Soniox ステータス取得エラー ({status}): {body}"));
+                }
+                let poll_json: Value = poll_resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("Soniox ステータス解析失敗: {e}"))?;
+                let job_status = poll_json
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if job_status == "completed" {
+                    completed = true;
+                    break;
+                }
+                if job_status == "error" || job_status == "failed" {
+                    let err_msg = poll_json
+                        .get("error_message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("不明なエラー");
+                    let _ = client
+                        .delete(format!(
+                            "https://api.soniox.com/v1/transcriptions/{transcription_id}"
+                        ))
+                        .bearer_auth(&api_key)
+                        .send()
+                        .await;
+                    let _ = client
+                        .delete(format!("https://api.soniox.com/v1/files/{file_id}"))
+                        .bearer_auth(&api_key)
+                        .send()
+                        .await;
+                    return Err(format!("Soniox 文字起こしエラー: {err_msg}"));
+                }
+            }
+            if !completed {
+                return Err("Soniox 文字起こしがタイムアウトしました。".to_string());
+            }
+
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 88,
+                        "label": "文字起こし結果を取得中..."
+                    }),
+                );
+            }
+
+            let tr_resp = client
+                .get(format!(
+                    "https://api.soniox.com/v1/transcriptions/{transcription_id}/transcript"
+                ))
+                .bearer_auth(&api_key)
+                .send()
+                .await
+                .map_err(|e| format!("Soniox 結果取得通信エラー: {e}"))?;
+            if !tr_resp.status().is_success() {
+                let status = tr_resp.status();
+                let body = tr_resp.text().await.unwrap_or_default();
+                return Err(format!("Soniox 結果取得エラー ({status}): {body}"));
+            }
+            let tr_json: Value = tr_resp
+                .json()
+                .await
+                .map_err(|e| format!("Soniox 結果解析失敗: {e}"))?;
+
+            // Best-effort cleanup of remote transcription and uploaded file
+            let _ = client
+                .delete(format!(
+                    "https://api.soniox.com/v1/transcriptions/{transcription_id}"
+                ))
+                .bearer_auth(&api_key)
+                .send()
+                .await;
+            let _ = client
+                .delete(format!("https://api.soniox.com/v1/files/{file_id}"))
+                .bearer_auth(&api_key)
+                .send()
+                .await;
+
+            let mut segs: Vec<TranscriptSegment> = Vec::new();
+            if let Some(tokens) = tr_json.get("tokens").and_then(|v| v.as_array()) {
+                let mut cur_text = String::new();
+                let mut cur_speaker = String::new();
+                let mut cur_start_ms: u64 = 0;
+                let mut cur_end_ms: u64 = 0;
+
+                for tok in tokens {
+                    let t_text = tok.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if t_text.is_empty() || t_text == "<end>" {
+                        continue;
+                    }
+                    let t_start = tok.get("start_ms").and_then(|v| v.as_u64()).unwrap_or(cur_end_ms);
+                    let t_end = tok.get("end_ms").and_then(|v| v.as_u64()).unwrap_or(t_start);
+                    let t_speaker = tok
+                        .get("speaker")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| v.as_u64().map(|n| format!("話者{n}")))
+                        })
+                        .unwrap_or_default();
+
+                    let speaker_changed =
+                        !cur_text.is_empty() && !t_speaker.is_empty() && t_speaker != cur_speaker;
+                    let gap_too_long =
+                        !cur_text.is_empty() && t_start.saturating_sub(cur_end_ms) > 800;
+
+                    if speaker_changed || gap_too_long {
+                        let trimmed = cur_text.trim().to_string();
+                        if !trimmed.is_empty() && !is_silence_hallucination(&trimmed) {
+                            segs.push(TranscriptSegment {
+                                id: Uuid::new_v4().to_string(),
+                                start_ms: cur_start_ms,
+                                end_ms: cur_end_ms.max(cur_start_ms + 100),
+                                speaker: cur_speaker.clone(),
+                                text: trimmed,
+                            });
+                        }
+                        cur_text.clear();
+                        cur_start_ms = t_start;
+                        cur_speaker = t_speaker.clone();
+                    }
+
+                    if cur_text.is_empty() {
+                        cur_start_ms = t_start;
+                        cur_speaker = t_speaker;
+                    }
+                    cur_text.push_str(t_text);
+                    cur_end_ms = cur_end_ms.max(t_end);
+
+                    let ends_sentence = t_text.ends_with('。')
+                        || t_text.ends_with('！')
+                        || t_text.ends_with('？')
+                        || t_text.ends_with('.')
+                        || t_text.ends_with('!')
+                        || t_text.ends_with('?');
+                    if (ends_sentence && cur_text.chars().count() >= 12)
+                        || cur_text.chars().count() >= 80
+                    {
+                        let trimmed = cur_text.trim().to_string();
+                        if !trimmed.is_empty() && !is_silence_hallucination(&trimmed) {
+                            segs.push(TranscriptSegment {
+                                id: Uuid::new_v4().to_string(),
+                                start_ms: cur_start_ms,
+                                end_ms: cur_end_ms.max(cur_start_ms + 100),
+                                speaker: cur_speaker.clone(),
+                                text: trimmed,
+                            });
+                        }
+                        cur_text.clear();
+                    }
+                }
+                let trimmed = cur_text.trim().to_string();
+                if !trimmed.is_empty() && !is_silence_hallucination(&trimmed) {
+                    segs.push(TranscriptSegment {
+                        id: Uuid::new_v4().to_string(),
+                        start_ms: cur_start_ms,
+                        end_ms: cur_end_ms.max(cur_start_ms + 100),
+                        speaker: cur_speaker,
+                        text: trimmed,
+                    });
+                }
+            } else if let Some(text) = tr_json.get("text").and_then(|v| v.as_str()) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && !is_silence_hallucination(trimmed) {
+                    segs.push(TranscriptSegment {
+                        id: Uuid::new_v4().to_string(),
+                        start_ms: 0,
+                        end_ms: 1000,
+                        speaker: String::new(),
+                        text: trimmed.to_string(),
+                    });
+                }
+            }
+
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 90,
+                        "label": "文字起こし結果を整形中..."
+                    }),
+                );
+            }
+            Ok((segs, true, model.name))
         }
     }
 }
