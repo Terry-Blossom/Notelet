@@ -278,6 +278,9 @@ describe('SyncSettingsPanel', () => {
         onSetSecret={vi.fn()}
         onExportAll={vi.fn()}
         onPurgeAll={vi.fn()}
+        folders={[]}
+        notes={[]}
+        onImportNotes={vi.fn()}
       />
     );
 

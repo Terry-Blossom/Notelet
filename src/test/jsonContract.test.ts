@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
 import { AppSettings } from '../types';
+import libRs from '../../src-tauri/src/lib.rs?raw';
 
 const baseSettings = {
-  plan_tier: 'free',
+  plan_tier: 'enterprise',
   active_asr_model_id: '',
-  active_asr_provider: 'none',
+  active_asr_provider: 'local_whisper',
   language: 'ja',
   ui_language: 'ja',
   allow_cloud_asr: false,
@@ -42,7 +42,6 @@ describe('TS/Rust settings JSON contract', () => {
   });
 
   it('keeps Rust app_settings contract list aligned with frontend field', () => {
-    const libRs = readFileSync('src-tauri/src/lib.rs', 'utf8');
     expect(libRs).toContain('"asr_custom_endpoint"');
   });
 });
