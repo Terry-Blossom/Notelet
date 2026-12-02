@@ -19,6 +19,12 @@ import { formatDateTime, sanitizeUserErrorText } from '../../lib/format';
 import { t } from '../../i18n';
 
 const FIELD_LABEL_CANONICAL_MAP: Record<string, string> = {
+  'sync.tailscale.server_url': 'Notelet-Server URL (Tailscale)',
+  'sync.tailscale.serverUrl': 'Notelet-Server URL (Tailscale)',
+  server_url: 'Notelet-Server URL (Tailscale)',
+  'sync.tailscale.auth_token': '認証トークン（任意）',
+  'sync.tailscale.authToken': '認証トークン（任意）',
+  auth_token: '認証トークン（任意）',
   'sync.d1.account_id': 'アカウント ID',
   'sync.d1.accountId': 'アカウント ID',
   'd1.account_id': 'アカウント ID',

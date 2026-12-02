@@ -61,7 +61,6 @@ import { t } from '../i18n';
 import { useTauriEvent } from '../lib/tauriEvents';
 import { NoteChatPopup } from './note-editor/NoteChatPopup';
 import { NoteMemoPanel } from './note-editor/NoteMemoPanel';
-import { NoteRecordingPill } from './note-editor/NoteRecordingPill';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
@@ -718,8 +717,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     if (note.segments.length > 0 || note.duration_sec > 0) return 'completed';
     return 'idle';
   }, [isRecording, isProcessing, note.segments.length, note.duration_sec]);
-
-  const hasCompletedAudio = phase === 'completed' && Boolean(note.audio_path);
 
   // Announce phase transitions politely
   const prevPhaseRef = useRef<NotePhase>(phase);
@@ -2374,7 +2371,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               </div>
             )}
 
-            {mobileLayout && phase === 'recording' && (() => {
+            {phase === 'recording' && (() => {
               const wf = recordingStatus?.waveform ?? [];
               const rms = isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms;
               const barValues = [0.65, 1.0, 0.85, 0.55].map((scale, idx) => {
@@ -2408,7 +2405,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               );
             })()}
 
-            {mobileLayout && phase !== 'recording' && phase !== 'processing' && (() => {
+            {phase !== 'recording' && phase !== 'processing' && (() => {
               const isResume =
                 phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path);
               return (
@@ -2560,18 +2557,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           </div>
 
           <div className="note-toolbar-right">
-            {/* Recording / Processing / Completed Pill */}
-            <NoteRecordingPill
-              phase={phase}
-              hasAudioPath={hasCompletedAudio}
-              isExternalRecording={isExternalRecording}
-              isMobile={mobileLayout}
-              levelRms={isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms}
-              waveform={recordingStatus?.waveform ?? []}
-              timerMs={timerMs}
-              onRecordButtonClick={handleRecordButtonClick}
-            />
-
             {/* Share Pill (portaled next to topbar search button when available) */}
             {(() => {
               const shareControl = (

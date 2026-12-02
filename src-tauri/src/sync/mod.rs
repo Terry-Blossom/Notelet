@@ -2,6 +2,7 @@
 
 pub mod d1;
 pub mod engine;
+pub mod tailscale;
 
 use crate::secrets;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -82,6 +83,11 @@ pub fn normalize_provider_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         "none".to_string()
+    } else if trimmed.eq_ignore_ascii_case("tailscale")
+        || trimmed.eq_ignore_ascii_case("notelet_server")
+        || trimmed.eq_ignore_ascii_case("notelet-server")
+    {
+        tailscale::PROVIDER_ID.to_string()
     } else if trimmed.eq_ignore_ascii_case("cloudflare_d1") || trimmed.eq_ignore_ascii_case("d1") {
         d1::PROVIDER_ID.to_string()
     } else {
@@ -89,10 +95,9 @@ pub fn normalize_provider_id(raw: &str) -> String {
     }
 }
 
-/// 登録済み同期プロバイダ一覧を返す。
-/// 新プロバイダは SyncProvider 実装 + ここへの 1 行追加（と build() への 1 分岐追加）で拡張できる。
+/// 登録済み同期プロバイダ一覧を返す（Tailscale 経由の Notelet-Server）。
 pub fn providers() -> Vec<ProviderInfo> {
-    vec![d1::provider_info()]
+    vec![tailscale::provider_info()]
 }
 
 pub fn find_provider_info(provider_id: &str) -> Option<ProviderInfo> {
@@ -113,10 +118,11 @@ pub fn build(
     let normalized = normalize_provider_id(provider_id);
     match normalized.as_str() {
         "none" => Ok(None),
-        d1::PROVIDER_ID => Ok(Some(Box::new(d1::D1Provider::from_config(
+        tailscale::PROVIDER_ID => Ok(Some(Box::new(tailscale::TailscaleServerProvider::from_config(
             values,
             provider_secrets,
         )?))),
+        d1::PROVIDER_ID => Ok(None),
         other => Err(format!("未対応の同期プロバイダです: {other}")),
     }
 }

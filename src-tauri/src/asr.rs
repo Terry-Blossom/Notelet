@@ -3389,7 +3389,11 @@ pub async fn transcribe_chunk_async(
         if !settings.allow_cloud_asr {
             return Ok(String::new());
         }
-        let (segs, _, _) = transcribe_wav(chunk_wav, settings, dictionary).await?;
+        let (segs, _, _) = if model.provider == AsrProviderKind::CloudSoniox {
+            transcribe_soniox_realtime_wav(chunk_wav, settings, dictionary).await?
+        } else {
+            transcribe_wav(chunk_wav, settings, dictionary).await?
+        };
         let joined = segs
             .into_iter()
             .map(|s| s.text.trim().to_string())
@@ -3878,6 +3882,10 @@ mod tests {
         assert_eq!(normalize_soniox_async_model("stt-rt-v6"), "stt-async-v6");
         assert_eq!(normalize_soniox_async_model("stt-rt-v4"), "stt-async-v4");
         assert_eq!(normalize_soniox_async_model("stt-async-v6"), "stt-async-v6");
+
+        assert_eq!(normalize_soniox_rt_model(""), "stt-rt-v6");
+        assert_eq!(normalize_soniox_rt_model("stt-async-v6"), "stt-rt-v6");
+        assert_eq!(normalize_soniox_rt_model("stt-rt-v6"), "stt-rt-v6");
     }
 }
 
@@ -3892,4 +3900,211 @@ fn normalize_soniox_async_model(raw: &str) -> String {
         return format!("stt-async-{rest}");
     }
     trimmed.to_string()
+}
+
+/// Soniox のリアルタイム文字起こしは WebSocket API (`wss://stt-rt.soniox.com/transcribe-websocket`) を使用するため、
+/// Async 用モデル（`stt-async-*`）が指定された場合は対応する `stt-rt-*` へ自動正規化する。
+pub fn normalize_soniox_rt_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "stt-rt-v6".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("stt-async-") {
+        return format!("stt-rt-{rest}");
+    }
+    trimmed.to_string()
+}
+
+/// Soniox Real-time WebSocket API (`wss://stt-rt.soniox.com/transcribe-websocket`) を使って
+/// ライブ録音チャンクをリアルタイム文字起こしする。
+pub async fn transcribe_soniox_realtime_wav(
+    wav_path: &Path,
+    settings: &AppSettings,
+    dictionary: &[DictionaryEntry],
+) -> Result<(Vec<TranscriptSegment>, bool, String), String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderValue, AUTHORIZATION},
+        Message,
+    };
+
+    let api_key = secrets::get_secret("soniox_api_key")?.ok_or_else(|| {
+        "Soniox APIキーが未設定です。設定＞音声認識＞クラウド API＞Soniox から登録してください。"
+            .to_string()
+    })?;
+    let api_key = api_key.trim().to_string();
+    let wav_bytes = fs::read(wav_path).map_err(|e| format!("音声読み込み失敗: {e}"))?;
+    if wav_bytes.is_empty() {
+        return Ok((Vec::new(), true, "Soniox Realtime".to_string()));
+    }
+
+    let rt_model = normalize_soniox_rt_model(&settings.asr_custom_model);
+    let mut req = "wss://stt-rt.soniox.com/transcribe-websocket"
+        .into_client_request()
+        .map_err(|e| format!("Soniox WebSocket リクエスト構築失敗: {e}"))?;
+    let auth_val = HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .map_err(|e| format!("Soniox Authorization ヘッダ不正: {e}"))?;
+    req.headers_mut().insert(AUTHORIZATION, auth_val);
+
+    let (mut ws, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "Soniox WebSocket 接続がタイムアウトしました。".to_string())?
+    .map_err(|e| format!("Soniox WebSocket 接続エラー: {e}"))?;
+
+    let mut config = serde_json::json!({
+        "model": rt_model,
+        "audio_format": "auto",
+        "enable_speaker_diarization": true,
+        "enable_language_identification": true,
+    });
+    if settings.language != "auto" && !settings.language.is_empty() {
+        config["language_hints"] = serde_json::json!([settings.language]);
+    }
+    let terms: Vec<&str> = dictionary
+        .iter()
+        .map(|d| d.term.trim())
+        .filter(|t| !t.is_empty())
+        .take(500)
+        .collect();
+    if !terms.is_empty() {
+        config["context"] = serde_json::json!({ "terms": terms });
+    }
+
+    ws.send(Message::Text(config.to_string()))
+        .await
+        .map_err(|e| format!("Soniox WebSocket 設定送信エラー: {e}"))?;
+
+    // Binary frames must be <= 2,097,144 bytes
+    for chunk in wav_bytes.chunks(1_048_576) {
+        ws.send(Message::Binary(chunk.to_vec()))
+            .await
+            .map_err(|e| format!("Soniox WebSocket 音声送信エラー: {e}"))?;
+    }
+    // Empty text frame gracefully signals end of audio stream
+    ws.send(Message::Text(String::new()))
+        .await
+        .map_err(|e| format!("Soniox WebSocket 終了送信エラー: {e}"))?;
+
+    let mut final_tokens: Vec<serde_json::Value> = Vec::new();
+    let mut provisional_tokens: Vec<serde_json::Value> = Vec::new();
+
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while let Some(msg_res) = ws.next().await {
+            let msg = msg_res.map_err(|e| format!("Soniox WebSocket 受信エラー: {e}"))?;
+            match msg {
+                Message::Text(txt) => {
+                    let v: serde_json::Value = match serde_json::from_str(&txt) {
+                        Ok(parsed) => parsed,
+                        Err(_) => continue,
+                    };
+                    if let Some(err_code) = v.get("error_code").and_then(|c| c.as_u64()) {
+                        let err_msg = v
+                            .get("error_message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("Unknown error");
+                        return Err(format!("Soniox WebSocket エラー ({err_code}): {err_msg}"));
+                    }
+                    if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
+                        let mut current_non_final = Vec::new();
+                        for tok in tokens {
+                            if tok.get("is_final").and_then(|f| f.as_bool()) == Some(true) {
+                                final_tokens.push(tok.clone());
+                            } else {
+                                current_non_final.push(tok.clone());
+                            }
+                        }
+                        if !current_non_final.is_empty() {
+                            provisional_tokens = current_non_final;
+                        }
+                    }
+                    if v.get("finished").and_then(|f| f.as_bool()) == Some(true) {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "Soniox WebSocket 応答がタイムアウトしました。".to_string())?;
+    read_res?;
+
+    let _ = ws.close(None).await;
+
+    let combined: Vec<serde_json::Value> = if !final_tokens.is_empty() {
+        final_tokens
+    } else {
+        provisional_tokens
+    };
+
+    let mut segs: Vec<TranscriptSegment> = Vec::new();
+    let mut cur_speaker = String::new();
+    let mut cur_text = String::new();
+    let mut cur_start_ms: u64 = 0;
+    let mut cur_end_ms: u64 = 0;
+    let mut has_cur = false;
+
+    for tok in combined {
+        let tok_text = tok.get("text").and_then(|t| t.as_str()).unwrap_or("");
+        if tok_text.is_empty() {
+            continue;
+        }
+        let spk = tok
+            .get("speaker")
+            .and_then(|s| {
+                s.as_str()
+                    .map(|x| x.to_string())
+                    .or_else(|| s.as_u64().map(|n| n.to_string()))
+            })
+            .map(|s| format!("Speaker {s}"))
+            .unwrap_or_default();
+        let start_ms = tok.get("start_ms").and_then(|v| v.as_u64()).unwrap_or(cur_end_ms);
+        let end_ms = tok.get("end_ms").and_then(|v| v.as_u64()).unwrap_or(start_ms + 200);
+
+        if has_cur && spk != cur_speaker {
+            let trimmed = cur_text.trim().to_string();
+            if !trimmed.is_empty() {
+                segs.push(TranscriptSegment {
+                    id: Uuid::new_v4().to_string(),
+                    start_ms: cur_start_ms,
+                    end_ms: cur_end_ms.max(cur_start_ms + 200),
+                    speaker: cur_speaker.clone(),
+                    text: trimmed,
+                });
+            }
+            cur_text.clear();
+            has_cur = false;
+        }
+
+        if !has_cur {
+            cur_speaker = spk;
+            cur_start_ms = start_ms;
+            cur_end_ms = end_ms;
+            has_cur = true;
+        } else {
+            cur_end_ms = cur_end_ms.max(end_ms);
+        }
+        cur_text.push_str(tok_text);
+    }
+
+    if has_cur {
+        let trimmed = cur_text.trim().to_string();
+        if !trimmed.is_empty() {
+            segs.push(TranscriptSegment {
+                id: Uuid::new_v4().to_string(),
+                start_ms: cur_start_ms,
+                end_ms: cur_end_ms.max(cur_start_ms + 200),
+                speaker: cur_speaker,
+                text: trimmed,
+            });
+        }
+    }
+
+    Ok((segs, true, format!("Soniox Realtime ({rt_model})")))
 }

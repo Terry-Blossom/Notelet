@@ -393,7 +393,7 @@ describe('Regression fixes for #25-#31', () => {
     render(<App />);
     await screen.findByText('元のタイトル');
     fireEvent.click(screen.getByRole('button', { name: 'ノート' }));
-    fireEvent.click(await screen.findByRole('button', { name: '再録音' }));
+    fireEvent.click(await screen.findByRole('button', { name: '録音を再開' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('選択中のASRモデルを確認できません');
     expect(screen.getByRole('dialog', { name: '設定' })).toBeInTheDocument();
@@ -483,11 +483,11 @@ describe('Regression fixes for #25-#31', () => {
     render(<App />);
     await screen.findByText('元のタイトル');
     fireEvent.click(screen.getByRole('button', { name: 'ノート' }));
-    await screen.findByRole('button', { name: '再録音' });
+    await screen.findByRole('button', { name: '録音を再開' });
 
     // #28: Additional recording returns 0 segments -> existing 2 segments remain intact
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '再録音' }));
+      fireEvent.click(screen.getByRole('button', { name: '録音を再開' }));
     });
     const stopBtn = await screen.findByRole('button', { name: '停止' });
     await act(async () => {

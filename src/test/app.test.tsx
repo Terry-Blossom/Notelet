@@ -192,17 +192,14 @@ describe('App & Views', () => {
       />
     );
 
-    // Desktop keeps classic horizontal recording bar without minimal metadata pill
-    expect(screen.getByRole('button', { name: '録音を停止' })).toBeInTheDocument();
-    expect(container.querySelector('.note-meta-recording-pill')).not.toBeInTheDocument();
+    // Unified UI: desktop uses the same minimal recording pill with volume bars and timer
+    expect(container.querySelector('.note-meta-recording-pill')).toBeInTheDocument();
+    expect(screen.getByRole('status', { name: '録音中' })).toHaveTextContent('01:05');
 
-    const completedNote: Note = {
-      ...note,
-      segments: [{ id: 'seg-1', speaker: 'You', start_ms: 0, end_ms: 1000, text: 'テスト発話' }],
-    };
+    // Idle note shows 録音開始 button
     rerender(
       <NoteEditorView
-        note={completedNote}
+        note={note}
         settings={baseSettings}
         recipes={[]}
         secretStatus={null}
@@ -222,10 +219,37 @@ describe('App & Views', () => {
         onGoSettings={vi.fn()}
       />
     );
+    expect(screen.getByRole('button', { name: '録音を開始' })).toHaveTextContent('録音開始');
 
-    expect(screen.queryByText('文字起こし済み')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '録音を再生' })).not.toBeInTheDocument();
+    // Processing state does not render horizontal processing pill
+    rerender(
+      <NoteEditorView
+        note={note}
+        settings={baseSettings}
+        recipes={[]}
+        secretStatus={null}
+        transcribing
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+    expect(screen.queryByText('文字起こし中…')).not.toBeInTheDocument();
 
+    const completedNote: Note = {
+      ...note,
+      segments: [{ id: 'seg-1', speaker: 'You', start_ms: 0, end_ms: 1000, text: 'テスト発話' }],
+    };
     rerender(
       <NoteEditorView
         note={{ ...completedNote, audio_path: '/tmp/test.wav' }}
@@ -249,12 +273,12 @@ describe('App & Views', () => {
       />
     );
     expect(screen.queryByRole('button', { name: '録音を再生' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '再録音' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '録音を再開' })).toHaveTextContent('録音再開');
 
     // Re-record starts recording directly without confirmation popup
-    fireEvent.click(screen.getByRole('button', { name: '再録音' }));
+    fireEvent.click(screen.getByRole('button', { name: '録音を再開' }));
     expect(screen.queryByText('録音をやり直しますか？')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '録音を停止' })).toBeInTheDocument();
+    expect(screen.getByRole('status', { name: '録音中' })).toBeInTheDocument();
   });
 
   it('shows all notes and sync status indicators', () => {

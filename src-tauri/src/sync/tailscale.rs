@@ -1,0 +1,286 @@
+use super::{
+    redact_secret, BoxFuture, PresenceInfo, ProviderField, ProviderInfo, RemoteChatRecord,
+    RemoteNote, SyncProvider,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+pub const PROVIDER_ID: &str = "tailscale";
+
+pub fn provider_info() -> ProviderInfo {
+    ProviderInfo {
+        id: PROVIDER_ID.to_string(),
+        name: "Notelet-Server (Tailscale)".to_string(),
+        fields: vec![
+            ProviderField {
+                key: "server_url".to_string(),
+                label_key: "sync.tailscale.serverUrl".to_string(),
+                kind: "text".to_string(),
+                required: true,
+            },
+            ProviderField {
+                key: "auth_token".to_string(),
+                label_key: "sync.tailscale.authToken".to_string(),
+                kind: "secret".to_string(),
+                required: false,
+            },
+        ],
+    }
+}
+
+pub struct TailscaleServerProvider {
+    client: reqwest::Client,
+    base_url: String,
+    auth_token: String,
+}
+
+impl TailscaleServerProvider {
+    pub fn from_config(
+        values: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let raw_url = values
+            .get("server_url")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if raw_url.is_empty()
+            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
+        {
+            return Err(
+                "Notelet-Server の URL を http:// または https:// から入力してください（例: http://100.x.y.z:8765）。"
+                    .to_string(),
+            );
+        }
+        let base_url = raw_url.trim_end_matches('/').to_string();
+        let auth_token = secrets
+            .get("auth_token")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Ok(Self {
+            client,
+            base_url,
+            auth_token,
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.auth_token.is_empty() {
+            req
+        } else {
+            req.bearer_auth(&self.auth_token)
+        }
+    }
+
+    fn sanitize(&self, msg: String) -> String {
+        if self.auth_token.is_empty() {
+            msg
+        } else {
+            redact_secret(&msg, &self.auth_token)
+        }
+    }
+}
+
+impl SyncProvider for TailscaleServerProvider {
+    fn info(&self) -> ProviderInfo {
+        provider_info()
+    }
+
+    fn ensure_schema(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn test_connection(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let url = format!("{}/health", self.base_url);
+            let resp = self
+                .apply_auth(self.client.get(&url))
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server 接続エラー: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(self.sanitize(format!(
+                    "Notelet-Server がエラーを返しました ({})",
+                    resp.status()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn push_notes<'a>(&'a self, notes: &'a [RemoteNote]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if notes.is_empty() {
+                return Ok(());
+            }
+            let url = format!("{}/api/sync/notes", self.base_url);
+            let resp = self
+                .apply_auth(self.client.post(&url).json(&json!({ "notes": notes })))
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server 送信エラー: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(self.sanitize(format!(
+                    "Notelet-Server 同期エラー ({status}): {body}"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn pull_notes_since(
+        &self,
+        cursor: Option<String>,
+    ) -> BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
+        Box::pin(async move {
+            let url = format!("{}/api/sync/notes", self.base_url);
+            let resp = self
+                .apply_auth(
+                    self.client
+                        .post(&url)
+                        .json(&json!({ "notes": [], "cursor": cursor })),
+                )
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server 取得エラー: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(self.sanitize(format!(
+                    "Notelet-Server 取得エラー ({status}): {body}"
+                )));
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server 応答解析エラー: {e}")))?;
+            let notes: Vec<RemoteNote> = v
+                .get("notes")
+                .cloned()
+                .and_then(|arr| serde_json::from_value(arr).ok())
+                .unwrap_or_default();
+            let new_cursor = v
+                .get("cursor")
+                .and_then(|c| c.as_str())
+                .map(str::to_string);
+            Ok((notes, new_cursor))
+        })
+    }
+
+    fn fetch_note<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<RemoteNote>, String>> {
+        let note_id = id.to_string();
+        Box::pin(async move {
+            let url = format!("{}/api/notes/{}", self.base_url, note_id);
+            let resp = self
+                .apply_auth(self.client.get(&url))
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server ノート取得エラー: {e}")))?;
+            if !resp.status().is_success() {
+                return Ok(None);
+            }
+            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            Ok(v.get("note")
+                .cloned()
+                .and_then(|n| serde_json::from_value(n).ok()))
+        })
+    }
+
+    fn push_chats<'a>(&'a self, chats: &'a [RemoteChatRecord]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if chats.is_empty() {
+                return Ok(());
+            }
+            let url = format!("{}/api/sync/chats", self.base_url);
+            let resp = self
+                .apply_auth(self.client.post(&url).json(&json!({ "chats": chats })))
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server チャット送信エラー: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(self.sanitize(format!(
+                    "Notelet-Server チャット同期エラー ({})",
+                    resp.status()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn pull_chats(&self) -> BoxFuture<'_, Result<Vec<RemoteChatRecord>, String>> {
+        Box::pin(async move {
+            let url = format!("{}/api/sync/chats", self.base_url);
+            let resp = self
+                .apply_auth(self.client.post(&url).json(&json!({ "chats": [] })))
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server チャット取得エラー: {e}")))?;
+            if !resp.status().is_success() {
+                return Ok(Vec::new());
+            }
+            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            Ok(v.get("chats")
+                .cloned()
+                .and_then(|c| serde_json::from_value(c).ok())
+                .unwrap_or_default())
+        })
+    }
+
+    fn upsert_presence(&self, presence: PresenceInfo) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let url = format!("{}/api/presence", self.base_url);
+            let _ = self
+                .apply_auth(self.client.post(&url).json(&presence))
+                .send()
+                .await;
+            Ok(())
+        })
+    }
+
+    fn clear_presence<'a>(
+        &'a self,
+        note_id: &'a str,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let nid = note_id.to_string();
+        let did = device_id.to_string();
+        Box::pin(async move {
+            let url = format!("{}/api/presence", self.base_url);
+            let _ = self
+                .apply_auth(
+                    self.client
+                        .delete(&url)
+                        .query(&[("note_id", nid), ("device_id", did)]),
+                )
+                .send()
+                .await;
+            Ok(())
+        })
+    }
+
+    fn list_presence(&self) -> BoxFuture<'_, Result<Vec<PresenceInfo>, String>> {
+        Box::pin(async move {
+            let url = format!("{}/api/presence", self.base_url);
+            let resp = self
+                .apply_auth(self.client.get(&url))
+                .send()
+                .await
+                .map_err(|e| self.sanitize(format!("プレゼンス取得エラー: {e}")))?;
+            if !resp.status().is_success() {
+                return Ok(Vec::new());
+            }
+            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            Ok(v.get("presences")
+                .cloned()
+                .and_then(|p| serde_json::from_value(p).ok())
+                .unwrap_or_default())
+        })
+    }
+}

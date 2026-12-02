@@ -64,12 +64,7 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
     }
 
     if (phase === 'processing') {
-      return (
-        <div className="note-rec-pill">
-          <NoteWaveform mode="processing" />
-          <span className="note-status-label">{t('文字起こし中…')}</span>
-        </div>
-      );
+      return null;
     }
 
     if (phase === 'completed' && hasAudioPath) {

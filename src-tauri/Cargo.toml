@@ -32,6 +32,8 @@ dirs = "6"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
