@@ -669,6 +669,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="settings-row">
+                  <label htmlFor="pref-realtime-transcription" className="settings-row-label" style={{ cursor: 'pointer' }}>
+                    <span className="settings-row-title">
+                      {t('リアルタイム文字起こしを有効にする')}
+                    </span>
+                    <span className="text-muted">
+                      {t('ON: 録音中に 1 セッション WebSocket でリアルタイム文字起こし（完了後の二重送信なし）。OFF: 非リアルタイム（録音停止後にまとめて文字起こし）。')}
+                    </span>
+                  </label>
+                  <div className="settings-row-control">
+                    <input
+                      id="pref-realtime-transcription"
+                      type="checkbox"
+                      checked={settings.realtime_transcription_enabled !== false}
+                      onChange={(e) => update({ realtime_transcription_enabled: e.target.checked })}
+                    />
+                  </div>
+                </div>
+
+                <div className="settings-row">
                   <div className="settings-row-label">
                     <span className="settings-row-title">{t('録音ソース')}</span>
                     <span className="text-muted">

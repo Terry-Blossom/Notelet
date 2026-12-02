@@ -19,6 +19,14 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* 画面非表示・バックグラウンド時は全 CSS アニメーションとトランジションを停止して GPU/電池消費を抑える */
+.app-hidden *,
+.app-hidden *::before,
+.app-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
 ::selection {
   background-color: var(--accent-tint);
   color: var(--text-primary);

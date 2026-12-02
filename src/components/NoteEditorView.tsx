@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
@@ -146,6 +146,7 @@ interface NoteEditorViewProps {
   onGoHome?: () => void;
   drawerOpen?: boolean;
   onDrawerOpenChange?: (open: boolean) => void;
+  onToggleRealtimeTranscription?: (enabled: boolean) => Promise<void> | void;
 }
 
 export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
@@ -192,6 +193,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   onGoSettings,
   drawerOpen: controlledDrawerOpen,
   onDrawerOpenChange,
+  onToggleRealtimeTranscription,
 }) => {
   // Sidebar & responsive drawer
   const mobileLayout = useMobileLayout();
@@ -210,6 +212,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [chatScope, setChatScope] = useState<'note' | 'space' | 'all'>('note');
   const [inNoteSearchOpen, setInNoteSearchOpen] = useState(Boolean(initialSearchQuery));
   const [inNoteSearchQuery, setInNoteSearchQuery] = useState(initialSearchQuery ?? '');
+  const deferredInNoteSearchQuery = useDeferredValue(inNoteSearchQuery);
   const chatMessagesScrollRef = useRef<HTMLDivElement | null>(null);
   const [viewingFolderId, setViewingFolderId] = useState<string | null>(null);
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
@@ -219,6 +222,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [spaceChatBusy, setSpaceChatBusy] = useState(false);
   const [spaceChatError, setSpaceChatError] = useState<string | null>(null);
   const [spaceSearchQuery, setSpaceSearchQuery] = useState('');
+  const deferredSpaceSearchQuery = useDeferredValue(spaceSearchQuery);
   const [spaceSortOrder, setSpaceSortOrder] = useState<'newest' | 'oldest' | 'title'>('newest');
   const [spaceSelectMode, setSpaceSelectMode] = useState(false);
   const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
@@ -828,9 +832,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [note.title, displayedSegments, summaryPresets]);
 
   const searchMatches = useMemo(() => {
-    if (!inNoteSearchQuery.trim()) return [];
-    return findNoteSearchMatches(note, inNoteSearchQuery);
-  }, [note, inNoteSearchQuery]);
+    if (!deferredInNoteSearchQuery.trim()) return [];
+    return findNoteSearchMatches(note, deferredInNoteSearchQuery);
+  }, [note, deferredInNoteSearchQuery]);
 
   const jumpToSearchMatch = (delta: 1 | -1) => {
     if (searchMatches.length === 0) return;
@@ -1542,7 +1546,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             const targetFolder =
               folders.find((f) => f.id === viewingFolderId) || activeFolder;
             const folderNotesRaw = notesList.filter((n) => n.folder_id === targetFolder.id);
-            const q = spaceSearchQuery.trim().toLowerCase();
+            const q = deferredSpaceSearchQuery.trim().toLowerCase();
             const folderNotes = folderNotesRaw
               .filter((fn) => {
                 if (!q) return true;
@@ -2374,10 +2378,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             {phase === 'recording' && (() => {
               const wf = recordingStatus?.waveform ?? [];
               const rms = isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms;
-              const barValues = [0.65, 1.0, 0.85, 0.55].map((scale, idx) => {
+              const barScales = [0.65, 1.0, 0.85, 0.55].map((scale, idx) => {
                 const sample = wf.length > 0 ? wf[(wf.length - 4 + idx + wf.length) % wf.length] ?? rms : rms;
                 const normalized = Math.min(1, Math.max(0.15, sample * 2.8 * scale));
-                return Math.round(3 + normalized * 11);
+                return Number((0.22 + normalized * 0.78).toFixed(2));
               });
               return (
                 <div
@@ -2390,11 +2394,11 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 >
                   <span className="note-meta-recording-dot" aria-hidden="true" />
                   <span className="note-meta-recording-bars" aria-hidden="true">
-                    {barValues.map((h, i) => (
+                    {barScales.map((sy, i) => (
                       <span
                         key={i}
                         className="note-meta-recording-bar"
-                        style={{ height: `${h}px` }}
+                        style={{ transform: `scaleY(${sy})` }}
                       />
                     ))}
                   </span>
@@ -2408,20 +2412,41 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             {phase !== 'recording' && phase !== 'processing' && (() => {
               const isResume =
                 phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path);
+              const realtimeEnabled = settings.realtime_transcription_enabled !== false;
               return (
-                <button
-                  type="button"
-                  className={`note-meta-resume-btn ${isResume ? '' : 'note-meta-start-btn'}`.trim()}
-                  aria-label={isResume ? t('録音を再開') : t('録音を開始')}
-                  onClick={handleRecordButtonClick}
-                >
-                  {isResume ? (
-                    <Mic size={13} strokeWidth={2} aria-hidden="true" />
-                  ) : (
-                    <span className="note-meta-start-dot" aria-hidden="true" />
+                <div className="note-meta-record-controls">
+                  {onToggleRealtimeTranscription && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={realtimeEnabled}
+                      className={`note-meta-rt-toggle ${realtimeEnabled ? 'active' : ''}`.trim()}
+                      aria-label={t('リアルタイム文字起こし切替')}
+                      title={
+                        realtimeEnabled
+                          ? t('リアルタイム文字起こし ON（タップで非リアルタイムへ切替）')
+                          : t('非リアルタイム（録音後文字起こし）（タップでリアルタイムへ切替）')
+                      }
+                      onClick={() => void onToggleRealtimeTranscription(!realtimeEnabled)}
+                    >
+                      <span className="note-meta-rt-dot" aria-hidden="true" />
+                      <span>{realtimeEnabled ? t('リアルタイム') : t('録音後文字起こし')}</span>
+                    </button>
                   )}
-                  <span>{isResume ? t('録音再開') : t('録音開始')}</span>
-                </button>
+                  <button
+                    type="button"
+                    className={`note-meta-resume-btn ${isResume ? '' : 'note-meta-start-btn'}`.trim()}
+                    aria-label={isResume ? t('録音を再開') : t('録音を開始')}
+                    onClick={handleRecordButtonClick}
+                  >
+                    {isResume ? (
+                      <Mic size={13} strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      <span className="note-meta-start-dot" aria-hidden="true" />
+                    )}
+                    <span>{isResume ? t('録音再開') : t('録音開始')}</span>
+                  </button>
+                </div>
               );
             })()}
           </div>

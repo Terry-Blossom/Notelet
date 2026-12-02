@@ -195,6 +195,7 @@ export interface AppSettings {
   language: string;
   ui_language?: 'en' | 'ja';
   allow_cloud_asr: boolean;
+  realtime_transcription_enabled?: boolean;
   llm_provider: string;
   llm_model: string;
   llm_endpoint: string;

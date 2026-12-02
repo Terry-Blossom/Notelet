@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 通知更新の最短間隔（ミリ秒）。
-pub const MIN_UPDATE_INTERVAL_MS: u64 = 1_500;
+/// 通知更新の最短間隔（ミリ秒）。Android SystemUI への頻繁な wake-up を防ぐため 5 秒に間引く。
+pub const MIN_UPDATE_INTERVAL_MS: u64 = 5_000;
 
 /// 通知本文に表示する文字起こしの最新行数（BigTextStyle 用）。
 pub const DEFAULT_MAX_LINES: usize = 3;

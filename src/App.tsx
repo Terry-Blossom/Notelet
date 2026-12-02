@@ -1273,6 +1273,9 @@ const MainApp: React.FC = () => {
 
   useTauriEvent<RecordingStatus>('recording-status', (status) => {
     if (status && status.state) {
+      if (typeof document !== 'undefined' && document.hidden && status.state === 'recording') {
+        return;
+      }
       setRecStatus(status);
       maybeShowFallbackNotice(status);
     }
@@ -1667,8 +1670,20 @@ const MainApp: React.FC = () => {
 
   useEffect(() => {
     const flush = () => void flushPendingNote();
+    const syncVisibilityClass = () => {
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.toggle('app-hidden', document.visibilityState === 'hidden');
+      }
+    };
+    syncVisibilityClass();
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flush();
+      syncVisibilityClass();
+      if (document.visibilityState === 'hidden') {
+        flush();
+      } else if (isTauriRuntime()) {
+        // 60秒定期ポーリング廃止に伴い、アプリ復帰時に差分同期を実行
+        void apiSyncNow().catch(() => {});
+      }
     };
     window.addEventListener('beforeunload', flush);
     window.addEventListener('pagehide', flush);
@@ -1677,6 +1692,9 @@ const MainApp: React.FC = () => {
       window.removeEventListener('beforeunload', flush);
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', onVisibility);
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.remove('app-hidden');
+      }
       void flushPendingNote();
     };
   }, [flushPendingNote]);
@@ -2618,6 +2636,17 @@ const MainApp: React.FC = () => {
             recordingNoteId={isRecordingActive ? recordingNoteId : null}
             localDeviceId={localDeviceId}
             settings={snapshot.settings}
+            onToggleRealtimeTranscription={async (enabled) => {
+              const nextSettings = {
+                ...snapshot.settings,
+                realtime_transcription_enabled: enabled,
+              };
+              if (isTauriRuntime()) {
+                setSnapshot(await apiSaveSettings(nextSettings));
+              } else {
+                setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
+              }
+            }}
             recipes={snapshot.recipes}
             secretStatus={secretStatus}
             chatHistory={snapshot.chat_history || []}

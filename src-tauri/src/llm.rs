@@ -86,11 +86,31 @@ impl Default for LlmEndpoints {
     }
 }
 
+fn shared_llm_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(90))
+            .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+            .pool_max_idle_per_host(4)
+            .gzip(true)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+    if timeout_ms == 90_000 {
+        return Ok(shared_llm_http_client().clone());
+    }
     let connect_ms = timeout_ms.clamp(50, 15_000);
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(connect_ms))
         .timeout(std::time::Duration::from_millis(timeout_ms.max(50)))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .pool_max_idle_per_host(4)
+        .gzip(true)
         .build()
         .map_err(|e| format!("HTTPクライアント初期化失敗: {}", sanitize_error_message(&e.to_string())))
 }

@@ -249,13 +249,58 @@
 
 .note-meta-recording-bar {
   width: 2px;
+  height: 14px;
   border-radius: 999px;
   background-color: var(--danger);
-  transition: height 120ms ease;
+  transform-origin: center;
+  transition: transform 120ms ease;
+  will-change: transform;
+}
+
+.note-meta-record-controls {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.note-meta-rt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--control-sm);
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--ns-border-sidebar);
+  background-color: var(--ns-bg-main);
+  color: var(--ns-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.note-meta-rt-toggle.active {
+  border-color: var(--accent);
+  background-color: var(--accent-tint);
+  color: var(--ns-text-primary);
+}
+
+.note-meta-rt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--ns-text-muted);
+  flex-shrink: 0;
+}
+
+.note-meta-rt-toggle.active .note-meta-rt-dot {
+  background-color: var(--accent);
 }
 
 .note-meta-resume-btn {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;

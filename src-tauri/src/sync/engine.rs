@@ -576,10 +576,26 @@ pub async fn run_sync_cycle(
             });
         }
     }
-    let _ = provider.push_chats(&chat_push_batch).await;
+    let mut chat_fp = String::with_capacity(chat_push_batch.len() * 40);
+    for r in &chat_push_batch {
+        chat_fp.push_str(&r.id);
+        chat_fp.push('|');
+        chat_fp.push_str(&r.updated_at);
+        chat_fp.push(';');
+    }
+    let prev_chat_fp = storage::kv_get("last_pushed_chats_fp").ok().flatten();
+    if prev_chat_fp.as_deref() != Some(chat_fp.as_str()) {
+        if provider.push_chats(&chat_push_batch).await.is_ok() {
+            let _ = storage::kv_set("last_pushed_chats_fp", &chat_fp);
+        }
+    }
     let pulled_chats = provider.pull_chats().await.unwrap_or_default();
 
-    let presences = provider.list_presence().await.ok();
+    let presences = if notes_snapshot.is_empty() {
+        None
+    } else {
+        provider.list_presence().await.ok()
+    };
 
     let mut merged_chats: HashMap<String, Vec<PopupChatSession>> = HashMap::new();
 

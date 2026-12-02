@@ -416,13 +416,40 @@ impl AudioManager {
         }
     }
 
+    /// メモリ上の 16kHz/mono i16 録音バッファから直接 `pcm_s16le` バイト列を取り出す（ディスク WAV 書き出しゼロ）。
+    /// 戻り値: `(pcm_s16le_bytes, rms, elapsed_ms)`
+    pub fn take_live_pcm_bytes(&self, min_samples: usize) -> Option<(Vec<u8>, f64, u64)> {
+        let samples = {
+            let mut buf = self.live_chunk_pcm.lock().ok()?;
+            if buf.len() < min_samples {
+                return None;
+            }
+            std::mem::replace(&mut *buf, Vec::with_capacity(min_samples.max(4096)))
+        };
+        let mut sum_sq = 0.0f64;
+        let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
+        for &s in &samples {
+            let f = s as f64 / i16::MAX as f64;
+            sum_sq += f * f;
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let rms = (sum_sq / samples.len().max(1) as f64).sqrt();
+        let elapsed_ms = self
+            .runtime
+            .lock()
+            .ok()
+            .map(|r| r.elapsed_ms)
+            .unwrap_or(0);
+        Some((pcm_bytes, rms, elapsed_ms))
+    }
+
     pub fn take_live_chunk(&self, min_samples: usize) -> Option<(PathBuf, u64, &'static str)> {
         let samples = {
             let mut buf = self.live_chunk_pcm.lock().ok()?;
             if buf.len() < min_samples {
                 return None;
             }
-            std::mem::take(&mut *buf)
+            std::mem::replace(&mut *buf, Vec::with_capacity(min_samples.max(4096)))
         };
         let (mic_e, sys_e) = self
             .live_chunk_energy
@@ -1187,6 +1214,34 @@ fn normalize_u32(sample: u32) -> f32 {
     ((sample as f64 - 2_147_483_648.0) / 2_147_483_648.0) as f32
 }
 
+/// OS のオーディオ入力段階から 16kHz / モノラル（対応しない場合は 16kHz 以上の最小レート・最小チャンネル）を優先選択し、
+/// リサンプリングとメモリ帯域の CPU 消費を抑える。
+fn select_preferred_16k_mono_input(device: &Device) -> Option<cpal::SupportedStreamConfig> {
+    let ranges = device.supported_input_configs().ok()?;
+    let target_sr = cpal::SampleRate(TARGET_SAMPLE_RATE);
+    let mut best: Option<(u16, u32, cpal::SupportedStreamConfig)> = None;
+    for range in ranges {
+        let ch = range.channels();
+        let chosen_sr = if range.min_sample_rate() <= target_sr && range.max_sample_rate() >= target_sr {
+            target_sr
+        } else if range.min_sample_rate() > target_sr {
+            range.min_sample_rate()
+        } else {
+            range.max_sample_rate()
+        };
+        let cfg = range.with_sample_rate(chosen_sr);
+        let rate_penalty = chosen_sr.0.abs_diff(TARGET_SAMPLE_RATE);
+        let better = match &best {
+            None => true,
+            Some((best_ch, best_pen, _)) => (ch, rate_penalty) < (*best_ch, *best_pen),
+        };
+        if better {
+            best = Some((ch, rate_penalty, cfg));
+        }
+    }
+    best.map(|(_, _, cfg)| cfg)
+}
+
 fn build_resampled_stream(
     device: &Device,
     is_loopback: bool,
@@ -1199,7 +1254,8 @@ fn build_resampled_stream(
             .default_output_config()
             .or_else(|_| device.default_input_config())
     } else {
-        device.default_input_config()
+        select_preferred_16k_mono_input(device).or_else(|| device.default_input_config().ok())
+            .ok_or_else(|| cpal::DefaultStreamConfigError::StreamTypeNotSupported)
     }
     .map_err(|e| format!("オーディオ設定を取得できませんでした（{e}）"))?;
 

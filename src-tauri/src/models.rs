@@ -282,6 +282,8 @@ pub struct AppSettings {
     #[serde(default = "default_ui_language")]
     pub ui_language: String, // "en" | "ja"
     pub allow_cloud_asr: bool,
+    #[serde(default = "default_true")]
+    pub realtime_transcription_enabled: bool,
     pub llm_provider: String, // "none" | "openai" | "anthropic" | "gemini" | "ollama"
     pub llm_model: String,
     pub llm_endpoint: String,
@@ -454,12 +456,13 @@ impl Default for AppSettings {
             allow_cloud_asr: true,
             #[cfg(not(target_os = "android"))]
             allow_cloud_asr: false,
+            realtime_transcription_enabled: true,
             llm_provider: "none".to_string(),
             llm_model: "gpt-6.2-sol".to_string(),
             llm_endpoint: "http://localhost:11434".to_string(),
             record_shortcut: "CommandOrControl+Shift+R".to_string(),
             voice_typing_shortcut: "CommandOrControl+Shift+V".to_string(),
-            delete_audio_after_transcribe: false,
+            delete_audio_after_transcribe: true,
             encrypt_retained_audio: true,
             retention_days: 0,
             participant_notice_enabled: false,

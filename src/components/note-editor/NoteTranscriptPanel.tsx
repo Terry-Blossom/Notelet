@@ -19,8 +19,8 @@ interface NoteTranscriptPanelProps {
   highlightSearchText: (text: string) => React.ReactNode;
 }
 
-const INITIAL_WINDOW = 300;
-const WINDOW_STEP = 300;
+const INITIAL_WINDOW = 100;
+const WINDOW_STEP = 100;
 
 export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.memo(
   ({

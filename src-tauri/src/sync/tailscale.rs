@@ -57,11 +57,19 @@ impl TailscaleServerProvider {
             .get("auth_token")
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        static SHARED_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = SHARED_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(20))
+                    .tcp_keepalive(Some(Duration::from_secs(60)))
+                    .pool_max_idle_per_host(4)
+                    .gzip(true)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone();
         Ok(Self {
             client,
             base_url,

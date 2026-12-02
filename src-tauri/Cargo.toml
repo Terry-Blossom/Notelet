@@ -1,6 +1,6 @@
 [package]
 name = "notelet"
-version = "0.30.0"
+version = "0.31.0"
 description = "軽量なローカルファースト録音・文字起こし・Notion連携ノートアプリ"
 authors = ["Notelet Contributors"]
 edition = "2021"
@@ -21,7 +21,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "net"] }
 cpal = "0.15"
 hound = "3.5"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "gzip", "rustls-tls-webpki-roots"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -41,7 +41,7 @@ ndk-context = "0.1"
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 strip = true
 panic = "abort"

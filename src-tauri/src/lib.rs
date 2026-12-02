@@ -47,6 +47,8 @@ struct AppState {
     recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
     active_recording_note_id: Mutex<Option<String>>,
     sync_engine: Arc<SyncEngine>,
+    soniox_ws_tx: Mutex<Option<tokio::sync::mpsc::Sender<asr::SonioxStreamMsg>>>,
+    soniox_ws_result: Mutex<Option<tokio::sync::oneshot::Receiver<asr::SonioxRealtimeSessionResult>>>,
 }
 
 fn lock_data(state: &AppState) -> std::sync::MutexGuard<'_, AppDataSnapshot> {
@@ -742,7 +744,101 @@ async fn start_recording(
         spawn_recording_sync_heartbeat(app.clone(), note_id, epoch);
     }
 
+    // Clear any leftover Soniox WebSocket handles from a prior recording session.
+    {
+        if let Some(prev_tx) = state
+            .soniox_ws_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = prev_tx.try_send(asr::SonioxStreamMsg::Stop);
+        }
+        let _ = state
+            .soniox_ws_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
     let app_handle = app.clone();
+    let realtime_enabled = settings.realtime_transcription_enabled;
+    let use_soniox_realtime_ws = realtime_enabled
+        && settings.active_asr_provider == models::AsrProviderKind::CloudSoniox
+        && settings.allow_cloud_asr;
+
+    if use_soniox_realtime_ws {
+        let (ws_tx, ws_rx) = tokio::sync::mpsc::channel::<asr::SonioxStreamMsg>(64);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel::<asr::SonioxRealtimeSessionResult>();
+        {
+            *state
+                .soniox_ws_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(ws_tx.clone());
+            *state
+                .soniox_ws_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(res_rx);
+        }
+        let (ws_settings, ws_dict) = {
+            let data = lock_data(state.inner());
+            (data.settings.clone(), data.dictionary.clone())
+        };
+        let ws_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let emit_app = ws_app.clone();
+            let result = asr::run_soniox_realtime_session(ws_rx, ws_settings, ws_dict, move |seg| {
+                let st_ref = emit_app.state::<AppState>();
+                st_ref.recording_notification.on_transcript_segment(&seg.text);
+                let _ = emit_app.emit("live-transcript-segment", seg);
+            })
+            .await;
+            if let Some(ref err) = result.error {
+                let _ = ws_app.emit("live-transcript-error", err.clone());
+            }
+            let _ = res_tx.send(result);
+        });
+
+        let feeder_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let st_ref = feeder_app.state::<AppState>();
+                if st_ref.recording_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                    break;
+                }
+                let rec_state = {
+                    let audio = st_ref.audio.lock().unwrap_or_else(|e| e.into_inner());
+                    audio.status().state
+                };
+                if rec_state == "idle" || rec_state == "error" {
+                    break;
+                }
+                if rec_state != "recording" {
+                    continue;
+                }
+                let pcm_opt = {
+                    let audio = st_ref.audio.lock().unwrap_or_else(|e| e.into_inner());
+                    audio.take_live_pcm_bytes(3200)
+                };
+                if let Some((bytes, rms, _elapsed_ms)) = pcm_opt {
+                    if ws_tx.send(asr::SonioxStreamMsg::Pcm { bytes, rms }).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            // Flush any trailing PCM samples left in the ring buffer before signaling Stop.
+            let tail_opt = {
+                let st_ref = feeder_app.state::<AppState>();
+                let audio = st_ref.audio.lock().unwrap_or_else(|e| e.into_inner());
+                audio.take_live_pcm_bytes(1)
+            };
+            if let Some((bytes, rms, _elapsed_ms)) = tail_opt {
+                let _ = ws_tx.send(asr::SonioxStreamMsg::Pcm { bytes, rms }).await;
+            }
+            let _ = ws_tx.send(asr::SonioxStreamMsg::Stop).await;
+        });
+    } else if realtime_enabled {
     tauri::async_runtime::spawn(async move {
         // Pre-warm OpenWhispr-style persistent whisper-server immediately when recording starts
         #[cfg(desktop)]
@@ -995,6 +1091,7 @@ async fn start_recording(
         stop_worker.store(true, std::sync::atomic::Ordering::Relaxed);
         notify.notify_one();
     });
+    }
 
     Ok(status)
 }
@@ -1072,7 +1169,23 @@ fn resize_recording_overlay(
 
 #[tauri::command]
 fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingStatus {
-    let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    let (status, tail_pcm) = {
+        let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+        let tail = audio.take_live_pcm_bytes(1);
+        let st = audio.stop();
+        (st, tail)
+    };
+    if let Some(ws_tx) = state
+        .soniox_ws_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        if let Some((bytes, rms, _)) = tail_pcm {
+            let _ = ws_tx.try_send(asr::SonioxStreamMsg::Pcm { bytes, rms });
+        }
+        let _ = ws_tx.try_send(asr::SonioxStreamMsg::Stop);
+    }
     state.recording_notification.on_recording_stopped();
     let note_id = state
         .active_recording_note_id
@@ -1394,36 +1507,72 @@ async fn transcribe_recording(
         }
         return Err("音声データが含まれていません。ファイルが破損していないか確認してください。".to_string());
     }
-    let trimmed_vad_path = if settings.silence_skip_enabled {
-        asr::trim_long_silence_wav(&path)
+    // If a 1-session Soniox real-time WebSocket stream ran for this recording and completed
+    // cleanly, use its finalized segments directly without re-transcribing the WAV (zero double billing).
+    // If the WebSocket disconnected or produced no segments, seamlessly fall back to Async WAV transcription.
+    let ws_result_opt = if !used_retained_copy
+        && settings.active_asr_provider == models::AsrProviderKind::CloudSoniox
+    {
+        let rx = state
+            .soniox_ws_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(rx) = rx {
+            let _ = app.emit(
+                "asr-transcribe-progress",
+                serde_json::json!({
+                    "note_id": note.id,
+                    "progress": 60,
+                    "label": "リアルタイム文字起こしを確定中..."
+                }),
+            );
+            match tokio::time::timeout(std::time::Duration::from_secs(12), rx).await {
+                Ok(Ok(res)) if res.completed_cleanly && !res.segments.is_empty() => Some(res),
+                _ => None,
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
-    let transcribe_input = trimmed_vad_path.as_deref().unwrap_or(&path);
-    let _ = app.emit(
-        "asr-transcribe-progress",
-        serde_json::json!({
-            "note_id": note.id,
-            "progress": 20,
-            "label": "文字起こし中..."
-        }),
-    );
-    note.transcribe_pending = true;
-    {
-        let mut data = lock_data(state.inner());
-        storage::upsert_note(&mut data, note.clone());
-        let _ = storage::save_snapshot(&data);
-    }
-    let transcribe_res = asr::transcribe_wav_with_progress(
-        transcribe_input,
-        &settings,
-        &dictionary,
-        Some((&app, &note.id)),
-    )
-    .await;
-    if let Some(ref tv) = trimmed_vad_path {
-        let _ = std::fs::remove_file(tv);
-    }
+
+    let transcribe_res = if let Some(ws_res) = ws_result_opt {
+        Ok((ws_res.segments, true, ws_res.model_label))
+    } else {
+        let trimmed_vad_path = if settings.silence_skip_enabled {
+            asr::trim_long_silence_wav(&path)
+        } else {
+            None
+        };
+        let transcribe_input = trimmed_vad_path.as_deref().unwrap_or(&path);
+        let _ = app.emit(
+            "asr-transcribe-progress",
+            serde_json::json!({
+                "note_id": note.id,
+                "progress": 20,
+                "label": "文字起こし中..."
+            }),
+        );
+        note.transcribe_pending = true;
+        {
+            let mut data = lock_data(state.inner());
+            storage::upsert_note(&mut data, note.clone());
+            let _ = storage::save_snapshot(&data);
+        }
+        let res = asr::transcribe_wav_with_progress(
+            transcribe_input,
+            &settings,
+            &dictionary,
+            Some((&app, &note.id)),
+        )
+        .await;
+        if let Some(ref tv) = trimmed_vad_path {
+            let _ = std::fs::remove_file(tv);
+        }
+        res
+    };
 
     let (mut segments, diarization_supported, model_name) = match transcribe_res {
         Ok(ok) => ok,
@@ -2706,6 +2855,8 @@ pub fn run() {
         ),
         active_recording_note_id: Mutex::new(None),
         sync_engine: Arc::clone(&sync_engine),
+        soniox_ws_tx: Mutex::new(None),
+        soniox_ws_result: Mutex::new(None),
     };
 
     let builder = tauri::Builder::default()
@@ -2754,27 +2905,7 @@ pub fn run() {
         .setup(|app| {
             let app_handle = app.handle().clone();
             let sync_data = app.state::<AppState>().data.clone();
-            let sync_eng = app.state::<AppState>().sync_engine.clone();
-            sync_eng.spawn_interval_loop({
-                let app_handle = app_handle.clone();
-                let sync_data = Arc::clone(&sync_data);
-                move || {
-                    let app_handle = app_handle.clone();
-                    let sync_data = Arc::clone(&sync_data);
-                    Box::pin(async move {
-                        let st = app_handle.state::<AppState>();
-                        let (device_id, device_name) = {
-                            let mut guard = lock_data(st.inner());
-                            (
-                                ensure_settings_device_id(&mut guard.settings),
-                                local_device_name(),
-                            )
-                        };
-                        let _ =
-                            run_sync_and_emit(app_handle, sync_data, device_id, device_name).await;
-                    })
-                }
-            });
+            // 省電力のため 60 秒定期ポーリングは廃止し、起動時・編集デバウンス・手動同期・画面復帰時のイベント駆動同期のみ行う。
             tauri::async_runtime::spawn({
                 let app_handle = app_handle.clone();
                 let sync_data = Arc::clone(&sync_data);
@@ -3409,6 +3540,7 @@ mod tests {
                 "language",
                 "ui_language",
                 "allow_cloud_asr",
+                "realtime_transcription_enabled",
                 "llm_provider",
                 "llm_model",
                 "llm_endpoint",

@@ -43,7 +43,8 @@ pub fn build_cloud_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(60)))
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_per_host(4)
+        .gzip(true)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }

@@ -149,6 +149,12 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Android NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/27.1.12297006
+          key: android-ndk-27.1.12297006-${{ runner.os }}
+
       - name: Setup Android SDK / NDK
         uses: android-actions/setup-android@v3
         with:
@@ -156,7 +162,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -171,22 +177,23 @@ jobs:
           mkdir -p src-tauri/keystore
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > src-tauri/keystore/notelet-release.jks
 
-      - name: Build universal APK (arm64-v8a / armeabi-v7a)
+      - name: Build 64-bit APK (arm64-v8a)
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
           NOTELET_KEYSTORE_FILE: ${{ github.workspace }}/src-tauri/keystore/notelet-release.jks
           NOTELET_KEYSTORE_PASSWORD: ${{ secrets.NOTELET_KEYSTORE_PASSWORD }}
           NOTELET_KEY_ALIAS: ${{ secrets.NOTELET_KEY_ALIAS }}
           NOTELET_KEY_PASSWORD: ${{ secrets.NOTELET_KEY_PASSWORD }}
-        run: npx tauri android build --apk --target aarch64 --target armv7
+        run: npx tauri android build --apk --target aarch64
 
       - name: Prepare normalized release assets
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
           mkdir -p release_assets
-          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
-             "release_assets/Notelet_${VERSION}_android.apk"
+          APK_SRC=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" | head -n 1)
+          test -n "$APK_SRC"
+          cp "$APK_SRC" "release_assets/Notelet_${VERSION}_android.apk"
           ls -la release_assets
 
       - name: Upload assets to GitHub Release
