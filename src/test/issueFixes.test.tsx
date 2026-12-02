@@ -491,7 +491,7 @@ describe('Regression fixes for #25-#31', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '再録音' }));
     });
-    const stopBtn = await screen.findByRole('button', { name: '録音を停止' });
+    const stopBtn = await screen.findByRole('button', { name: '停止' });
     await act(async () => {
       fireEvent.click(stopBtn);
     });

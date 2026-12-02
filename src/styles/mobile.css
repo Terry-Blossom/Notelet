@@ -461,6 +461,7 @@ html.android-runtime .main-area {
 
 .app-shell.mobile .note-tablist {
   display: flex;
+  justify-content: center;
   width: 100%;
   max-width: 100%;
   min-height: 48px;
@@ -512,50 +513,23 @@ html.android-runtime .main-area {
 
 .app-shell.mobile .note-meta-pills {
   margin-top: var(--sp-1);
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: var(--sp-1);
   padding-bottom: 2px;
-}
-
-.app-shell.mobile .note-meta-pills::-webkit-scrollbar {
-  display: none;
 }
 
 .app-shell.mobile .note-meta-pills > * {
   flex-shrink: 0;
 }
 
-/* #114 follow-up: タイトル・タブ・録音ピルだけを常時表示し、二次的な要素は「…」で展開する。 */
-.app-shell.mobile .note-main .note-meta-pills,
-.app-shell.mobile .note-main .note-meta-details-bar,
-.app-shell.mobile .note-main .note-sync-badge,
-.app-shell.mobile .note-main .note-share-wrap,
-.app-shell.mobile .note-main .note-export-wrap,
-.app-shell.mobile .note-main .note-summary-prompt-bar {
+.app-shell.mobile .note-main .note-meta-details-bar {
   display: none;
 }
 
-.app-shell.mobile .note-main.mobile-tools-open .note-meta-pills,
-.app-shell.mobile .note-main.mobile-tools-open .note-meta-details-bar,
-.app-shell.mobile .note-main.mobile-tools-open .note-sync-badge,
-.app-shell.mobile .note-main.mobile-tools-open .note-share-wrap,
-.app-shell.mobile .note-main.mobile-tools-open .note-export-wrap,
-.app-shell.mobile .note-main.mobile-tools-open .note-summary-prompt-bar {
+.app-shell.mobile .note-main.mobile-tools-open .note-meta-details-bar {
   display: flex;
-}
-
-.app-shell.mobile .note-main.mobile-tools-open .note-sync-badge {
-  display: contents;
-}
-
-.app-shell.mobile .note-main.mobile-tools-open .note-meta-pills {
-  flex-wrap: wrap;
-  overflow-x: visible;
-  padding: var(--sp-2) 0 var(--sp-1);
 }
 
 .app-shell.mobile .note-more-btn {
@@ -635,6 +609,7 @@ html.android-runtime .main-area {
 
 .app-shell.mobile .note-composer-wrap {
   padding-top: 2px;
+  margin-bottom: 8px;
 }
 
 .app-shell.mobile .note-chat-popup {

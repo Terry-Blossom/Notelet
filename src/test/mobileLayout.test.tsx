@@ -406,10 +406,10 @@ describe('#114: note detail portrait reading area, dvh & drawer safe-area', () =
     expect(appShellBlock).toContain('height: 100dvh');
   });
 
-  it('keeps meta pills single-row scrollable on mobile and applies safe-area insets to .note-sidebar drawer', () => {
+  it('keeps meta pills wrapped and always visible on mobile and applies safe-area insets to .note-sidebar drawer', () => {
     const metaPillsBlock = mobileCss.match(/\.app-shell\.mobile\s+\.note-meta-pills\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
-    expect(metaPillsBlock).toContain('flex-wrap: nowrap');
-    expect(metaPillsBlock).toContain('overflow-x: auto');
+    expect(metaPillsBlock).toContain('flex-wrap: wrap');
+    expect(metaPillsBlock).toContain('display: flex');
 
     expect(noteScreenCss).toMatch(/\.note-sidebar\s*\{[\s\S]*env\(safe-area-inset-top[\s\S]*env\(safe-area-inset-bottom/);
     expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.note-sidebar\s*\{[\s\S]*env\(safe-area-inset-top[\s\S]*env\(safe-area-inset-bottom/);
@@ -641,21 +641,10 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     );
   };
 
-  it('collapses secondary header, share, Notion and export controls behind the "…" toggle', () => {
+  it('always shows date and space pills without the "…" toggle button', () => {
     const { container } = renderMobileNoteEditor();
-    const main = container.querySelector('.note-main') as HTMLElement;
-    const moreBtn = screen.getByRole('button', { name: 'ノートの詳細と共有' });
-
-    expect(main).not.toHaveClass('mobile-tools-open');
-    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
-
-    fireEvent.click(moreBtn);
-    expect(main).toHaveClass('mobile-tools-open');
-    expect(moreBtn).toHaveAttribute('aria-expanded', 'true');
-
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(main).not.toHaveClass('mobile-tools-open');
-    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'ノートの詳細と共有' })).not.toBeInTheDocument();
+    expect(container.querySelector('.note-meta-pills')).toBeInTheDocument();
   });
 
   it('does not render an independent drawer trigger in portrait', () => {
@@ -665,7 +654,7 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     expect(screen.queryByRole('button', { name: 'サイドバーを開く' })).not.toBeInTheDocument();
   });
 
-  it('keeps only title, tabs and recording pill visible and gives the body the remaining height', () => {
+  it('centers note tabs, keeps meta pills visible, and adds gap above bottom tabbar', () => {
     const mobileMainBlock =
       mobileCss.match(/\.app-shell\.mobile\s+\.note-main\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
     expect(mobileMainBlock).toMatch(/padding:\s*var\(--sp-1\) var\(--sp-3\) 0/);
@@ -674,12 +663,9 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
     );
     expect(mobileCss).not.toContain('.note-main.note-space-mode .note-mobile-bar');
 
-    // 二次要素は既定で非表示、… で展開
+    // タブ切り替えは中央揃え
     expect(mobileCss).toMatch(
-      /\.app-shell\.mobile\s+\.note-main\s+\.note-meta-pills,[\s\S]*?\.note-summary-prompt-bar\s*\{[\s\S]*display:\s*none/
-    );
-    expect(mobileCss).toMatch(
-      /\.app-shell\.mobile\s+\.note-main\.mobile-tools-open\s+\.note-meta-pills,[\s\S]*?display:\s*flex/
+      /\.app-shell\.mobile\s+\.note-tablist\s*\{[\s\S]*justify-content:\s*center/
     );
 
     // 本文領域は残り高さいっぱい
@@ -693,13 +679,9 @@ describe('#114 follow-up: portrait note header collapse and reading space', () =
       /\.app-shell\.mobile\s+\.note-body-scroll\s*\{[\s\S]*min-height:\s*0;[\s\S]*overflow-y:\s*auto;/
     );
 
-    // チャットバー下の余白: 下パディング 0 ＋ 同意文を上へ移動してタブバーに密着
-    expect(mobileMainBlock).not.toMatch(/padding:\s*var\(--sp-2\)/);
+    // チャットバーと下部タブバーの間に少し隙間を空ける
     expect(mobileCss).toMatch(
-      /\.app-shell\.mobile\s+\.note-consent-note\s*\{[\s\S]*order:\s*-1;[\s\S]*margin-top:\s*0;/
-    );
-    expect(mobileCss).toMatch(
-      /\.app-shell\.mobile\s+\.note-composer-wrap\s*\{[\s\S]*padding-top:\s*2px/
+      /\.app-shell\.mobile\s+\.note-composer-wrap\s*\{[\s\S]*margin-bottom:\s*8px/
     );
   });
 });

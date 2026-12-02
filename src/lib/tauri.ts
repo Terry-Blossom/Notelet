@@ -199,9 +199,17 @@ export async function apiRunRecipe(noteId: string, recipePrompt: string): Promis
 export async function apiChatNotes(
   noteIds: string[],
   question: string,
-  spaceId?: string | null
+  spaceId?: string | null,
+  liveNoteId?: string | null,
+  liveSegments?: TranscriptSegment[]
 ): Promise<ChatAnswer> {
-  return invoke<ChatAnswer>('chat_notes_cmd', { noteIds, question, spaceId: spaceId ?? null });
+  return invoke<ChatAnswer>('chat_notes_cmd', {
+    noteIds,
+    question,
+    spaceId: spaceId ?? null,
+    liveNoteId: liveNoteId ?? null,
+    liveSegments: liveSegments && liveSegments.length > 0 ? liveSegments : null,
+  });
 }
 
 export async function apiCancelChat(): Promise<void> {

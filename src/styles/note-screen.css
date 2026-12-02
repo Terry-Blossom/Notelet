@@ -207,11 +207,37 @@
 
 .note-meta-pills {
   margin-top: var(--sp-2);
+  width: 100%;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--sp-2);
   position: relative;
+}
+
+.note-meta-recording-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-sm);
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background-color: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.note-meta-recording-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--danger);
+  flex-shrink: 0;
 }
 
 .note-meta-pill-wrap {
@@ -900,9 +926,48 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--ns-border-sidebar);
   background-color: var(--ns-bg-chat-header);
+}
+
+.note-chat-scope-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background-color: var(--ns-bg-sidebar);
+  border: 1px solid var(--ns-border-sidebar);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.note-chat-scope-group::-webkit-scrollbar {
+  display: none;
+}
+
+.note-chat-scope-btn {
+  border: none;
+  background: transparent;
+  color: var(--ns-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.note-chat-scope-btn.active {
+  background-color: var(--ns-bg-main);
+  color: var(--ns-text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .note-chat-popup-body {

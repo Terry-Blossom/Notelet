@@ -25,9 +25,9 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
   ({
     phase,
     hasAudioPath,
-    isExternalRecording,
-    levelRms,
-    waveform,
+    isExternalRecording: _isExternalRecording,
+    levelRms: _levelRms,
+    waveform: _waveform,
     timerMs,
     isPlaying,
     playbackProgress,
@@ -38,36 +38,7 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
     onCyclePlaybackRate,
   }) => {
     if (phase === 'idle' || phase === 'recording') {
-      return (
-        <div className="note-rec-pill">
-          <button
-            type="button"
-            className={`note-rec-btn ${phase === 'recording' ? 'recording' : ''}`}
-            aria-pressed={phase === 'recording'}
-            aria-label={phase === 'recording' ? t('録音を停止') : t('録音を開始')}
-            onClick={onRecordButtonClick}
-          >
-            {phase === 'recording' ? (
-              <span className="note-rec-btn-square" />
-            ) : (
-              <span className="note-rec-btn-dot" />
-            )}
-          </button>
-
-          <NoteWaveform
-            mode={phase === 'recording' ? 'recording' : 'idle'}
-            levelRms={isExternalRecording ? levelRms : 0}
-            waveform={waveform}
-          />
-
-          <span
-            className={`note-timer ${phase === 'idle' ? 'muted' : ''}`}
-            aria-hidden="true"
-          >
-            {formatNoteTimer(timerMs)}
-          </span>
-        </div>
-      );
+      return null;
     }
 
     if (phase === 'processing') {

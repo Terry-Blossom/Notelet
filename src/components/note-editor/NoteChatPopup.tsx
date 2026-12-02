@@ -102,31 +102,34 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
   return (
     <div className="note-chat-popup" role="dialog" aria-label={t('チャット')}>
       <div className="note-chat-popup-header">
-        <div className="row-center row-wrap flex-1-min">
+        <div className="flex-1-min" style={{ minWidth: 0 }}>
           {!isSpacePage ? (
-            <>
+            <div className="note-chat-scope-group" role="group" aria-label={t('検索範囲')}>
               <button
                 type="button"
-                className={`tab-btn tab-btn-sm ${chatScope === 'note' ? 'active' : ''}`}
+                aria-pressed={chatScope === 'note'}
+                className={`note-chat-scope-btn ${chatScope === 'note' ? 'active' : ''}`}
                 onClick={() => onChangeChatScope('note')}
               >
                 {t('このノート')}
               </button>
               <button
                 type="button"
-                className={`tab-btn tab-btn-sm ${chatScope === 'space' ? 'active' : ''}`}
+                aria-pressed={chatScope === 'space'}
+                className={`note-chat-scope-btn ${chatScope === 'space' ? 'active' : ''}`}
                 onClick={() => onChangeChatScope('space')}
               >
                 {t('スペース全体')}
               </button>
               <button
                 type="button"
-                className={`tab-btn tab-btn-sm ${chatScope === 'all' ? 'active' : ''}`}
+                aria-pressed={chatScope === 'all'}
+                className={`note-chat-scope-btn ${chatScope === 'all' ? 'active' : ''}`}
                 onClick={() => onChangeChatScope('all')}
               >
                 {t('アプリ全体')}
               </button>
-            </>
+            </div>
           ) : (
             <span className="status-chip">
               {t('スペース全体')}

@@ -18,12 +18,10 @@ import {
   List,
   Loader2,
   Menu,
-  MoreHorizontal,
   Pencil,
   Plus,
   Search,
   Send,
-  Shield,
   Sparkles,
   Square,
   Trash2,
@@ -2563,6 +2561,19 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 </button>
               </div>
             )}
+
+            {phase === 'recording' && (
+              <div
+                className="note-meta-recording-pill"
+                role="status"
+                aria-label={t('録音中')}
+              >
+                <span className="note-meta-recording-dot" aria-hidden="true" />
+                <span className="note-meta-recording-time mono-num">
+                  {formatNoteTimer(timerMs)}
+                </span>
+              </div>
+            )}
           </div>
 
 
@@ -2712,10 +2723,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               onSkipAudioBy={skipAudioBy}
               onCyclePlaybackRate={cyclePlaybackRate}
             />
-
-            <div className="note-sync-badge">
-              <SyncBadge sync={note.sync} storageMode={note.storage_mode} />
-            </div>
 
             {/* Share Pill */}
             <div ref={shareWrapRef} className="note-share-wrap">
@@ -2872,20 +2879,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             </div>
 
             {/* モバイル: 詳細・共有メニュー（スペース一覧は左上の見出しから開く） */}
-            <button
-              type="button"
-              className={`note-more-btn ${mobileToolsOpen ? 'active' : ''}`}
-              aria-label={t('ノートの詳細と共有')}
-              title={t('ノートの詳細と共有')}
-              aria-expanded={mobileToolsOpen}
-              onClick={() => {
-                const next = !mobileToolsOpen;
-                setMobileToolsOpen(next);
-                if (!next) closeAllPopovers();
-              }}
-            >
-              <MoreHorizontal size={18} strokeWidth={1.75} aria-hidden="true" />
-            </button>
           </div>
         </div>
 
@@ -3038,11 +3031,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   <>
                     <div className="note-transcript-toolbar">
                       <div className="row-center row-wrap">
-                        {isRecording && (
-                          <span className="status-chip accent">
-                            {t('暫定ライブ文字起こし（録音停止後に確定・整形）')}
-                          </span>
-                        )}
                         {dictionaryCandidates.length > 0 && !dictSuggestionsDismissed && (
                           <div className="row-center">
                             <button
@@ -3336,11 +3324,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 </button>
               )}
             </div>
-          </div>
-
-          <div className="note-consent-note">
-            <Shield size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>{t('他の人を録音するときは必ず同意を得てください')}</span>
           </div>
         </div>
         </>

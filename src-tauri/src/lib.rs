@@ -1868,6 +1868,8 @@ async fn chat_notes_cmd(
     note_ids: Vec<String>,
     question: String,
     space_id: Option<String>,
+    live_note_id: Option<String>,
+    live_segments: Option<Vec<models::TranscriptSegment>>,
 ) -> Result<ChatAnswer, String> {
     let (settings, mut notes, folders) = {
         let data = lock_data(state.inner());
@@ -1888,6 +1890,20 @@ async fn chat_notes_cmd(
         };
         (data.settings.clone(), filtered, data.folders.clone())
     };
+    if let (Some(ref target_id), Some(ref segs)) = (&live_note_id, &live_segments) {
+        if !segs.is_empty() {
+            for note in &mut notes {
+                if &note.id == target_id {
+                    let existing_len = note.segments.len();
+                    if segs.len() > existing_len {
+                        note.segments.extend_from_slice(&segs[existing_len..]);
+                    } else if note.segments.is_empty() {
+                        note.segments.extend_from_slice(segs);
+                    }
+                }
+            }
+        }
+    }
     if notes.len() == 1 {
         if notes[0].storage_mode == "cloud_only" {
             hydrate_cloud_only_if_needed(&state, &mut notes[0])

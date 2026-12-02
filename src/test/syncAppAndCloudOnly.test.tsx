@@ -264,7 +264,6 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
       });
     });
     expect(await screen.findByText('クラウドから読み込んだ発話テキスト')).toBeInTheDocument();
-    expect(screen.getByText('クラウドのみ')).toBeInTheDocument();
 
     // Share menu must not contain any Notion save buttons
     fireEvent.click(screen.getByRole('button', { name: '共有' }));

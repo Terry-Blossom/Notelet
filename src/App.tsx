@@ -108,6 +108,7 @@ import { BACK_LAYER, useBackNavigation } from './lib/backNavigation';
 import { HomeView } from './components/HomeView';
 import { ConfirmDialogHost } from './components/ConfirmDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { SyncBadge } from './components/SyncBadge';
 const RecordingView = React.lazy(() => import('./components/RecordingView').then((m) => ({ default: m.RecordingView })));
 const NoteEditorView = React.lazy(() => import('./components/NoteEditorView').then((m) => ({ default: m.NoteEditorView })));
 const ChatView = React.lazy(() => import('./components/ChatView').then((m) => ({ default: m.ChatView })));
@@ -1042,11 +1043,31 @@ const MainApp: React.FC = () => {
     }
   }, []);
 
+  const liveChatContextRef = useRef({
+    active: false,
+    noteId: null as string | null,
+    segments: [] as TranscriptSegment[],
+  });
+  liveChatContextRef.current = {
+    active: recStatus.state === 'recording' || recStatus.state === 'paused',
+    noteId: recordingNoteId,
+    segments: liveSegments,
+  };
+
   const handleChatNotes = useCallback(
     async (ids: string[], q: string, spaceId?: string | null): Promise<ChatAnswer> => {
       let res: ChatAnswer;
       try {
-        res = await apiChatNotes(ids, q, spaceId);
+        const { active, noteId, segments } = liveChatContextRef.current;
+        const activeLiveNoteId =
+          active && noteId && segments.length > 0 ? noteId : null;
+        res = await apiChatNotes(
+          ids,
+          q,
+          spaceId,
+          activeLiveNoteId,
+          activeLiveNoteId ? segments : undefined
+        );
       } catch (err) {
         const sanitized = sanitizeUserErrorText(err);
         throw new Error(sanitized || t('チャットの応答取得に失敗しました。'));
@@ -2128,6 +2149,10 @@ const MainApp: React.FC = () => {
               <Search size={14} strokeWidth={1.5} className="shrink-0" />
               <span>{t('ノートや会話を検索...')}</span>
             </button>
+
+            {(view === 'notes' || view === 'editor') && activeNote && (
+              <SyncBadge sync={activeNote.sync} storageMode={activeNote.storage_mode} />
+            )}
 
             <div className="topbar-right">
               {(() => {

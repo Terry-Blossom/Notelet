@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { formatMs, formatNoteTimer, formatNoteForCopy, createEmptyNote } from '../lib/format';
 import { App } from '../App';
 import { NoteEditorView } from '../components/NoteEditorView';
@@ -135,7 +135,6 @@ describe('App & Views', () => {
     );
 
     expect(screen.getByText('まだ文字起こしがありません')).toBeInTheDocument();
-    expect(screen.getByText('他の人を録音するときは必ず同意を得てください')).toBeInTheDocument();
 
     // Switch to あなたのノート tab via keyboard
     const transcriptTab = screen.getByRole('tab', { name: '文字起こし' });
@@ -151,14 +150,13 @@ describe('App & Views', () => {
     expect(screen.queryByText(/Notion/)).not.toBeInTheDocument();
   });
 
-  it('transitions idle -> recording -> processing -> completed and confirms re-record', async () => {
-    vi.useFakeTimers();
+  it('shows metadata recording pill while recording, playback pill when completed, and confirms re-record', async () => {
     const note: Note = {
       ...createEmptyNote(),
       title: '',
     };
     const onUpdateNote = vi.fn();
-    const { rerender } = render(
+    const { container, rerender } = render(
       <NoteEditorView
         note={note}
         settings={baseSettings}
@@ -166,6 +164,19 @@ describe('App & Views', () => {
         secretStatus={null}
         transcribing={false}
         transcribeError={null}
+        recordingStatus={{
+          state: 'recording',
+          elapsed_ms: 65_000,
+          level_rms: 0.2,
+          waveform: [0.1, 0.2],
+          device_name: 'Mic',
+          source_mode: 'mic',
+          is_silent_warning: false,
+          error_message: null,
+          recovery_hint: null,
+          temp_wav_path: null,
+          fallback_reason: null,
+        }}
         onUpdateNote={onUpdateNote}
         onCopyText={vi.fn()}
         onPastePrepare={vi.fn()}
@@ -181,28 +192,21 @@ describe('App & Views', () => {
       />
     );
 
-    // Start recording
-    const startBtn = screen.getByRole('button', { name: '録音を開始' });
-    expect(startBtn).toHaveAttribute('aria-pressed', 'false');
-    fireEvent.click(startBtn);
+    // Toolbar recording button is removed; metadata row shows recording pill (red dot + timer)
+    expect(screen.queryByRole('button', { name: '録音を開始' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '録音を停止' })).not.toBeInTheDocument();
+    const recPill = container.querySelector('.note-meta-recording-pill');
+    expect(recPill).toBeInTheDocument();
+    expect(recPill?.querySelector('.note-meta-recording-dot')).toBeInTheDocument();
+    expect(recPill).toHaveTextContent('01:05');
 
-    const stopBtn = screen.getByRole('button', { name: '録音を停止' });
-    expect(stopBtn).toHaveAttribute('aria-pressed', 'true');
-
-    // Stop recording -> processing -> completed
-    fireEvent.click(stopBtn);
-    expect(screen.getByText('文字起こし中…')).toBeInTheDocument();
-
-    act(() => {
-      vi.advanceTimersByTime(700);
-    });
-    expect(onUpdateNote).toHaveBeenCalled();
-    const updatedNote = onUpdateNote.mock.calls[0][0] as Note;
-    expect(updatedNote.segments.length).toBeGreaterThan(0);
-
+    const completedNote: Note = {
+      ...note,
+      segments: [{ id: 'seg-1', speaker: 'You', start_ms: 0, end_ms: 1000, text: 'テスト発話' }],
+    };
     rerender(
       <NoteEditorView
-        note={updatedNote}
+        note={completedNote}
         settings={baseSettings}
         recipes={[]}
         secretStatus={null}
@@ -228,7 +232,7 @@ describe('App & Views', () => {
 
     rerender(
       <NoteEditorView
-        note={{ ...updatedNote, audio_path: '/tmp/test.wav' }}
+        note={{ ...completedNote, audio_path: '/tmp/test.wav' }}
         settings={baseSettings}
         recipes={[]}
         secretStatus={null}
@@ -253,9 +257,7 @@ describe('App & Views', () => {
     // Re-record starts recording directly without confirmation popup
     fireEvent.click(screen.getByRole('button', { name: '再録音' }));
     expect(screen.queryByText('録音をやり直しますか？')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '録音を停止' })).toBeInTheDocument();
-
-    vi.useRealTimers();
+    expect(container.querySelector('.note-meta-recording-pill')).toBeInTheDocument();
   });
 
   it('shows all notes and sync status indicators', () => {
