@@ -764,6 +764,39 @@ button:disabled {
   border-color: var(--border-default);
 }
 
+.topbar-share-slot {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.topbar-share-slot:empty {
+  display: none;
+}
+
+.topbar-share-slot .note-share-pill {
+  height: var(--control-icon);
+  min-width: var(--control-icon);
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+}
+
+.topbar-share-slot .note-share-pill:hover {
+  background-color: var(--bg-muted);
+  border-color: var(--border-default);
+}
+
+.topbar-share-slot .note-share-action {
+  width: 100%;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .topbar-right {
   display: flex;
   align-items: center;

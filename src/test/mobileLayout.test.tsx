@@ -913,5 +913,47 @@ describe('mobile portrait minimal recording pill with volume bars and resume but
 
     expect(container.querySelector('.note-meta-recording-pill')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '録音を再開' })).toBeInTheDocument();
+
+    // Idle note (no segments/audio) shows start recording button in the same portrait top-right slot
+    const slot = document.createElement('div');
+    slot.id = 'topbar-share-slot';
+    document.body.appendChild(slot);
+    try {
+      rerender(
+        <NoteEditorView
+          note={{ ...note, segments: [], audio_path: null, duration_sec: 0 }}
+          folders={folders}
+          settings={{
+            plan_tier: 'enterprise',
+            active_asr_provider: 'cloud_stepfun',
+            active_asr_model_id: 'stepfun-stepaudio-3-asr-max',
+            allow_cloud_asr: true,
+            llm_provider: 'none',
+            llm_model: '',
+            language: 'ja',
+          } as any}
+          recipes={[]}
+          secretStatus={null}
+          transcribing={false}
+          transcribeError={null}
+          onUpdateNote={vi.fn()}
+          onCopyText={vi.fn()}
+          onPastePrepare={vi.fn()}
+          onSummarize={vi.fn()}
+          onDraftFollowup={vi.fn()}
+          onRunRecipe={vi.fn()}
+          onSaveRecipe={vi.fn()}
+          onChatNote={vi.fn()}
+          onShareSlack={vi.fn()}
+          onSendWebhook={vi.fn()}
+          onAddDictionaryTerm={vi.fn()}
+          onGoSettings={vi.fn()}
+        />
+      );
+      expect(screen.getByRole('button', { name: '録音を開始' })).toBeInTheDocument();
+      expect(slot.querySelector('button[aria-label="共有"]')).not.toBeNull();
+    } finally {
+      slot.remove();
+    }
   });
 });

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
@@ -2386,6 +2387,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   className="note-meta-recording-pill"
                   role="status"
                   aria-label={t('録音中')}
+                  title={t('タップして録音を停止')}
+                  onClick={handleRecordButtonClick}
+                  style={{ cursor: 'pointer' }}
                 >
                   <span className="note-meta-recording-dot" aria-hidden="true" />
                   <span className="note-meta-recording-bars" aria-hidden="true">
@@ -2404,20 +2408,25 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               );
             })()}
 
-            {mobileLayout &&
-              phase !== 'recording' &&
-              phase !== 'processing' &&
-              (phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path)) && (
+            {mobileLayout && phase !== 'recording' && phase !== 'processing' && (() => {
+              const isResume =
+                phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path);
+              return (
                 <button
                   type="button"
-                  className="note-meta-resume-btn"
-                  aria-label={t('録音を再開')}
+                  className={`note-meta-resume-btn ${isResume ? '' : 'note-meta-start-btn'}`.trim()}
+                  aria-label={isResume ? t('録音を再開') : t('録音を開始')}
                   onClick={handleRecordButtonClick}
                 >
-                  <Mic size={13} strokeWidth={2} aria-hidden="true" />
-                  <span>{t('録音再開')}</span>
+                  {isResume ? (
+                    <Mic size={13} strokeWidth={2} aria-hidden="true" />
+                  ) : (
+                    <span className="note-meta-start-dot" aria-hidden="true" />
+                  )}
+                  <span>{isResume ? t('録音再開') : t('録音開始')}</span>
                 </button>
-              )}
+              );
+            })()}
           </div>
 
 
@@ -2563,24 +2572,26 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               onRecordButtonClick={handleRecordButtonClick}
             />
 
-            {/* Share Pill */}
-            <div ref={shareWrapRef} className="note-share-wrap">
-              <div className="note-share-pill">
-                <button
-                  type="button"
-                  className="note-share-action"
-                  aria-expanded={shareOpen}
-                  aria-label={t('共有')}
-                  title={t('共有')}
-                  onClick={() => {
-                    const next = !shareOpen;
-                    closeAllPopovers();
-                    setShareOpen(next);
-                  }}
-                >
-                  <Upload size={15} strokeWidth={1.75} aria-hidden="true" />
-                </button>
-              </div>
+            {/* Share Pill (portaled next to topbar search button when available) */}
+            {(() => {
+              const shareControl = (
+                <div ref={shareWrapRef} className="note-share-wrap">
+                  <div className="note-share-pill">
+                    <button
+                      type="button"
+                      className="note-share-action"
+                      aria-expanded={shareOpen}
+                      aria-label={t('共有')}
+                      title={t('共有')}
+                      onClick={() => {
+                        const next = !shareOpen;
+                        closeAllPopovers();
+                        setShareOpen(next);
+                      }}
+                    >
+                      <Upload size={15} strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+                  </div>
 
               {shareOpen && (
                 <div className="note-popover right" role="dialog" aria-label={t('共有オプション')}>
@@ -2715,7 +2726,12 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   )}
                 </div>
               )}
-            </div>
+                </div>
+              );
+              const topbarShareSlot =
+                typeof document !== 'undefined' ? document.getElementById('topbar-share-slot') : null;
+              return topbarShareSlot ? createPortal(shareControl, topbarShareSlot) : shareControl;
+            })()}
 
             {/* モバイル: 詳細・共有メニュー（スペース一覧は左上の見出しから開く） */}
           </div>

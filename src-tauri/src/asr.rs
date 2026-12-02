@@ -428,8 +428,34 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             data_handling: "音声は外部送信されず、PC内のみで処理されます。".into(),
         },
         AsrModelInfo {
+            id: "openai-gpt-transcribe".to_string(),
+            name: "OpenAI GPT-Transcribe (クラウド・最新推奨)".to_string(),
+            provider: AsrProviderKind::CloudOpenAi,
+            is_local: false,
+            languages: vec!["日本語".into(), "英語".into(), "多言語(自動判定)".into()],
+            environment: "クラウド API (api.openai.com)".into(),
+            memory_mb: 0,
+            license: "商用 API (OpenAI 利用規約)".into(),
+            size_mb: 0,
+            download_url: String::new(),
+            filename: String::new(),
+            supports_realtime: true,
+            supports_diarization: false,
+            is_compatible: secrets::has_secret("openai_api_key")
+                || secrets::has_secret("llm_openai_api_key"),
+            compatibility_reason: if secrets::has_secret("openai_api_key")
+                || secrets::has_secret("llm_openai_api_key")
+            {
+                None
+            } else {
+                Some("OpenAI APIキーが未設定です。".into())
+            },
+            installed: true,
+            data_handling: "録音音声ファイルを api.openai.com (gpt-transcribe) に送信します。".into(),
+        },
+        AsrModelInfo {
             id: "openai-whisper-1".to_string(),
-            name: "OpenAI Whisper API (クラウド・BYOK)".to_string(),
+            name: "OpenAI Whisper-1 (クラウド・旧世代)".to_string(),
             provider: AsrProviderKind::CloudOpenAi,
             is_local: false,
             languages: vec!["日本語".into(), "英語".into(), "多言語(自動判定)".into()],
@@ -452,6 +478,29 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             },
             installed: true,
             data_handling: "録音音声ファイルを api.openai.com に送信します。API経由のデータは既定で学習に使用されません（要アカウント設定確認）。".into(),
+        },
+        AsrModelInfo {
+            id: "deepgram-nova-3".to_string(),
+            name: "Deepgram Nova-3 (クラウド・最新推奨・話者識別)".to_string(),
+            provider: AsrProviderKind::CloudDeepgram,
+            is_local: false,
+            languages: vec!["日本語".into(), "英語".into(), "多言語(自動判定)".into()],
+            environment: "クラウド API (api.deepgram.com)".into(),
+            memory_mb: 0,
+            license: "商用 API (Deepgram 利用規約)".into(),
+            size_mb: 0,
+            download_url: String::new(),
+            filename: String::new(),
+            supports_realtime: true,
+            supports_diarization: true,
+            is_compatible: secrets::has_secret("deepgram_api_key"),
+            compatibility_reason: if secrets::has_secret("deepgram_api_key") {
+                None
+            } else {
+                Some("Deepgram APIキーが未設定です。".into())
+            },
+            installed: true,
+            data_handling: "録音音声ファイルを api.deepgram.com (nova-3) に送信し、自動話者識別付きで文字起こしします。".into(),
         },
         AsrModelInfo {
             id: "deepgram-nova-2".to_string(),
@@ -584,8 +633,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             data_handling: "録音音声ファイルを Google Cloud Speech-to-Text API (speech.googleapis.com) に送信して文字起こしします。".into(),
         },
         AsrModelInfo {
-            id: "google-ai-studio-gemini-2.5-flash".to_string(),
-            name: "Gemini 2.5 Flash (Google AI Studio)".to_string(),
+            id: "google-ai-studio-gemini-3.8-flash".to_string(),
+            name: "Gemini 3.8 Flash (Google AI Studio・最新推奨)".to_string(),
             provider: AsrProviderKind::CloudGoogleAiStudio,
             is_local: false,
             languages: vec![
@@ -611,11 +660,11 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
                 Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
             },
             installed: true,
-            data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
+            data_handling: "録音音声ファイルを Google AI Studio Gemini API (gemini-3.8-flash) に送信して文字起こしします。".into(),
         },
         AsrModelInfo {
-            id: "google-ai-studio-gemini-2.5-pro".to_string(),
-            name: "Gemini 2.5 Pro (Google AI Studio・高精度)".to_string(),
+            id: "google-ai-studio-gemini-3.5-flash-lite".to_string(),
+            name: "Gemini 3.5 Flash-Lite (Google AI Studio・高速/低コスト)".to_string(),
             provider: AsrProviderKind::CloudGoogleAiStudio,
             is_local: false,
             languages: vec![
@@ -641,37 +690,7 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
                 Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
             },
             installed: true,
-            data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
-        },
-        AsrModelInfo {
-            id: "google-ai-studio-gemini-2.0-flash".to_string(),
-            name: "Gemini 2.0 Flash (Google AI Studio・高速)".to_string(),
-            provider: AsrProviderKind::CloudGoogleAiStudio,
-            is_local: false,
-            languages: vec![
-                "日本語".into(),
-                "英語".into(),
-                "多言語(自動判定)".into(),
-            ],
-            environment: "クラウド API (generativelanguage.googleapis.com)".into(),
-            memory_mb: 0,
-            license: "商用 API (Google AI Studio / Gemini)".into(),
-            size_mb: 0,
-            download_url: String::new(),
-            filename: String::new(),
-            supports_realtime: true,
-            supports_diarization: false,
-            is_compatible: secrets::has_secret("google_ai_studio_api_key")
-                || secrets::has_secret("llm_gemini_api_key"),
-            compatibility_reason: if secrets::has_secret("google_ai_studio_api_key")
-                || secrets::has_secret("llm_gemini_api_key")
-            {
-                None
-            } else {
-                Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
-            },
-            installed: true,
-            data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
+            data_handling: "録音音声ファイルを Google AI Studio Gemini API (gemini-3.5-flash-lite) に送信して文字起こしします。".into(),
         },
         AsrModelInfo {
             id: "soniox-stt-async-v4".to_string(),
@@ -1920,10 +1939,15 @@ pub async fn transcribe_wav_with_progress(
             } else {
                 "https://api.openai.com/v1/audio/transcriptions"
             };
-            let api_model = if is_groq {
+            let custom_asr = settings.asr_custom_model.trim();
+            let api_model = if !custom_asr.is_empty() {
+                custom_asr
+            } else if is_groq {
                 "whisper-large-v3-turbo"
-            } else {
+            } else if model.id == "openai-whisper-1" {
                 "whisper-1"
+            } else {
+                "gpt-transcribe"
             };
             let bytes = fs::read(wav_path).map_err(|e| format!("音声読み込み失敗: {e}"))?;
             let file_name = wav_path
@@ -2085,8 +2109,16 @@ pub async fn transcribe_wav_with_progress(
             } else {
                 format!("language={}", settings.language)
             };
+            let custom_asr = settings.asr_custom_model.trim();
+            let dg_model = if !custom_asr.is_empty() {
+                custom_asr
+            } else if model.id == "deepgram-nova-2" {
+                "nova-2"
+            } else {
+                "nova-3"
+            };
             let url = format!(
-                "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true&diarize=true&utterances=true&{lang_param}"
+                "https://api.deepgram.com/v1/listen?model={dg_model}&smart_format=true&diarize=true&utterances=true&{lang_param}"
             );
             if let Some((app, note_id)) = progress_target {
                 let _ = app.emit(
@@ -2333,10 +2365,16 @@ pub async fn transcribe_wav_with_progress(
             if wav_bytes.is_empty() {
                 return Ok((Vec::new(), false, model.name));
             }
-            let gemini_model = match model.id.as_str() {
-                "google-ai-studio-gemini-2.5-pro" => "gemini-2.5-pro",
-                "google-ai-studio-gemini-2.0-flash" => "gemini-2.0-flash",
-                _ => "gemini-2.5-flash",
+            let custom_asr = settings.asr_custom_model.trim();
+            let gemini_model = if !custom_asr.is_empty() {
+                custom_asr
+            } else {
+                match model.id.as_str() {
+                    "google-ai-studio-gemini-3.5-flash-lite" => "gemini-3.5-flash-lite",
+                    "google-ai-studio-gemini-2.5-pro" => "gemini-3.8-flash",
+                    "google-ai-studio-gemini-2.5-flash" => "gemini-3.5-flash-lite",
+                    _ => "gemini-3.8-flash",
+                }
             };
             let lang_instruction = match settings.language.as_str() {
                 "en" => "Transcribe the audio accurately in English. Output only the spoken transcript without commentary or timestamps.",
@@ -2487,8 +2525,16 @@ pub async fn transcribe_wav_with_progress(
                 );
             }
 
+            let soniox_model = {
+                let custom = settings.asr_custom_model.trim();
+                if !custom.is_empty() {
+                    custom
+                } else {
+                    "stt-async-v4"
+                }
+            };
             let mut create_body = serde_json::json!({
-                "model": "stt-async-v4",
+                "model": soniox_model,
                 "file_id": file_id,
                 "enable_speaker_diarization": true,
                 "enable_language_identification": true,

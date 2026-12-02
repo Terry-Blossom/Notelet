@@ -271,6 +271,20 @@
   flex-shrink: 0;
 }
 
+.note-meta-start-btn {
+  border-color: rgba(239, 68, 68, 0.35);
+  background-color: rgba(239, 68, 68, 0.08);
+  color: var(--danger);
+}
+
+.note-meta-start-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--danger);
+  flex-shrink: 0;
+}
+
 .note-meta-pill-wrap {
   position: relative;
 }

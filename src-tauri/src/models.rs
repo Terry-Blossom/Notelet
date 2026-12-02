@@ -276,6 +276,8 @@ pub struct AppSettings {
     pub plan_tier: PlanTier,
     pub active_asr_model_id: String,
     pub active_asr_provider: AsrProviderKind,
+    #[serde(default)]
+    pub asr_custom_model: String,
     pub language: String, // "auto" | "ja" | "en"
     #[serde(default = "default_ui_language")]
     pub ui_language: String, // "en" | "ja"
@@ -445,6 +447,7 @@ impl Default for AppSettings {
             active_asr_provider: AsrProviderKind::CloudOpenAi,
             #[cfg(not(target_os = "android"))]
             active_asr_provider: AsrProviderKind::LocalWhisper,
+            asr_custom_model: String::new(),
             language: "ja".to_string(),
             ui_language: "en".to_string(),
             #[cfg(target_os = "android")]
@@ -452,7 +455,7 @@ impl Default for AppSettings {
             #[cfg(not(target_os = "android"))]
             allow_cloud_asr: false,
             llm_provider: "none".to_string(),
-            llm_model: "gpt-4o-mini".to_string(),
+            llm_model: "gpt-6.2-sol".to_string(),
             llm_endpoint: "http://localhost:11434".to_string(),
             record_shortcut: "CommandOrControl+Shift+R".to_string(),
             voice_typing_shortcut: "CommandOrControl+Shift+V".to_string(),

@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      include_macos_linux:
+        description: "Include macOS and Linux builds"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,6 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, macos-26-intel, ubuntu-22.04]
+    if: matrix.os == 'windows-latest' || (github.event_name == 'workflow_dispatch' && inputs.include_macos_linux == true)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

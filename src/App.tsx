@@ -2221,6 +2221,8 @@ const MainApp: React.FC = () => {
               <span>{t('ノートや会話を検索...')}</span>
             </button>
 
+            <div id="topbar-share-slot" className="topbar-share-slot" />
+
             {(view === 'notes' || view === 'editor') && activeNote && (
               <SyncBadge sync={activeNote.sync} storageMode={activeNote.storage_mode} />
             )}

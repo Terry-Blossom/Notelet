@@ -421,7 +421,7 @@ describe('Cloud-only auto summarization (#133)', () => {
     expect(onSaveSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         llm_provider: 'gemini',
-        llm_model: 'gemini-2.5-flash',
+        llm_model: 'gemini-3.8-flash',
       })
     );
 
@@ -429,12 +429,12 @@ describe('Cloud-only auto summarization (#133)', () => {
     expect(onSaveSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         llm_provider: 'anthropic',
-        llm_model: 'claude-3-5-sonnet-latest',
+        llm_model: 'claude-sonnet-5-5',
       })
     );
   });
 
-  it('allows selecting Soniox as Cloud ASR provider in SettingsView', () => {
+  it('allows selecting Soniox and entering a custom Cloud ASR model in SettingsView', () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
     const sonioxModel = {
@@ -476,6 +476,14 @@ describe('Cloud-only auto summarization (#133)', () => {
       expect.objectContaining({
         active_asr_provider: 'cloud_soniox',
         active_asr_model_id: 'soniox-stt-async-v4',
+      })
+    );
+
+    const customInput = screen.getByLabelText('クラウド ASR モデル名の上書き（任意）');
+    fireEvent.change(customInput, { target: { value: 'gpt-transcribe-custom' } });
+    expect(onSaveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        asr_custom_model: 'gpt-transcribe-custom',
       })
     );
   });

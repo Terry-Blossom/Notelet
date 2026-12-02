@@ -1028,6 +1028,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       .filter((m) => m.provider === selectedCloudProvider)
                       .map(renderModelRow)}
                   </div>
+
+                  <div className="surface-subtle stack-xs">
+                    <label
+                      htmlFor="asr-custom-model-input"
+                      className="text-muted"
+                      style={{ fontSize: '12px', fontWeight: 600 }}
+                    >
+                      {t('クラウド ASR モデル名の上書き（任意）')}
+                    </label>
+                    <input
+                      id="asr-custom-model-input"
+                      type="text"
+                      className="input"
+                      value={settings.asr_custom_model ?? ''}
+                      onChange={(e) => update({ asr_custom_model: e.target.value })}
+                      placeholder={t('空欄時は選択モデルの既定IDを使用（例: gpt-transcribe / nova-3 / gemini-3.8-flash / stt-async-v4）')}
+                    />
+                    <span className="text-muted" style={{ fontSize: '11.5px' }}>
+                      {t('新しいモデルがリリースされた場合、ここに直接モデルIDを入力して切り替えることができます。')}
+                    </span>
+                  </div>
                 </div>
               )}
             </section>
@@ -1169,20 +1190,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     const patch: Partial<AppSettings> = { llm_provider: p.id };
                     const curModel = (settings.llm_model || '').trim();
                     const defaultModelsByProvider: Record<string, string> = {
-                      openai: 'gpt-4o-mini',
-                      openai_compatible: 'openai/gpt-4o-mini',
-                      gemini: 'gemini-2.5-flash',
-                      anthropic: 'claude-3-5-sonnet-latest',
-                      ollama: 'qwen2.5:7b',
+                      openai: 'gpt-6.2-sol',
+                      openai_compatible: 'openai/gpt-6.2-sol',
+                      gemini: 'gemini-3.8-flash',
+                      anthropic: 'claude-sonnet-5-5',
+                      ollama: 'qwen3:8b',
                     };
                     const knownDefaults = new Set([
+                      'gpt-6.2-sol',
+                      'gpt-6.2-astra',
+                      'gpt-5.4',
                       'gpt-4o-mini',
                       'gpt-4o',
+                      'openai/gpt-6.2-sol',
                       'openai/gpt-4o-mini',
+                      'gemini-3.8-flash',
+                      'gemini-3.5-flash-lite',
                       'gemini-2.5-flash',
                       'gemini-2.5-pro',
+                      'claude-sonnet-5-5',
+                      'claude-haiku-5-5',
+                      'claude-opus-5-5',
                       'claude-3-5-sonnet-latest',
                       'claude-3-5-haiku-latest',
+                      'qwen3:8b',
+                      'gemma3:4b',
+                      'llama3.3',
                       'qwen2.5:7b',
                       'llama3.2',
                     ]);
@@ -1281,25 +1314,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <label className="text-muted">{t('モデル名')}</label>
                     <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                       {settings.llm_provider === 'openai' &&
-                        ['gpt-4o-mini', 'gpt-4o'].map((preset) => (
+                        ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.4'].map((preset) => (
                           <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
                             {preset}
                           </button>
                         ))}
                       {settings.llm_provider === 'gemini' &&
-                        ['gemini-2.5-flash', 'gemini-2.5-pro'].map((preset) => (
+                        ['gemini-3.8-flash', 'gemini-3.5-flash-lite'].map((preset) => (
                           <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
                             {preset}
                           </button>
                         ))}
                       {settings.llm_provider === 'anthropic' &&
-                        ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'].map((preset) => (
+                        ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5'].map((preset) => (
                           <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
                             {preset}
                           </button>
                         ))}
                       {settings.llm_provider === 'ollama' &&
-                        ['qwen2.5:7b', 'llama3.2'].map((preset) => (
+                        ['qwen3:8b', 'gemma3:4b', 'llama3.3'].map((preset) => (
                           <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
                             {preset}
                           </button>
@@ -1313,8 +1346,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => update({ llm_model: e.target.value })}
                     placeholder={
                       settings.llm_provider === 'openai_compatible'
-                        ? t('例: openai/gpt-4o-mini / google/gemini-2.5-flash')
-                        : t('モデル名を入力')
+                        ? t('例: openai/gpt-6.2-sol / google/gemini-3.8-flash')
+                        : t('任意のモデルIDを直接入力可能')
                     }
                   />
                 </div>

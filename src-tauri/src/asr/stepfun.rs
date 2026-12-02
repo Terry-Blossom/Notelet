@@ -173,16 +173,23 @@ fn stepfun_endpoints() -> [(&'static str, bool); 3] {
     }
 }
 
-fn candidate_models(model: &AsrModelInfo, settings: &AppSettings) -> Vec<&'static str> {
+fn candidate_models(model: &AsrModelInfo, settings: &AppSettings) -> Vec<String> {
+    let custom = settings.asr_custom_model.trim();
+    if !custom.is_empty() {
+        return vec![custom.to_string()];
+    }
     let is_ja_or_multilingual = settings.language.is_empty()
         || settings.language == "ja"
         || settings.language == "auto";
     if model.id == "stepfun-stepaudio-3-asr-max" {
-        vec!["stepaudio-3-asr-max"]
+        vec!["stepaudio-3-asr-max".to_string()]
     } else if is_ja_or_multilingual {
-        vec!["stepaudio-3-asr-max", "stepaudio-2.5-asr"]
+        vec![
+            "stepaudio-3-asr-max".to_string(),
+            "stepaudio-2.5-asr".to_string(),
+        ]
     } else {
-        vec!["stepaudio-2.5-asr"]
+        vec!["stepaudio-2.5-asr".to_string()]
     }
 }
 

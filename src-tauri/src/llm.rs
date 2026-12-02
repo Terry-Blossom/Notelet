@@ -118,14 +118,14 @@ fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
                 || is_anthropic_style
                 || is_ollama_style
             {
-                "gpt-4o-mini".to_string()
+                "gpt-6.2-sol".to_string()
             } else {
                 trimmed.to_string()
             }
         }
         "openai_compatible" => {
             if trimmed.is_empty() {
-                "openai/gpt-4o-mini".to_string()
+                "openai/gpt-6.2-sol".to_string()
             } else {
                 trimmed.to_string()
             }
@@ -137,7 +137,7 @@ fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
                 || is_gemini_style
                 || is_ollama_style
             {
-                "claude-3-5-sonnet-latest".to_string()
+                "claude-sonnet-5-5".to_string()
             } else {
                 trimmed.to_string()
             }
@@ -149,14 +149,14 @@ fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
                 || is_anthropic_style
                 || is_ollama_style
             {
-                "gemini-2.5-flash".to_string()
+                "gemini-3.8-flash".to_string()
             } else {
                 trimmed.to_string()
             }
         }
         "ollama" => {
             if trimmed.is_empty() {
-                "qwen2.5:7b".to_string()
+                "qwen3:8b".to_string()
             } else {
                 trimmed.to_string()
             }
@@ -315,7 +315,7 @@ async fn call_openai_compatible_endpoint(
         format!("{base}/chat/completions")
     };
     let model = if model_raw.trim().is_empty() {
-        "openai/gpt-4o-mini"
+        "openai/gpt-6.2-sol"
     } else {
         model_raw.trim()
     };
@@ -2026,7 +2026,7 @@ mod tests {
         let reqs = mock.requests.lock().unwrap().clone();
         mock.stop();
 
-        assert!(reqs[0].starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent HTTP/1.1"));
+        assert!(reqs[0].starts_with("POST /v1beta/models/gemini-3.8-flash:generateContent HTTP/1.1"));
         assert!(ans.answer.contains("Gemini クラウド回答"));
     }
 
