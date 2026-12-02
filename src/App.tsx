@@ -909,6 +909,14 @@ const MainApp: React.FC = () => {
   const noteSaveSeqRef = React.useRef<Record<string, number>>({});
   const noteSaveTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const notePendingRef = React.useRef<Record<string, Note>>({});
+  const noteInFlightRef = React.useRef<Record<string, number>>({});
+  const getBusyNoteIds = useCallback(() => {
+    const ids = new Set<string>(Object.keys(notePendingRef.current));
+    for (const [id, count] of Object.entries(noteInFlightRef.current)) {
+      if (count > 0) ids.add(id);
+    }
+    return ids;
+  }, []);
 
   const triggerSyncNow = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -916,7 +924,7 @@ const MainApp: React.FC = () => {
     try {
       const snap = await apiSyncNow();
       if (snap) {
-        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap));
+        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getBusyNoteIds()));
       }
     } catch (err) {
       setBannerMessage(sanitizeUserErrorText(err), 'error');
@@ -1009,21 +1017,21 @@ const MainApp: React.FC = () => {
         .then((snap) => {
           if (snap) {
             setSnapshot((prev) =>
-              mergeSyncedSnapshot(prev, snap, new Set(Object.keys(notePendingRef.current)))
+              mergeSyncedSnapshot(prev, snap, getBusyNoteIds())
             );
           }
         })
         .catch(() => {});
     }
-  }, []);
+  }, [getBusyNoteIds]);
 
   useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
     if (payload && Array.isArray(payload.notes)) {
       setSnapshot((prev) =>
-        mergeSyncedSnapshot(prev, payload, new Set(Object.keys(notePendingRef.current)))
+        mergeSyncedSnapshot(prev, payload, getBusyNoteIds())
       );
     }
-  }, []);
+  }, [getBusyNoteIds]);
 
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -1591,12 +1599,23 @@ const MainApp: React.FC = () => {
           delete noteSaveTimersRef.current[id];
         }
         const seq = noteSaveSeqRef.current[id] ?? 0;
+        noteInFlightRef.current[id] = (noteInFlightRef.current[id] ?? 0) + 1;
         try {
           const saved = await apiSaveNoteFast(pending);
           if ((noteSaveSeqRef.current[id] ?? 0) === seq) {
             setSnapshot((prev) => ({
               ...prev,
-              notes: prev.notes.map((n) => (n.id === saved.id ? saved : n)),
+              notes: prev.notes.map((n) => {
+                if (n.id !== saved.id) return n;
+                if (
+                  n.segments.length > saved.segments.length &&
+                  saved.segments.length === 0 &&
+                  saved.storage_mode !== 'cloud_only'
+                ) {
+                  return { ...saved, segments: n.segments };
+                }
+                return saved;
+              }),
             }));
           }
         } catch (e) {
@@ -1605,6 +1624,13 @@ const MainApp: React.FC = () => {
             notePendingRef.current[id] = pending;
           }
           setBannerMessage(String(e));
+        } finally {
+          const nextCount = (noteInFlightRef.current[id] ?? 1) - 1;
+          if (nextCount <= 0) {
+            delete noteInFlightRef.current[id];
+          } else {
+            noteInFlightRef.current[id] = nextCount;
+          }
         }
       }
     },
@@ -1886,7 +1912,7 @@ const MainApp: React.FC = () => {
           }}
           syncStatus={syncStatus}
           onSyncSnapshot={(nextSnap) =>
-            setSnapshot((prev) => mergeSyncedSnapshot(prev, nextSnap))
+            setSnapshot((prev) => mergeSyncedSnapshot(prev, nextSnap, getBusyNoteIds()))
           }
           onRefreshAll={refreshAll}
         />
@@ -2572,7 +2598,7 @@ const MainApp: React.FC = () => {
               if (!isTauriRuntime()) return;
               const latest = await apiGetSnapshot();
               if (latest?.popup_chat_sessions) {
-                setSnapshot((prev) => mergeSyncedSnapshot(prev, latest));
+                setSnapshot((prev) => mergeSyncedSnapshot(prev, latest, getBusyNoteIds()));
               }
             }}
             initialSearchQuery={pendingSearchQuery || undefined}
