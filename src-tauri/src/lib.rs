@@ -2626,8 +2626,11 @@ fn stop_mic_test_cmd() {
 pub fn run() {
     storage::migrate_legacy_app_data();
     let mut snapshot = storage::load_snapshot();
+    let had_device_id = !snapshot.settings.device_id.trim().is_empty();
     ensure_settings_device_id(&mut snapshot.settings);
-    let _ = storage::save_snapshot(&snapshot);
+    if !had_device_id {
+        let _ = storage::save_snapshot(&snapshot);
+    }
     let data = Arc::new(Mutex::new(snapshot));
     let sync_engine = Arc::new(SyncEngine::new());
     let app_state = AppState {

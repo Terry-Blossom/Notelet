@@ -108,13 +108,13 @@ import { BACK_LAYER, useBackNavigation } from './lib/backNavigation';
 import { HomeView } from './components/HomeView';
 import { ConfirmDialogHost } from './components/ConfirmDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { RecordingView } from './components/RecordingView';
-import { NoteEditorView } from './components/NoteEditorView';
-import { ChatView } from './components/ChatView';
-import { UploadView } from './components/UploadView';
-import { DictionaryView } from './components/DictionaryView';
-import { IntegrationsView } from './components/IntegrationsView';
-import { SettingsView } from './components/SettingsView';
+const RecordingView = React.lazy(() => import('./components/RecordingView').then((m) => ({ default: m.RecordingView })));
+const NoteEditorView = React.lazy(() => import('./components/NoteEditorView').then((m) => ({ default: m.NoteEditorView })));
+const ChatView = React.lazy(() => import('./components/ChatView').then((m) => ({ default: m.ChatView })));
+const UploadView = React.lazy(() => import('./components/UploadView').then((m) => ({ default: m.UploadView })));
+const DictionaryView = React.lazy(() => import('./components/DictionaryView').then((m) => ({ default: m.DictionaryView })));
+const IntegrationsView = React.lazy(() => import('./components/IntegrationsView').then((m) => ({ default: m.IntegrationsView })));
+const SettingsView = React.lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
 
 type NavView =
   | 'home'
@@ -288,7 +288,7 @@ const RecordingOverlay: React.FC = () => {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 200);
+    const timer = setInterval(() => void poll(), 800);
     let unlisten: (() => void) | null = null;
     void (async () => {
       try {
@@ -1739,6 +1739,7 @@ const MainApp: React.FC = () => {
             {recordingStartError}
           </div>
         )}
+        <React.Suspense fallback={null}>
         <SettingsView
           settings={snapshot.settings}
           models={models}
@@ -1830,6 +1831,7 @@ const MainApp: React.FC = () => {
           }
           onRefreshAll={refreshAll}
         />
+        </React.Suspense>
       </div>
     </div>
   ) : null;
@@ -2303,6 +2305,7 @@ const MainApp: React.FC = () => {
           />
         )}
 
+        <React.Suspense fallback={null}>
         {view === 'chat' && (
           <ChatView
             notes={snapshot.notes}
@@ -2631,6 +2634,7 @@ const MainApp: React.FC = () => {
           />
           </ErrorBoundary>
         )}
+        </React.Suspense>
 
           </div>
         </div>

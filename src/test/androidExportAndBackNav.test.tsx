@@ -314,7 +314,7 @@ describe('#125: native export command & browser fallback', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
-    fireEvent.click(screen.getByRole('button', { name: 'ストレージ' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'ストレージ' }));
     fireEvent.click(
       screen.getByText('高度なデータ管理（暗号化・バックアップ・初期化）')
     );
@@ -359,7 +359,7 @@ describe('#125: native export command & browser fallback', () => {
 });
 
 describe('#125: Android back navigation (history.pushState & popstate)', () => {
-  it('closes stacked overlays step-by-step on popstate (search -> settings -> drawer -> note detail -> root)', () => {
+  it('closes stacked overlays step-by-step on popstate (search -> settings -> drawer -> note detail -> root)', async () => {
     setMobileViewport(true);
     const pushStateSpy = vi.spyOn(window.history, 'pushState');
 
@@ -368,7 +368,9 @@ describe('#125: Android back navigation (history.pushState & popstate)', () => {
 
     // 1. Open note detail (create new note from topbar)
     fireEvent.click(screen.getByRole('button', { name: '新規ノート' }));
-    expect(container.querySelector('.note-sidebar')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(container.querySelector('.note-sidebar')).toBeInTheDocument();
+    });
     expect(getBackStackDepth()).toBe(1);
 
     // 2. Open left drawer inside note detail
@@ -381,7 +383,7 @@ describe('#125: Android back navigation (history.pushState & popstate)', () => {
     expect(screen.getByRole('dialog', { name: 'その他のメニュー' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
     expect(screen.queryByRole('dialog', { name: 'その他のメニュー' })).not.toBeInTheDocument();
-    expect(screen.getByRole('dialog', { name: '設定' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: '設定' })).toBeInTheDocument();
     expect(getBackStackDepth()).toBe(3);
 
     // 4. Open quick search modal on top of settings
@@ -455,11 +457,11 @@ describe('#125: Android back navigation (history.pushState & popstate)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'その他' }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
-    expect(screen.getByRole('dialog', { name: '設定' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: '設定' })).toBeInTheDocument();
     expect(getBackStackDepth()).toBe(2);
 
     // Close settings via close button (not popstate)
-    fireEvent.click(screen.getByRole('button', { name: '設定を閉じる' }));
+    fireEvent.click(await screen.findByRole('button', { name: '設定を閉じる' }));
     expect(screen.queryByRole('dialog', { name: '設定' })).not.toBeInTheDocument();
     expect(getBackStackDepth()).toBe(1);
 

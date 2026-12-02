@@ -74,10 +74,11 @@ jobs:
             cp /tmp/notelet-appdir/notelet.desktop /tmp/notelet-appdir/usr/share/applications/notelet.desktop
             chmod -R a+rX /tmp/notelet-appdir
             chmod +x /tmp/notelet-appdir/AppRun
+            find /tmp/notelet-appdir/usr -type f \( -name '*.so*' -o -perm -111 \) -exec strip --strip-unneeded {} + 2>/dev/null || true
             curl -fsSL -o /tmp/appimagetool \
               https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
             chmod +x /tmp/appimagetool
-            ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool --no-appstream \
+            ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool --no-appstream --comp xz \
               /tmp/notelet-appdir "$OUT_APPIMAGE"
             chmod +x "$OUT_APPIMAGE"
             rm -rf /tmp/verify-appdir

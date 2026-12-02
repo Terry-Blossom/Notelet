@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { App } from '../App';
 import { NoteEditorView } from '../components/NoteEditorView';
 import { HomeView } from '../components/HomeView';
@@ -107,14 +107,16 @@ describe('mobile portrait layout', () => {
     expect(screen.queryByRole('dialog', { name: 'その他のメニュー' })).not.toBeInTheDocument();
   });
 
-  it('opens the settings screen in a stacked portrait layout', () => {
+  it('opens the settings screen in a stacked portrait layout', async () => {
     setMobileViewport(true);
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'その他' }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
-    expect(screen.getByRole('dialog', { name: '設定' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: '設定' })).toBeInTheDocument();
     // モバイルではタブ列と本文を縦積みにする（row のままだと本文が押し出される）
-    expect(document.querySelector('.settings-layout')).not.toBeNull();
+    await waitFor(() => {
+      expect(document.querySelector('.settings-layout')).not.toBeNull();
+    });
   });
 
   it('keeps the desktop sidebar in landscape', () => {
@@ -124,15 +126,19 @@ describe('mobile portrait layout', () => {
     expect(screen.queryByRole('button', { name: 'その他' })).not.toBeInTheDocument();
   });
 
-  it('applies mobile shell class and renders chat and settings in portrait', () => {
+  it('applies mobile shell class and renders chat and settings in portrait', async () => {
     setMobileViewport(true);
     const { container } = render(<App />);
     expect(container.querySelector('.app-shell.mobile')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'チャット' }));
-    expect(container.querySelector('.chat-split')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(container.querySelector('.chat-split')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByRole('button', { name: 'その他' }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
-    expect(container.querySelector('.settings-modal-panel')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(container.querySelector('.settings-modal-panel')).toBeInTheDocument();
+    });
   });
 });
 
@@ -343,13 +349,15 @@ describe('#112: settings portrait stacked layout, narrow wrapping & safe-area', 
     expect(baseCss).toMatch(/\.settings-close-btn\s*\{[\s\S]*env\(safe-area-inset-top/);
   });
 
-  it('renders settings sidebar groups with class .settings-sidebar-group and responsive selects on mobile', () => {
+  it('renders settings sidebar groups with class .settings-sidebar-group and responsive selects on mobile', async () => {
     setMobileViewport(true);
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'その他' }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
 
-    expect(document.querySelectorAll('.settings-sidebar-group').length).toBeGreaterThanOrEqual(3);
+    await waitFor(() => {
+      expect(document.querySelectorAll('.settings-sidebar-group').length).toBeGreaterThanOrEqual(3);
+    });
     expect(document.querySelector('.settings-body')).not.toBeNull();
     const micSelect = screen.getByLabelText('マイク入力元') as HTMLSelectElement;
     expect(micSelect.style.maxWidth).toBe('100%');
@@ -357,15 +365,15 @@ describe('#112: settings portrait stacked layout, narrow wrapping & safe-area', 
 });
 
 describe('#123: separate mobile settings header and close button from tab bar', () => {
-  it('renders dedicated mobile header with title and close button outside .settings-sidebar, and closes on click', () => {
+  it('renders dedicated mobile header with title and close button outside .settings-sidebar, and closes on click', async () => {
     setMobileViewport(true);
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'その他' }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
 
+    const closeBtn = await screen.findByRole('button', { name: '設定を閉じる' });
     const header = document.querySelector('.settings-mobile-header');
     const sidebar = document.querySelector('.settings-sidebar');
-    const closeBtn = screen.getByRole('button', { name: '設定を閉じる' });
 
     expect(header).not.toBeNull();
     expect(sidebar).not.toBeNull();
@@ -703,7 +711,7 @@ describe('#129: portrait note list trigger integrated into the topbar title', ()
     return result;
   };
 
-  it('opens the note list drawer from the title button and hides the hamburger', () => {
+  it('opens the note list drawer from the title button and hides the hamburger', async () => {
     setMobileViewport(true);
     const { container } = openNoteScreen();
 
@@ -724,7 +732,11 @@ describe('#129: portrait note list trigger integrated into the topbar title', ()
     expect(container.querySelector('.note-mobile-bar')).toBeNull();
     expect(screen.queryByRole('button', { name: 'サイドバーを開く' })).not.toBeInTheDocument();
 
-    const sidebar = container.querySelector('#note-list-drawer') as HTMLElement;
+    const sidebar = await waitFor(() => {
+      const el = container.querySelector('#note-list-drawer') as HTMLElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
     expect(sidebar).not.toHaveClass('drawer-open');
 
     fireEvent.click(trigger);
@@ -733,19 +745,21 @@ describe('#129: portrait note list trigger integrated into the topbar title', ()
     expect(screen.queryByRole('button', { name: 'サイドバーを閉じる' })).not.toBeInTheDocument();
   });
 
-  it('keeps the plain heading and the existing narrow-landscape trigger outside portrait', () => {
+  it('keeps the plain heading and the existing narrow-landscape trigger outside portrait', async () => {
     const { container } = openNoteScreen();
 
     expect(screen.queryByRole('button', { name: 'ノート一覧を開く' })).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'ノート' })).toBeInTheDocument();
     expect(container.querySelector('.app-shell')).not.toHaveClass('mobile');
-    expect(container.querySelector('.note-mobile-bar')).not.toBeNull();
+    await waitFor(() => {
+      expect(container.querySelector('.note-mobile-bar')).not.toBeNull();
+    });
     expect(screen.getByRole('button', { name: 'サイドバーを開く' })).toBeInTheDocument();
   });
 });
 
 describe('#138: portrait chat history opens from the topbar heading', () => {
-  it('opens the chat history drawer from the title and closes it from the backdrop', () => {
+  it('opens the chat history drawer from the title and closes it from the backdrop', async () => {
     setMobileViewport(true);
     const { container } = render(<App />);
 
@@ -754,7 +768,11 @@ describe('#138: portrait chat history opens from the topbar heading', () => {
     expect(trigger).toHaveAttribute('aria-controls', 'chat-history-rail');
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
 
-    const rail = container.querySelector('#chat-history-rail') as HTMLElement;
+    const rail = await waitFor(() => {
+      const el = container.querySelector('#chat-history-rail') as HTMLElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
     expect(rail).not.toHaveClass('drawer-open');
 
     fireEvent.click(trigger);

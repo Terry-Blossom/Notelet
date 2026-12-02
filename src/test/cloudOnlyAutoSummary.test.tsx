@@ -307,8 +307,11 @@ describe('Cloud-only auto summarization (#133)', () => {
     const uploadNav = await screen.findByRole('button', { name: 'アップロード' });
     fireEvent.click(uploadNav);
 
-    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
-    expect(fileInput).toBeTruthy();
+    const fileInput = await waitFor(() => {
+      const el = document.querySelector('input[type="file"]') as HTMLInputElement | null;
+      expect(el).toBeTruthy();
+      return el!;
+    });
     const fakeFile = new File([new Uint8Array([82, 73, 70, 70])], 'cloud-meeting.wav', {
       type: 'audio/wav',
     });

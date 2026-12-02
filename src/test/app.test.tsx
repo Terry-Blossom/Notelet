@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { formatMs, formatNoteTimer, formatNoteForCopy, createEmptyNote } from '../lib/format';
 import { App } from '../App';
 import { NoteEditorView } from '../components/NoteEditorView';
@@ -63,7 +63,7 @@ describe('format utilities', () => {
 });
 
 describe('App & Views', () => {
-  it('renders sidebar navigation items and bottom controls', () => {
+  it('renders sidebar navigation items and bottom controls', async () => {
     render(<App />);
     expect(screen.getByText('モデル未選択')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'ホーム' })).toBeInTheDocument();
@@ -76,11 +76,13 @@ describe('App & Views', () => {
     expect(screen.getByRole('button', { name: '録音' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
-    expect(screen.getByRole('status')).toHaveTextContent('ASRモデルが未選択です');
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent('ASRモデルが未選択です');
+    });
     fireEvent.click(screen.getByRole('button', { name: 'ホーム' }));
 
     fireEvent.click(screen.getByRole('button', { name: '新規ノート' }));
-    expect(screen.getByLabelText('ノートタイトル')).toBeInTheDocument();
+    expect(await screen.findByLabelText('ノートタイトル')).toBeInTheDocument();
   });
 
   it('formats note timer into MM:SS and H:MM:SS', () => {
