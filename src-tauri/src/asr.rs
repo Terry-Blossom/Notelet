@@ -2202,7 +2202,13 @@ pub async fn transcribe_wav_with_progress(
             let (local_wav, should_cleanup) = ensure_local_wav(wav_path).await?;
             let wav_bytes = fs::read(&local_wav)
                 .map_err(|e| format!("音声ファイルの読み込みに失敗しました: {e}"))?;
-            let dur_ms = wav_duration_ms(&local_wav).max(1000);
+            let dur_ms = hound::WavReader::open(&local_wav)
+                .map(|r| {
+                    let sr = r.spec().sample_rate.max(1) as u64;
+                    (r.duration() as u64 * 1000) / sr
+                })
+                .unwrap_or(1000)
+                .max(1000);
             if should_cleanup {
                 let _ = fs::remove_file(&local_wav);
             }
