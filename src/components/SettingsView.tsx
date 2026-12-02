@@ -296,7 +296,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         keyName === 'deepgram_api_key' ||
         keyName === 'groq_api_key' ||
         keyName === 'stepfun_api_key' ||
-        keyName === 'google_stt_api_key';
+        keyName === 'google_stt_api_key' ||
+        keyName === 'google_ai_studio_api_key';
       if (isCloudAsrKey && !settings.allow_cloud_asr) {
         await onSaveSettings({ ...settings, allow_cloud_asr: true });
         flash(t('APIキーを保存し、クラウド音声認識を有効化しました'));
@@ -316,6 +317,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const parakeetModels = realtimeModels.filter((m) => m.provider === 'local_parakeet');
   const qwenModels = realtimeModels.filter((m) => m.provider === 'local_qwen');
   const cloudModels = realtimeModels.filter((m) => !m.is_local);
+  const [selectedCloudProvider, setSelectedCloudProvider] = useState<string>(() =>
+    settings.active_asr_provider && settings.active_asr_provider.startsWith('cloud_')
+      ? settings.active_asr_provider
+      : 'cloud_openai'
+  );
 
   const renderModelRow = (m: AsrModelInfo) => {
     const selected = settings.active_asr_model_id === m.id;
@@ -330,7 +336,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         : m.provider === 'cloud_stepfun'
         ? { key: 'stepfun_api_key', label: 'StepFun API Key', saved: secretStatus?.stepfun_api_key }
         : m.provider === 'cloud_google'
-        ? { key: 'google_stt_api_key', label: 'Google Cloud API Key', saved: secretStatus?.google_stt_api_key }
+        ? { key: 'google_stt_api_key', label: 'Google Cloud OAuth2 Token (ya29...)', saved: secretStatus?.google_stt_api_key }
+        : m.provider === 'cloud_google_ai_studio'
+        ? { key: 'google_ai_studio_api_key', label: 'Google AI Studio (Gemini) API Key (AIza...)', saved: secretStatus?.google_ai_studio_api_key }
         : null;
 
     return (
@@ -986,8 +994,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     />
                   </label>
 
+                  <div className="stack-xs">
+                    <span className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
+                      {t('接続先プロバイダー')}
+                    </span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                      {[
+                        { id: 'cloud_openai', label: 'OpenAI' },
+                        { id: 'cloud_google_ai_studio', label: 'Google AI Studio (Gemini)' },
+                        { id: 'cloud_google', label: 'Google Cloud STT' },
+                        { id: 'cloud_groq', label: 'Groq' },
+                        { id: 'cloud_deepgram', label: 'Deepgram' },
+                        { id: 'cloud_stepfun', label: 'StepFun' },
+                      ].map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`chip-filter ${selectedCloudProvider === p.id ? 'active' : ''}`}
+                          onClick={() => setSelectedCloudProvider(p.id)}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="stack-sm">
-                    {cloudModels.map(renderModelRow)}
+                    {cloudModels
+                      .filter((m) => m.provider === selectedCloudProvider)
+                      .map(renderModelRow)}
                   </div>
                 </div>
               )}

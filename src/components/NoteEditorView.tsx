@@ -25,12 +25,15 @@ import {
   Send,
   Shield,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
   AppSettings,
+  ChatActionProposal,
+  ChatActionResult,
   ChatAnswer,
   ChatCitation,
   ChatHistoryItem,
@@ -135,6 +138,8 @@ interface NoteEditorViewProps {
   onRunRecipe: (noteId: string, prompt: string) => Promise<string>;
   onSaveRecipe: (recipe: Recipe) => Promise<void>;
   onChatNote: (noteIds: string[], question: string, spaceId?: string | null) => Promise<ChatAnswer>;
+  onCancelChat?: () => Promise<void>;
+  onApplyChatActions?: (proposals: ChatActionProposal[]) => Promise<ChatActionResult[]>;
   onShareSlack: (noteId: string) => Promise<void>;
   onSendWebhook: (noteId: string) => Promise<void>;
   onAddDictionaryTerm: (term: string) => Promise<void>;
@@ -181,6 +186,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   onPastePrepare,
   onSummarize,
   onChatNote,
+  onCancelChat,
+  onApplyChatActions,
   onShareSlack,
   onSendWebhook,
   onAddDictionaryTerm,
@@ -190,6 +197,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 }) => {
   // Sidebar & responsive drawer
   const mobileLayout = useMobileLayout();
+  const chatReqSeqRef = useRef(0);
   const [drawerOpenState, setDrawerOpenState] = useState(false);
   const drawerOpen = controlledDrawerOpen ?? drawerOpenState;
   const setDrawerOpen = useCallback(
@@ -1247,6 +1255,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     const targetNoteId = note.id;
     const scopeKey = `note:${targetNoteId}`;
     if (!q || askingByNote[targetNoteId]) return;
+    const reqSeq = ++chatReqSeqRef.current;
     setChatPopupOpen(true);
     setChatHistoryOpen(false);
     const sid = appendToSession(scopeKey, q);
@@ -1261,6 +1270,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         q,
         chatScope === 'space' ? note.folder_id : null
       );
+      if (chatReqSeqRef.current !== reqSeq) return;
       if (
         !res ||
         (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))
@@ -1273,6 +1283,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         text: res.answer,
         citations: res.citations,
         actions: res.actions,
+        proposed_actions: res.proposed_actions,
         thinking: res.thinking,
         createdAt: now,
       };
@@ -1302,14 +1313,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         return next;
       });
     } catch (err) {
+      if (chatReqSeqRef.current !== reqSeq) return;
       const detail = sanitizeUserErrorText(err);
       setChatErrorByNote((prev) => ({
         ...prev,
         [targetNoteId]: detail || t('チャットの応答取得に失敗しました。'),
       }));
     } finally {
-      setAskingByNote((prev) => ({ ...prev, [targetNoteId]: false }));
-      setStreamingChatText('');
+      if (chatReqSeqRef.current === reqSeq) {
+        setAskingByNote((prev) => ({ ...prev, [targetNoteId]: false }));
+        setStreamingChatText('');
+      }
     }
   };
 
@@ -1351,6 +1365,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       errorText={isSpacePage ? spaceChatError : noteChatError}
       scrollRef={chatMessagesScrollRef}
       onCitationClick={(c) => void handleCitationNavigate(c)}
+      notes={allNotes ?? [note]}
+      onApplyChatActions={onApplyChatActions}
     />
   );
 
@@ -1758,6 +1774,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               const prompt = spaceChatQuestion.trim();
               const scopeKey = `space:${targetFolder.id}`;
               if (!prompt || spaceChatBusy) return;
+              const reqSeq = ++chatReqSeqRef.current;
               setChatPopupOpen(true);
               setChatHistoryOpen(false);
               const sid = appendToSession(scopeKey, prompt);
@@ -1774,6 +1791,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     spaceId?: string | null
                   ) => Promise<ChatAnswer>
                 )(targetIds, prompt, targetFolder.id);
+                if (chatReqSeqRef.current !== reqSeq) return;
                 if (
                   !res ||
                   (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))
@@ -1786,6 +1804,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   text: res.answer,
                   citations: res.citations,
                   actions: res.actions,
+                  proposed_actions: res.proposed_actions,
                   thinking: res.thinking,
                   createdAt: now,
                 };
@@ -2282,15 +2301,32 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                           }
                         }}
                       />
-                      <button
-                        type="button"
-                        className="note-send-btn"
-                        aria-label={t('質問を送信')}
-                        disabled={!spaceChatQuestion.trim() || spaceChatBusy}
-                        onClick={() => void handleSpaceAsk()}
-                      >
-                        <ArrowUp size={18} strokeWidth={2} aria-hidden="true" />
-                      </button>
+                      {spaceChatBusy ? (
+                        <button
+                          type="button"
+                          className="note-send-btn"
+                          aria-label={t('送信を中止')}
+                          title={t('処理を中止')}
+                          onClick={async () => {
+                            chatReqSeqRef.current += 1;
+                            setSpaceChatBusy(false);
+                            setStreamingChatText('');
+                            if (onCancelChat) await onCancelChat();
+                          }}
+                        >
+                          <Square size={14} fill="currentColor" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="note-send-btn"
+                          aria-label={t('質問を送信')}
+                          disabled={!spaceChatQuestion.trim()}
+                          onClick={() => void handleSpaceAsk()}
+                        >
+                          <ArrowUp size={18} strokeWidth={2} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -3273,15 +3309,32 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 onChange={(e) => setQuestion(e.target.value)}
                 onKeyDown={handleQuestionKeyDown}
               />
-              <button
-                type="button"
-                className="note-send-btn"
-                aria-label={t('質問を送信')}
-                disabled={!question.trim() || isAskingThisNote}
-                onClick={handleAskQuestion}
-              >
-                <ArrowUp size={18} strokeWidth={2} aria-hidden="true" />
-              </button>
+              {isAskingThisNote ? (
+                <button
+                  type="button"
+                  className="note-send-btn"
+                  aria-label={t('送信を中止')}
+                  title={t('処理を中止')}
+                  onClick={async () => {
+                    chatReqSeqRef.current += 1;
+                    setAskingByNote((prev) => ({ ...prev, [note.id]: false }));
+                    setStreamingChatText('');
+                    if (onCancelChat) await onCancelChat();
+                  }}
+                >
+                  <Square size={14} fill="currentColor" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="note-send-btn"
+                  aria-label={t('質問を送信')}
+                  disabled={!question.trim()}
+                  onClick={handleAskQuestion}
+                >
+                  <ArrowUp size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
             </div>
           </div>
 

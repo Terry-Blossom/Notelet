@@ -66,6 +66,8 @@ pub enum AsrProviderKind {
     CloudStepFun,
     #[serde(rename = "cloud_google", alias = "cloud_google_stt")]
     CloudGoogleStt,
+    #[serde(rename = "cloud_google_ai_studio")]
+    CloudGoogleAiStudio,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +201,8 @@ pub struct Note {
     pub pinned: bool,
     #[serde(default)]
     pub summary_history: Vec<SummaryRevision>,
+    #[serde(default)]
+    pub transcribe_pending: bool,
     /// 他デバイスでの録音状態（クラウド presence から反映）。
     #[serde(default, alias = "notion_remote_recording")]
     pub remote_recording: Option<RemoteRecordingInfo>,

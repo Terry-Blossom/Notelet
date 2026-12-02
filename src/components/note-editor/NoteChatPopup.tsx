@@ -1,8 +1,10 @@
-import React from 'react';
-import { ArrowDown, Check, FileText, History, Plus, X } from 'lucide-react';
-import { ChatCitation, ChatHistoryItem, PopupChatSession } from '../../types';
+import React, { useState } from 'react';
+import { ArrowDown, Check, Copy, FileText, History, Plus, X } from 'lucide-react';
+import { ChatActionProposal, ChatActionResult, ChatCitation, ChatHistoryItem, Note, PopupChatSession } from '../../types';
 import { formatDateTime } from '../../lib/format';
 import { StreamingMarkdownArticle } from '../StreamingMarkdownArticle';
+import { ChatActionProposalCard } from '../ChatActionProposalCard';
+import { ProposalBatchState } from '../../lib/chatActionProposals';
 import { t } from '../../i18n';
 
 interface NoteChatPopupProps {
@@ -24,6 +26,8 @@ interface NoteChatPopupProps {
   errorText: string | null;
   scrollRef: React.RefObject<HTMLDivElement | null>;
   onCitationClick: (citation: ChatCitation) => void;
+  notes?: Note[];
+  onApplyChatActions?: (proposals: ChatActionProposal[]) => Promise<ChatActionResult[]>;
 }
 
 export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
@@ -45,8 +49,23 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
   errorText,
   scrollRef,
   onCitationClick,
+  notes = [],
+  onApplyChatActions,
 }) => {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [proposalBatches, setProposalBatches] = useState<Record<string, ProposalBatchState>>({});
+
   if (!open) return null;
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((p) => (p === key ? null : p)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const sharedSessions: PopupChatSession[] = chatHistory
     .filter(
@@ -217,7 +236,18 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
                 }}
               >
                 {m.role === 'user' ? (
-                  <span>{m.text}</span>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <span>{m.text}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ alignSelf: 'flex-end', height: '20px', padding: '0 6px', fontSize: '11px', color: 'var(--ns-text-muted)' }}
+                      onClick={() => void copyText(`u-${idx}`, m.text)}
+                    >
+                      {copiedKey === `u-${idx}` ? <Check size={11} /> : <Copy size={11} />}
+                      <span style={{ marginLeft: '4px' }}>{t('コピー')}</span>
+                    </button>
+                  </div>
                 ) : (
                   <>
                     <StreamingMarkdownArticle
@@ -237,6 +267,34 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
                         ))}
                       </div>
                     )}
+                    {m.proposed_actions && m.proposed_actions.length > 0 && onApplyChatActions && (
+                      <ChatActionProposalCard
+                        batchId={`${session.id}-${idx}`}
+                        proposals={m.proposed_actions}
+                        notes={notes}
+                        batchState={
+                          proposalBatches[`${session.id}-${idx}`] ?? {
+                            status: 'pending',
+                            resultsByProposalId: {},
+                          }
+                        }
+                        onBatchStateChange={(id, state) =>
+                          setProposalBatches((prev) => ({ ...prev, [id]: state }))
+                        }
+                        onApplyOne={async (proposal) => onApplyChatActions([proposal])}
+                      />
+                    )}
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: '20px', padding: '0 6px', fontSize: '11px', color: 'var(--ns-text-muted)' }}
+                        onClick={() => void copyText(`a-${idx}`, m.text)}
+                      >
+                        {copiedKey === `a-${idx}` ? <Check size={11} /> : <Copy size={11} />}
+                        <span style={{ marginLeft: '4px' }}>{t('コピー')}</span>
+                      </button>
+                    </div>
                     {m.citations && m.citations.length > 0 && (
                       <div
                         style={{

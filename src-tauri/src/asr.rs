@@ -583,6 +583,96 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             installed: true,
             data_handling: "録音音声ファイルを Google Cloud Speech-to-Text API (speech.googleapis.com) に送信して文字起こしします。".into(),
         },
+        AsrModelInfo {
+            id: "google-ai-studio-gemini-2.5-flash".to_string(),
+            name: "Gemini 2.5 Flash (Google AI Studio)".to_string(),
+            provider: AsrProviderKind::CloudGoogleAiStudio,
+            is_local: false,
+            languages: vec![
+                "日本語".into(),
+                "英語".into(),
+                "多言語(自動判定)".into(),
+            ],
+            environment: "クラウド API (generativelanguage.googleapis.com)".into(),
+            memory_mb: 0,
+            license: "商用 API (Google AI Studio / Gemini)".into(),
+            size_mb: 0,
+            download_url: String::new(),
+            filename: String::new(),
+            supports_realtime: true,
+            supports_diarization: false,
+            is_compatible: secrets::has_secret("google_ai_studio_api_key")
+                || secrets::has_secret("llm_gemini_api_key"),
+            compatibility_reason: if secrets::has_secret("google_ai_studio_api_key")
+                || secrets::has_secret("llm_gemini_api_key")
+            {
+                None
+            } else {
+                Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
+            },
+            installed: true,
+            data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
+        },
+        AsrModelInfo {
+            id: "google-ai-studio-gemini-2.5-pro".to_string(),
+            name: "Gemini 2.5 Pro (Google AI Studio・高精度)".to_string(),
+            provider: AsrProviderKind::CloudGoogleAiStudio,
+            is_local: false,
+            languages: vec![
+                "日本語".into(),
+                "英語".into(),
+                "多言語(自動判定)".into(),
+            ],
+            environment: "クラウド API (generativelanguage.googleapis.com)".into(),
+            memory_mb: 0,
+            license: "商用 API (Google AI Studio / Gemini)".into(),
+            size_mb: 0,
+            download_url: String::new(),
+            filename: String::new(),
+            supports_realtime: true,
+            supports_diarization: false,
+            is_compatible: secrets::has_secret("google_ai_studio_api_key")
+                || secrets::has_secret("llm_gemini_api_key"),
+            compatibility_reason: if secrets::has_secret("google_ai_studio_api_key")
+                || secrets::has_secret("llm_gemini_api_key")
+            {
+                None
+            } else {
+                Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
+            },
+            installed: true,
+            data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
+        },
+        AsrModelInfo {
+            id: "google-ai-studio-gemini-2.0-flash".to_string(),
+            name: "Gemini 2.0 Flash (Google AI Studio・高速)".to_string(),
+            provider: AsrProviderKind::CloudGoogleAiStudio,
+            is_local: false,
+            languages: vec![
+                "日本語".into(),
+                "英語".into(),
+                "多言語(自動判定)".into(),
+            ],
+            environment: "クラウド API (generativelanguage.googleapis.com)".into(),
+            memory_mb: 0,
+            license: "商用 API (Google AI Studio / Gemini)".into(),
+            size_mb: 0,
+            download_url: String::new(),
+            filename: String::new(),
+            supports_realtime: true,
+            supports_diarization: false,
+            is_compatible: secrets::has_secret("google_ai_studio_api_key")
+                || secrets::has_secret("llm_gemini_api_key"),
+            compatibility_reason: if secrets::has_secret("google_ai_studio_api_key")
+                || secrets::has_secret("llm_gemini_api_key")
+            {
+                None
+            } else {
+                Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
+            },
+            installed: true,
+            data_handling: "録音音声ファイルを Google AI Studio Gemini API に送信して文字起こしします。".into(),
+        },
     ]
 }
 
@@ -1366,6 +1456,63 @@ pub async fn transcribe_wav_with_progress(
         return Ok((Vec::new(), false, model.name));
     }
 
+    // Split large (>18MB) recordings into 9-minute chunks so Cloud ASR providers (25MB limit / HTTP timeout) handle multi-hour recordings reliably.
+    if !model.is_local && model.provider != AsrProviderKind::CloudGoogleStt {
+        let file_bytes = fs::metadata(wav_path).map(|m| m.len()).unwrap_or(0);
+        if file_bytes > 18 * 1024 * 1024 {
+            if let Ok(mut reader) = hound::WavReader::open(wav_path) {
+                let spec = reader.spec();
+                let chunk_frames = (spec.sample_rate as usize) * 540; // 9 minutes
+                let samples_per_chunk = chunk_frames * (spec.channels as usize).max(1);
+                let all_samples: Vec<i16> = reader.samples::<i16>().filter_map(|s| s.ok()).collect();
+                if all_samples.len() > samples_per_chunk {
+                    let temp_dir = storage::app_data_dir().join("temp_recordings");
+                    let _ = fs::create_dir_all(&temp_dir);
+                    let total_chunks = all_samples.chunks(samples_per_chunk).len().max(1);
+                    let mut merged_segments = Vec::new();
+                    let mut offset_ms: u64 = 0;
+                    for (idx, chunk) in all_samples.chunks(samples_per_chunk).enumerate() {
+                        if let Some((app, note_id)) = progress_target {
+                            let pct = (20 + ((idx * 75) / total_chunks)) as u8;
+                            let _ = app.emit(
+                                "asr-transcribe-progress",
+                                serde_json::json!({
+                                    "note_id": note_id,
+                                    "progress": pct,
+                                    "label": format!("長時間音声を分割文字起こし中 ({}/{})", idx + 1, total_chunks)
+                                }),
+                            );
+                        }
+                        let chunk_path = temp_dir.join(format!("cloud_split_{}_{}.wav", Uuid::new_v4(), idx));
+                        if let Ok(mut w) = hound::WavWriter::create(&chunk_path, spec) {
+                            for &s in chunk {
+                                let _ = w.write_sample(s);
+                            }
+                            let _ = w.finalize();
+                        }
+                        let res = Box::pin(transcribe_wav_with_progress(
+                            &chunk_path,
+                            settings,
+                            dictionary,
+                            None,
+                        ))
+                        .await;
+                        let _ = fs::remove_file(&chunk_path);
+                        let (segs, _, _) = res?;
+                        for mut seg in segs {
+                            seg.start_ms += offset_ms;
+                            seg.end_ms += offset_ms;
+                            merged_segments.push(seg);
+                        }
+                        let chunk_frames_len = (chunk.len() / (spec.channels as usize).max(1)) as u64;
+                        offset_ms += (chunk_frames_len * 1000) / (spec.sample_rate as u64).max(1);
+                    }
+                    return Ok((merged_segments, false, model.name));
+                }
+            }
+        }
+    }
+
     match model.provider {
         AsrProviderKind::LocalWhisper => {
             let (local_wav, should_cleanup) = ensure_local_wav(wav_path).await?;
@@ -1973,9 +2120,18 @@ pub async fn transcribe_wav_with_progress(
                         "content": audio_b64
                     }
                 });
-                let resp = client
-                    .post("https://speech.googleapis.com/v1/speech:recognize")
-                    .header("X-Goog-Api-Key", &api_key)
+                let mut req = client.post("https://speech.googleapis.com/v1/speech:recognize");
+                if let Some(tok) = api_key
+                    .strip_prefix("Bearer ")
+                    .or_else(|| api_key.strip_prefix("bearer "))
+                {
+                    req = req.bearer_auth(tok.trim());
+                } else if api_key.starts_with("ya29.") {
+                    req = req.bearer_auth(&api_key);
+                } else {
+                    req = req.header("X-Goog-Api-Key", &api_key);
+                }
+                let resp = req
                     .json(&payload)
                     .send()
                     .await
@@ -1984,10 +2140,18 @@ pub async fn transcribe_wav_with_progress(
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
                     if status == reqwest::StatusCode::UNAUTHORIZED
+                        && body.contains("API keys are not supported")
+                    {
+                        return Err(
+                            "Google Cloud Speech-to-Text API は APIキー (AIza...) に対応していません。Google AI Studio (Gemini) を選択するか、OAuth2 アクセストークン (ya29...) を入力してください。"
+                                .to_string(),
+                        );
+                    }
+                    if status == reqwest::StatusCode::UNAUTHORIZED
                         || status == reqwest::StatusCode::FORBIDDEN
                     {
                         return Err(format!(
-                            "Google Cloud STT API エラー ({status}): APIキーが正しいか、Google Cloud で Speech-to-Text API が有効化されているか確認してください。({body})"
+                            "Google Cloud STT API エラー ({status}): 認証情報が正しいか、Google Cloud で Speech-to-Text API が有効化されているか確認してください。({body})"
                         ));
                     }
                     return Err(format!("Google Cloud STT API エラー ({status}): {body}"));
@@ -2025,6 +2189,109 @@ pub async fn transcribe_wav_with_progress(
                 offset_samples += chunk.len();
             }
 
+            Ok((segs, false, model.name))
+        }
+        AsrProviderKind::CloudGoogleAiStudio => {
+            let api_key = match secrets::get_secret("google_ai_studio_api_key")? {
+                Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+                _ => secrets::get_secret("llm_gemini_api_key")?
+                    .ok_or_else(|| "Google AI Studio (Gemini) APIキーが設定されていません。設定＞音声認識から登録してください。".to_string())?
+                    .trim()
+                    .to_string(),
+            };
+            let (local_wav, should_cleanup) = ensure_local_wav(wav_path).await?;
+            let wav_bytes = fs::read(&local_wav)
+                .map_err(|e| format!("音声ファイルの読み込みに失敗しました: {e}"))?;
+            let dur_ms = wav_duration_ms(&local_wav).max(1000);
+            if should_cleanup {
+                let _ = fs::remove_file(&local_wav);
+            }
+            if wav_bytes.is_empty() {
+                return Ok((Vec::new(), false, model.name));
+            }
+            let gemini_model = match model.id.as_str() {
+                "google-ai-studio-gemini-2.5-pro" => "gemini-2.5-pro",
+                "google-ai-studio-gemini-2.0-flash" => "gemini-2.0-flash",
+                _ => "gemini-2.5-flash",
+            };
+            let lang_instruction = match settings.language.as_str() {
+                "en" => "Transcribe the audio accurately in English. Output only the spoken transcript without commentary or timestamps.",
+                "ja" | "auto" | "" => "音声を正確に日本語で文字起こししてください。解説や前置きは書かず、発話内容のみを出力してください。",
+                other => {
+                    let _ = other;
+                    "Transcribe the audio accurately in its spoken language. Output only the spoken transcript without commentary."
+                }
+            };
+            let prompt = if prompt_hint.is_empty() {
+                lang_instruction.to_string()
+            } else {
+                format!("{lang_instruction}\n用語ヒント: {prompt_hint}")
+            };
+            let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={api_key}"
+            );
+            let payload = serde_json::json!({
+                "contents": [{
+                    "parts": [
+                        { "text": prompt },
+                        {
+                            "inline_data": {
+                                "mime_type": "audio/wav",
+                                "data": audio_b64
+                            }
+                        }
+                    ]
+                }],
+                "generationConfig": {
+                    "temperature": 0.0
+                }
+            });
+            let resp = cloud_http_client()
+                .post(&url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("Google AI Studio 通信エラー: {e}"))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("Google AI Studio API エラー ({status}): {body}"));
+            }
+            let json: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Google AI Studio 応答解析失敗: {e}"))?;
+            let text = json["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut segs = Vec::new();
+            if !text.is_empty() {
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let count = lines.len().max(1) as u64;
+                let slice_ms = (dur_ms / count).max(1000);
+                for (idx, line) in lines.into_iter().enumerate() {
+                    let start_ms = (idx as u64) * slice_ms;
+                    let end_ms = if (idx as u64) + 1 == count {
+                        dur_ms
+                    } else {
+                        ((idx as u64) + 1) * slice_ms
+                    };
+                    segs.push(TranscriptSegment {
+                        id: Uuid::new_v4().to_string(),
+                        start_ms,
+                        end_ms,
+                        speaker: String::new(),
+                        text: line.to_string(),
+                    });
+                }
+            }
             Ok((segs, false, model.name))
         }
     }

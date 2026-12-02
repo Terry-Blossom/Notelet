@@ -204,6 +204,10 @@ export async function apiChatNotes(
   return invoke<ChatAnswer>('chat_notes_cmd', { noteIds, question, spaceId: spaceId ?? null });
 }
 
+export async function apiCancelChat(): Promise<void> {
+  return invoke<void>('cancel_chat_cmd');
+}
+
 export async function apiApplyChatActionProposals(
   proposals: ChatActionProposal[]
 ): Promise<{ snapshot: AppDataSnapshot; results: ChatActionResult[] }> {

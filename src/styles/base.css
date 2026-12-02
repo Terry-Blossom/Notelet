@@ -888,16 +888,7 @@ button:disabled {
   }
 
   .chat-split {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
-    min-height: 0;
-  }
-
-  .chat-history-rail {
-    border-right: none;
-    border-bottom: 1px solid var(--border-subtle);
-    max-height: 160px;
-    padding: var(--sp-3);
+    grid-template-columns: 204px minmax(0, 1fr);
   }
 
   .chat-main-pane {
@@ -918,6 +909,19 @@ button:disabled {
 }
 
 @media (max-width: 639px) {
+  .chat-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+    min-height: 0;
+  }
+
+  .chat-history-rail {
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    max-height: 160px;
+    padding: var(--sp-3);
+  }
+
   .topbar {
     display: flex;
     gap: var(--sp-2);
@@ -1047,6 +1051,8 @@ button:disabled {
   gap: var(--sp-3);
   background-color: var(--bg-subtle);
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
 }
 
 .chat-main-pane {

@@ -936,6 +936,7 @@ impl AudioManager {
             let mut sys_sample_count = 0usize;
             let mut mic_no_samples_reported = false;
             let mut sys_no_samples_reported = false;
+            let mut last_flush = Instant::now();
             while !stop_flag.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(45));
                 let now = Instant::now();
@@ -1075,6 +1076,12 @@ impl AudioManager {
                 }
 
                 process_16k_samples(&mixed.samples, &mut writer, &chunk_cb, &runtime);
+                if last_flush.elapsed() >= Duration::from_secs(5) {
+                    if let Some(ref mut w) = writer {
+                        let _ = w.flush();
+                    }
+                    last_flush = Instant::now();
+                }
             }
 
             // 停止時にバッファへ残っている端数サンプルをフラッシュする。
@@ -1305,6 +1312,13 @@ fn process_16k_samples(
             let _ = w.write_sample(pcm);
             if let Some(ref mut c) = chunk_guard {
                 c.push(pcm);
+            }
+        }
+        if let Some(ref mut c) = chunk_guard {
+            const MAX_LIVE_SAMPLES: usize = 480_000;
+            if c.len() > MAX_LIVE_SAMPLES {
+                let excess = c.len() - MAX_LIVE_SAMPLES;
+                c.drain(..excess);
             }
         }
     }

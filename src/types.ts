@@ -8,7 +8,8 @@ export type AsrProviderKind =
   | 'cloud_deepgram'
   | 'cloud_groq'
   | 'cloud_stepfun'
-  | 'cloud_google';
+  | 'cloud_google'
+  | 'cloud_google_ai_studio';
 
 export interface AudioDeviceInfo {
   id: string;
@@ -157,6 +158,7 @@ export interface Note {
   storage_mode?: 'local' | 'cloud_only';
   pinned?: boolean;
   summary_history?: SummaryRevision[];
+  transcribe_pending?: boolean;
   remote_recording?: RemoteRecordingInfo | null;
   imported_notion_page_id?: string | null;
 }
@@ -398,6 +400,7 @@ export interface PopupChatMessage {
   text: string;
   citations?: ChatCitation[];
   actions?: ChatActionResult[];
+  proposed_actions?: ChatActionProposal[];
   thinking?: string | null;
   createdAt: string;
 }
@@ -433,6 +436,7 @@ export interface SecretStatus {
   groq_api_key: boolean;
   stepfun_api_key?: boolean;
   google_stt_api_key?: boolean;
+  google_ai_studio_api_key?: boolean;
   llm_openai_api_key: boolean;
   llm_openai_compatible_api_key: boolean;
   llm_anthropic_api_key: boolean;

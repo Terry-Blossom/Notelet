@@ -974,23 +974,97 @@ pub struct ChatActionSpec {
     pub assignee: Option<String>,
 }
 
-fn extract_actions_and_clean_answer(raw: &str) -> (String, Vec<ChatActionSpec>) {
-    let marker = "```notelet-actions";
-    if let Some(start_idx) = raw.find(marker) {
-        let after_marker = &raw[start_idx + marker.len()..];
-        if let Some(end_rel) = after_marker.find("```") {
-            let json_block = after_marker[..end_rel].trim();
-            let specs = serde_json::from_str::<Vec<ChatActionSpec>>(json_block).unwrap_or_default();
-            let before = raw[..start_idx].trim_end();
-            let after = after_marker[end_rel + 3..].trim_start();
-            let cleaned = if after.is_empty() {
-                before.to_string()
-            } else {
-                format!("{before}\n\n{after}")
-            };
-            return (cleaned, specs);
+fn parse_partial_action_array(json_str: &str) -> Vec<ChatActionSpec> {
+    let trimmed = json_str.trim();
+    if let Ok(specs) = serde_json::from_str::<Vec<ChatActionSpec>>(trimmed) {
+        return specs;
+    }
+    let mut specs = Vec::new();
+    let mut in_str = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_str {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_str = !in_str;
+            continue;
+        }
+        if in_str {
+            continue;
+        }
+        if ch == '{' {
+            if depth == 0 {
+                obj_start = Some(idx);
+            }
+            depth += 1;
+        } else if ch == '}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(start) = obj_start.take() {
+                    if let Ok(spec) = serde_json::from_str::<ChatActionSpec>(&trimmed[start..=idx]) {
+                        specs.push(spec);
+                    }
+                }
+            }
         }
     }
+    specs
+}
+
+fn extract_actions_and_clean_answer(raw: &str) -> (String, Vec<ChatActionSpec>) {
+    for marker in ["```notelet-actions", "```koenote-actions", "```json"] {
+        if let Some(start_idx) = raw.find(marker) {
+            let after_marker = &raw[start_idx + marker.len()..];
+            if let Some(end_rel) = after_marker.find("```") {
+                let json_block = after_marker[..end_rel].trim();
+                let specs = parse_partial_action_array(json_block);
+                if !specs.is_empty() || marker == "```notelet-actions" || marker == "```koenote-actions" {
+                    let before = raw[..start_idx].trim_end();
+                    let after = after_marker[end_rel + 3..].trim_start();
+                    let cleaned = if after.is_empty() {
+                        before.to_string()
+                    } else {
+                        format!("{before}\n\n{after}")
+                    };
+                    return (cleaned, specs);
+                }
+            } else {
+                let specs = parse_partial_action_array(after_marker);
+                if !specs.is_empty() {
+                    let before = raw[..start_idx].trim_end().to_string();
+                    return (before, specs);
+                }
+            }
+        }
+    }
+
+    if let Some(arr_idx) = raw
+        .find("\n[")
+        .or_else(|| if raw.trim_start().starts_with('[') { raw.find('[') } else { None })
+    {
+        let candidate = &raw[arr_idx..];
+        if candidate.contains("\"type\"") {
+            let specs = parse_partial_action_array(candidate);
+            if !specs.is_empty() {
+                let before = raw[..arr_idx].trim_end().to_string();
+                let cleaned = if before.is_empty() {
+                    format!("{}件の操作案を抽出しました。内容を確認して承認してください。", specs.len())
+                } else {
+                    before
+                };
+                return (cleaned, specs);
+            }
+        }
+    }
+
     (raw.to_string(), Vec::new())
 }
 
@@ -1662,6 +1736,7 @@ mod tests {
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
+            transcribe_pending: false,
             remote_recording: None,
             imported_notion_page_id: None,
         }

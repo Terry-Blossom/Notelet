@@ -93,8 +93,9 @@ pub async fn test_cloud_asr_connection(provider: &AsrProviderKind) -> Result<Str
             Err(last_err)
         }
         AsrProviderKind::CloudGoogleStt => {
-            let api_key = secrets::get_secret("google_stt_api_key")?
-                .ok_or_else(|| "Google Cloud APIキーが未設定です。".to_string())?;
+            let raw_key = secrets::get_secret("google_stt_api_key")?
+                .ok_or_else(|| "Google Cloud STT 認証情報が未設定です。".to_string())?;
+            let trimmed = raw_key.trim();
             let silent_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 3200]);
             let payload = serde_json::json!({
                 "config": {
@@ -104,9 +105,15 @@ pub async fn test_cloud_asr_connection(provider: &AsrProviderKind) -> Result<Str
                 },
                 "audio": { "content": silent_b64 }
             });
-            let resp = client
-                .post("https://speech.googleapis.com/v1/speech:recognize")
-                .header("X-Goog-Api-Key", api_key.trim())
+            let mut req = client.post("https://speech.googleapis.com/v1/speech:recognize");
+            if let Some(tok) = trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")) {
+                req = req.bearer_auth(tok.trim());
+            } else if trimmed.starts_with("ya29.") {
+                req = req.bearer_auth(trimmed);
+            } else {
+                req = req.header("X-Goog-Api-Key", trimmed);
+            }
+            let resp = req
                 .json(&payload)
                 .send()
                 .await
@@ -116,7 +123,33 @@ pub async fn test_cloud_asr_connection(provider: &AsrProviderKind) -> Result<Str
             } else {
                 let s = resp.status();
                 let b = resp.text().await.unwrap_or_default();
+                if s == reqwest::StatusCode::UNAUTHORIZED && b.contains("API keys are not supported") {
+                    return Err("Google Cloud Speech-to-Text API は APIキー (AIza...) に対応していません。Google AI Studio (Gemini) を選択するか、OAuth2 アクセストークン (ya29...) を入力してください。".to_string());
+                }
                 Err(format!("Google Cloud STT 認証/接続エラー ({s}): {b}"))
+            }
+        }
+        AsrProviderKind::CloudGoogleAiStudio => {
+            let api_key = match secrets::get_secret("google_ai_studio_api_key")? {
+                Some(k) if !k.trim().is_empty() => k,
+                _ => secrets::get_secret("llm_gemini_api_key")?
+                    .ok_or_else(|| "Google AI Studio (Gemini) APIキーが未設定です。".to_string())?,
+            };
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models?key={}",
+                api_key.trim()
+            );
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("Google AI Studio 接続エラー: {e}"))?;
+            if resp.status().is_success() {
+                Ok("Google AI Studio (Gemini) API への接続に成功しました。".to_string())
+            } else {
+                let s = resp.status();
+                let b = resp.text().await.unwrap_or_default();
+                Err(format!("Google AI Studio 認証/接続エラー ({s}): {b}"))
             }
         }
         _ => Err("選択されたプロバイダーはローカルモデルです。".to_string()),

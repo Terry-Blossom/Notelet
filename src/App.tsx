@@ -13,8 +13,6 @@ import {
   Pause,
   Play,
   Settings,
-  PanelLeftClose,
-  PanelLeftOpen,
   Plus,
   Search,
   Square,
@@ -42,6 +40,7 @@ import {
 import {
   apiChatNotes,
   apiApplyChatActionProposals,
+  apiCancelChat,
   apiCopyAndPreparePaste,
   apiDeleteDictionaryEntry,
   apiDeleteNote,
@@ -625,7 +624,14 @@ const MainApp: React.FC = () => {
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
   const deferredCommandQuery = useDeferredValue(commandQuery);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 900 : false
+  );
+  useEffect(() => {
+    const onResize = () => setSidebarCollapsed(window.innerWidth < 900);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [recordingSpaceId, setRecordingSpaceId] = useState('personal');
   const [snapshot, setSnapshot] = useState<AppDataSnapshot>({
@@ -637,6 +643,33 @@ const MainApp: React.FC = () => {
     audit_logs: [],
     chat_history: [],
   });
+
+  const resumingPendingRef = React.useRef(false);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const resumePending = async () => {
+      if (resumingPendingRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const pending = snapshot.notes.filter((n) => n.transcribe_pending);
+      if (pending.length === 0) return;
+      resumingPendingRef.current = true;
+      try {
+        for (const n of pending) {
+          try {
+            await apiTranscribeRecording(n.id, n.audio_path || '');
+            await refreshAll();
+          } catch {
+            // Retry on next online event or app startup
+          }
+        }
+      } finally {
+        resumingPendingRef.current = false;
+      }
+    };
+    void resumePending();
+    window.addEventListener('online', resumePending);
+    return () => window.removeEventListener('online', resumePending);
+  }, [snapshot.notes.map((n) => `${n.id}:${n.transcribe_pending ? 1 : 0}`).join(',')]);
   const [models, setModels] = useState<AsrModelInfo[]>([]);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [audioCaptureCaps, setAudioCaptureCaps] = useState<AudioCaptureCapabilities>(
@@ -2055,16 +2088,6 @@ const MainApp: React.FC = () => {
         <div className="main-canvas">
           <header className="topbar">
             <div className="topbar-left">
-              {!mobile && (
-                <button
-                  type="button"
-                  aria-label={sidebarCollapsed ? t('サイドバーを開く') : t('サイドバーを閉じる')}
-                  className="btn btn-ghost btn-icon"
-                  onClick={() => setSidebarCollapsed((v) => !v)}
-                >
-                  {sidebarCollapsed ? <PanelLeftOpen size={16} strokeWidth={1.5} /> : <PanelLeftClose size={16} strokeWidth={1.5} />}
-                </button>
-              )}
               {showListDrawerTrigger ? (
                 <button
                   type="button"
@@ -2287,6 +2310,11 @@ const MainApp: React.FC = () => {
             chatHistory={snapshot.chat_history || []}
             settings={snapshot.settings}
             onChatAcrossNotes={handleChatNotes}
+            onCancelChat={async () => {
+              if (isTauriRuntime()) {
+                await apiCancelChat();
+              }
+            }}
             onApplyChatActions={async (proposals) => {
               if (!isTauriRuntime()) return [];
               const res = await apiApplyChatActionProposals(proposals);
@@ -2529,6 +2557,17 @@ const MainApp: React.FC = () => {
               } else {
                 await navigator.clipboard.writeText(text);
               }
+            }}
+            onCancelChat={async () => {
+              if (isTauriRuntime()) {
+                await apiCancelChat();
+              }
+            }}
+            onApplyChatActions={async (proposals) => {
+              if (!isTauriRuntime()) return [];
+              const res = await apiApplyChatActionProposals(proposals);
+              setSnapshot(res.snapshot);
+              return res.results;
             }}
             onPastePrepare={async (text) => {
               if (isTauriRuntime()) {

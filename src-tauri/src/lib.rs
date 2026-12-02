@@ -43,6 +43,7 @@ struct AppState {
     audio: Mutex<AudioManager>,
     data: Arc<Mutex<AppDataSnapshot>>,
     recording_epoch: std::sync::atomic::AtomicU64,
+    chat_gen: std::sync::atomic::AtomicU64,
     recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
     active_recording_note_id: Mutex<Option<String>>,
     sync_engine: Arc<SyncEngine>,
@@ -921,6 +922,7 @@ async fn start_recording(
                     | models::AsrProviderKind::CloudGroq
                     | models::AsrProviderKind::CloudStepFun
                     | models::AsrProviderKind::CloudGoogleStt
+                    | models::AsrProviderKind::CloudGoogleAiStudio
             );
             if is_cloud_provider && !settings.allow_cloud_asr {
                 continue;
@@ -1388,6 +1390,12 @@ async fn transcribe_recording(
             "label": "文字起こし中..."
         }),
     );
+    note.transcribe_pending = true;
+    {
+        let mut data = lock_data(state.inner());
+        storage::upsert_note(&mut data, note.clone());
+        let _ = storage::save_snapshot(&data);
+    }
     let transcribe_res = asr::transcribe_wav_with_progress(
         transcribe_input,
         &settings,
@@ -1425,6 +1433,7 @@ async fn transcribe_recording(
                     storage::remove_file_if_exists(&wav_path);
                     note.audio_path = Some(retained_path);
                     note.audio_encrypted = encrypted;
+                    note.transcribe_pending = true;
                     note.updated_at = chrono::Utc::now().to_rfc3339();
                     let mut data = lock_data(state.inner());
                     storage::upsert_note(&mut data, note);
@@ -1434,6 +1443,7 @@ async fn transcribe_recording(
             return Err(err);
         }
     };
+    note.transcribe_pending = false;
 
     if append_audio && existing_duration_ms > 0 {
         for seg in segments.iter_mut() {
@@ -1888,15 +1898,25 @@ async fn chat_notes_cmd(
         let bulk = llm::is_bulk_instruction(&question);
         hydrate_cloud_notes_for_chat(&mut notes, &settings, if bulk { 80 } else { 5 }).await;
     }
+    let my_gen = state
+        .chat_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let default_note_id = notes.first().map(|n| n.id.clone());
     let (mut ans, mut specs) =
         llm::chat_with_notes_and_actions(&settings, &notes, &folders, &question).await?;
+    if state.chat_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+        return Err("チャットを中止しました".to_string());
+    }
     augment_bulk_move_specs(&notes, &folders, &question, &mut specs);
     // Emit progressive streaming chunks so chat views render smoothly in real time
     let chars: Vec<char> = ans.answer.chars().collect();
     let step = (chars.len() / 16).max(6);
     let mut pos = 0;
     while pos < chars.len() {
+        if state.chat_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            return Err("チャットを中止しました".to_string());
+        }
         pos = (pos + step).min(chars.len());
         let partial: String = chars[..pos].iter().collect();
         let _ = app.emit("chat-stream-chunk", &partial);
@@ -1928,14 +1948,21 @@ async fn chat_notes_cmd(
     Ok(ans)
 }
 
+#[tauri::command]
+fn cancel_chat_cmd(state: State<AppState>) {
+    state
+        .chat_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// ユーザーが承認した提案アクションのみを実行する。
 #[tauri::command]
 fn apply_chat_action_proposals_cmd(
     state: State<AppState>,
     proposals: Vec<models::ChatActionProposal>,
 ) -> Result<serde_json::Value, String> {
-    if proposals.len() > 20 {
-        return Err("一度に承認できる操作は 20 件までです。".to_string());
+    if proposals.len() > 200 {
+        return Err("一度に承認できる操作は 200 件までです。".to_string());
     }
     let mut specs = Vec::with_capacity(proposals.len());
     for proposal in proposals {
@@ -1966,6 +1993,7 @@ fn get_secret_status_cmd() -> serde_json::Value {
         "groq_api_key": secrets::has_secret("groq_api_key"),
         "stepfun_api_key": secrets::has_secret("stepfun_api_key"),
         "google_stt_api_key": secrets::has_secret("google_stt_api_key"),
+        "google_ai_studio_api_key": secrets::has_secret("google_ai_studio_api_key") || secrets::has_secret("llm_gemini_api_key"),
         "llm_openai_api_key": secrets::has_secret("llm_openai_api_key"),
         "llm_openai_compatible_api_key": secrets::has_secret("llm_openai_compatible_api_key"),
         "llm_anthropic_api_key": secrets::has_secret("llm_anthropic_api_key"),
@@ -2606,6 +2634,7 @@ pub fn run() {
         audio: Mutex::new(AudioManager::new()),
         data: Arc::clone(&data),
         recording_epoch: std::sync::atomic::AtomicU64::new(0),
+        chat_gen: std::sync::atomic::AtomicU64::new(0),
         recording_notification: std::sync::Arc::new(
             recording_notification::RecordingNotificationController::new(),
         ),
@@ -2920,6 +2949,7 @@ pub fn run() {
                 test_cloud_asr_connection_cmd,
                 test_llm_connection_cmd,
                 apply_chat_action_proposals_cmd,
+                cancel_chat_cmd,
             start_mic_test_cmd,
                 stop_mic_test_cmd,
             ])
@@ -2972,6 +3002,7 @@ mod tests {
             storage_mode: "local".to_string(),
             pinned: false,
             summary_history: Vec::new(),
+            transcribe_pending: false,
             remote_recording: None,
             imported_notion_page_id: None,
         }

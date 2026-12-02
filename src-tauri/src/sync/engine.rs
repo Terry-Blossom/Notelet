@@ -428,6 +428,7 @@ pub async fn fetch_cloud_note(
         storage_mode: "cloud_only".to_string(),
         pinned: false,
         summary_history: Vec::new(),
+        transcribe_pending: false,
         remote_recording: None,
         imported_notion_page_id: None,
     };
@@ -621,6 +622,7 @@ pub async fn run_sync_cycle(
                     },
                     pinned: false,
                     summary_history: Vec::new(),
+        transcribe_pending: false,
                     remote_recording: None,
                     imported_notion_page_id: None,
                 };

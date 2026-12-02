@@ -4,10 +4,12 @@ import {
   ArrowUp,
   Check,
   CheckSquare,
+  Copy,
   FileText,
   Loader2,
   Plus,
   Search,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { AppSettings, ChatActionProposal, ChatActionResult, ChatAnswer, ChatCitation, ChatHistoryItem, Folder, Note } from '../types';
@@ -25,6 +27,7 @@ interface ChatViewProps {
   chatHistory: ChatHistoryItem[];
   settings: AppSettings;
   onChatAcrossNotes: (noteIds: string[], question: string, spaceId?: string | null) => Promise<ChatAnswer>;
+  onCancelChat?: () => Promise<void>;
   onApplyChatActions?: (proposals: ChatActionProposal[]) => Promise<ChatActionResult[]>;
   onClearHistory: () => Promise<void>;
   onDeleteHistoryItems?: (itemIds: string[]) => Promise<void>;
@@ -47,6 +50,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   chatHistory,
   settings,
   onChatAcrossNotes,
+  onCancelChat,
   onApplyChatActions,
   onClearHistory,
   onDeleteHistoryItems,
@@ -63,6 +67,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [historyQuery, setHistoryQuery] = useState('');
   const [selectMode, setSelectMode] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const chatReqSeqRef = React.useRef(0);
+
+  const copyChatText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [streamingText, setStreamingText] = useState('');
   const [proposalBatches, setProposalBatches] = useState<Record<string, ProposalBatchState>>({});
@@ -106,9 +122,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const handleCancelAsk = async () => {
+    chatReqSeqRef.current += 1;
+    setBusy(false);
+    setStreamingText('');
+    setTurns((prev) => prev.filter((turn) => !turn.pending));
+    if (onCancelChat) {
+      await onCancelChat();
+    }
+  };
+
   const handleAsk = async () => {
     const q = question.trim();
     if (!q || busy) return;
+    const reqSeq = ++chatReqSeqRef.current;
     setBusy(true);
     setStreamingText('');
     setError(null);
@@ -139,6 +166,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         .filter((n) => !spaceId || n.folder_id === spaceId)
         .map((n) => n.id);
       const res = await onChatAcrossNotes(targetIds, q, spaceId);
+      if (chatReqSeqRef.current !== reqSeq) return;
       if (
         !res ||
         (!res.answer?.trim() && !(res.actions?.length) && !(res.proposed_actions?.length))
@@ -149,13 +177,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
         prev.map((turn) => (turn.id === pendingId ? { ...turn, answer: res, pending: false } : turn))
       );
     } catch (err) {
+      if (chatReqSeqRef.current !== reqSeq) return;
       setTurns((prev) => prev.filter((turn) => turn.id !== pendingId));
       setQuestion((prev) => (prev.trim() ? prev : q));
       const detail = sanitizeUserErrorText(err);
       setError(detail || t('チャットの応答取得に失敗しました。'));
     } finally {
-      setBusy(false);
-      setStreamingText('');
+      if (chatReqSeqRef.current === reqSeq) {
+        setBusy(false);
+        setStreamingText('');
+      }
     }
   };
 
@@ -420,6 +451,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     style={{
                       flex: 1,
                       minWidth: 0,
+                      overflow: 'hidden',
                       textAlign: 'left',
                       display: 'flex',
                       flexDirection: 'column',
@@ -427,7 +459,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     }}
                   >
                     <span
+                      title={item.question}
                       style={{
+                        display: 'block',
+                        width: '100%',
                         fontSize: '13px',
                         fontWeight: isSelected ? 600 : 500,
                         color: isSelected ? 'var(--accent)' : 'var(--text-primary)',
@@ -544,8 +579,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
           {activeHistoryItem ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="chat-bubble-user">
-                {activeHistoryItem.question}
+              <div style={{ alignSelf: 'flex-end', maxWidth: '82%', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                <div className="chat-bubble-user">
+                  {activeHistoryItem.question}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ height: '22px', padding: '0 6px', fontSize: '11px', color: 'var(--text-muted)' }}
+                  onClick={() => void copyChatText(`h-q-${activeHistoryItem.id}`, activeHistoryItem.question)}
+                >
+                  {copiedKey === `h-q-${activeHistoryItem.id}` ? <Check size={11} /> : <Copy size={11} />}
+                  <span style={{ marginLeft: '4px' }}>{t('コピー')}</span>
+                </button>
               </div>
               <div className="chat-bubble-assistant">
                 <StreamingMarkdownArticle
@@ -558,14 +604,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 />
                 {renderActions(activeHistoryItem.actions)}
                 {renderCitations(activeHistoryItem.citations)}
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: '22px', padding: '0 6px', fontSize: '11px', color: 'var(--text-muted)' }}
+                    onClick={() => void copyChatText(`h-a-${activeHistoryItem.id}`, activeHistoryItem.answer)}
+                  >
+                    {copiedKey === `h-a-${activeHistoryItem.id}` ? <Check size={11} /> : <Copy size={11} />}
+                    <span style={{ marginLeft: '4px' }}>{t('コピー')}</span>
+                  </button>
+                </div>
               </div>
             </div>
           ) : turns.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
               {turns.map((turn) => (
                 <div key={turn.id} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div className="chat-bubble-user">
-                    {turn.question}
+                  <div style={{ alignSelf: 'flex-end', maxWidth: '82%', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                    <div className="chat-bubble-user">
+                      {turn.question}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ height: '22px', padding: '0 6px', fontSize: '11px', color: 'var(--text-muted)' }}
+                      onClick={() => void copyChatText(`t-q-${turn.id}`, turn.question)}
+                    >
+                      {copiedKey === `t-q-${turn.id}` ? <Check size={11} /> : <Copy size={11} />}
+                      <span style={{ marginLeft: '4px' }}>{t('コピー')}</span>
+                    </button>
                   </div>
                   <div className="chat-bubble-assistant">
                     {turn.pending ? (
@@ -587,6 +655,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         {renderActions(turn.answer.actions)}
                         {renderProposals(turn.id, turn.answer.proposed_actions)}
                         {renderCitations(turn.answer.citations)}
+                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ height: '22px', padding: '0 6px', fontSize: '11px', color: 'var(--text-muted)' }}
+                            onClick={() => void copyChatText(`t-a-${turn.id}`, turn.answer!.answer)}
+                          >
+                            {copiedKey === `t-a-${turn.id}` ? <Check size={11} /> : <Copy size={11} />}
+                            <span style={{ marginLeft: '4px' }}>{t('コピー')}</span>
+                          </button>
+                        </div>
                       </>
                     ) : null}
                   </div>
@@ -618,15 +697,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 }
               }}
             />
-            <button
-              type="button"
-              className="note-send-btn"
-              aria-label={t('質問を送信')}
-              disabled={busy || !question.trim()}
-              onClick={() => void handleAsk()}
-            >
-              <ArrowUp size={18} strokeWidth={2} aria-hidden="true" />
-            </button>
+            {busy ? (
+              <button
+                type="button"
+                className="note-send-btn"
+                aria-label={t('送信を中止')}
+                title={t('処理を中止')}
+                onClick={() => void handleCancelAsk()}
+              >
+                <Square size={14} fill="currentColor" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="note-send-btn"
+                aria-label={t('質問を送信')}
+                disabled={!question.trim()}
+                onClick={() => void handleAsk()}
+              >
+                <ArrowUp size={18} strokeWidth={2} aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
       </div>
