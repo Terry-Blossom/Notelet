@@ -249,6 +249,7 @@ export interface AppSettings {
   calendar_reminder_enabled?: boolean;
   preferred_mic_device_id?: string | null;
   audio_source_mode?: AudioSourceMode;
+  asr_custom_endpoint?: string;
   /** Android: 録音中の常時通知にロック画面でも文字起こし内容を表示する（既定 OFF）。 */
   show_transcript_on_lock_screen?: boolean;
   device_id?: string | null;
@@ -317,6 +318,20 @@ export interface IssueCreateResult {
   provider: string;
   key: string;
   url: string;
+}
+
+export interface ApiUsageDayPoint {
+  day: string;
+  asr_usd: number;
+  llm_usd: number;
+}
+
+export interface ApiUsageTotals {
+  asr_requests: number;
+  llm_requests: number;
+  asr_estimated_usd: number;
+  llm_estimated_usd: number;
+  daily: ApiUsageDayPoint[];
 }
 
 export interface StorageStats {

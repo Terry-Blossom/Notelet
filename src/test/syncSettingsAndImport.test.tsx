@@ -303,6 +303,14 @@ describe('#137: SyncSettingsPanel & NotionImportPanel', () => {
           return [];
         case 'get_storage_stats_cmd':
           return { audio_bytes: 0, audio_count: 0, models_bytes: 0, data_dir: '/tmp' };
+        case 'get_api_usage_totals_cmd':
+          return {
+            asr_requests: 0,
+            llm_requests: 0,
+            asr_estimated_usd: 0,
+            llm_estimated_usd: 0,
+            daily: [],
+          };
         case 'sync_list_providers':
           return [d1Provider];
         case 'sync_get_config':
@@ -346,9 +354,8 @@ describe('#137: SyncSettingsPanel & NotionImportPanel', () => {
     expect(await screen.findByText('ストレージ管理')).toBeInTheDocument();
     expect(screen.queryByText(/Notion/)).not.toBeInTheDocument();
 
-    // Import tab has Notion import panel
     fireEvent.click(screen.getByRole('button', { name: 'インポート' }));
-    expect(await screen.findByText('Notion から取り込む')).toBeInTheDocument();
-    expect(screen.getByText(/Notion には書き込みません/)).toBeInTheDocument();
+    expect(await screen.findByText('データインポート')).toBeInTheDocument();
+    expect(screen.queryByText('Notion から取り込む')).not.toBeInTheDocument();
   });
 });

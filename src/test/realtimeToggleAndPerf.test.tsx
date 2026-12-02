@@ -68,9 +68,8 @@ const baseNote: Note = {
 };
 
 describe('Realtime / Non-realtime toggle and UI performance optimizations', () => {
-  it('toggles realtime vs non-realtime transcription from NoteEditorView switch', () => {
-    const onToggle = vi.fn();
-    const { rerender } = render(
+  it('does not render realtime toggle on note editor (settings only)', () => {
+    render(
       <NoteEditorView
         note={baseNote}
         settings={baseSettings}
@@ -89,43 +88,10 @@ describe('Realtime / Non-realtime toggle and UI performance optimizations', () =
         onSendWebhook={vi.fn().mockResolvedValue(undefined)}
         onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
         onGoSettings={vi.fn()}
-        onToggleRealtimeTranscription={onToggle}
       />
     );
 
-    const toggle = screen.getByRole('switch', { name: 'リアルタイム文字起こし切替' });
-    expect(toggle.getAttribute('aria-checked')).toBe('true');
-    expect(toggle.textContent).toContain('リアルタイム');
-
-    fireEvent.click(toggle);
-    expect(onToggle).toHaveBeenCalledWith(false);
-
-    rerender(
-      <NoteEditorView
-        note={baseNote}
-        settings={{ ...baseSettings, realtime_transcription_enabled: false }}
-        recipes={[]}
-        transcribing={false}
-        transcribeError={null}
-        onUpdateNote={vi.fn()}
-        onCopyText={vi.fn().mockResolvedValue(undefined)}
-        onPastePrepare={vi.fn().mockResolvedValue(undefined)}
-        onSummarize={vi.fn().mockResolvedValue(undefined)}
-        onDraftFollowup={vi.fn().mockResolvedValue(undefined)}
-        onRunRecipe={vi.fn().mockResolvedValue('')}
-        onSaveRecipe={vi.fn().mockResolvedValue(undefined)}
-        onChatNote={vi.fn().mockResolvedValue({ answer: '', citations: [] })}
-        onShareSlack={vi.fn().mockResolvedValue(undefined)}
-        onSendWebhook={vi.fn().mockResolvedValue(undefined)}
-        onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
-        onGoSettings={vi.fn()}
-        onToggleRealtimeTranscription={onToggle}
-      />
-    );
-
-    const toggleOff = screen.getByRole('switch', { name: 'リアルタイム文字起こし切替' });
-    expect(toggleOff.getAttribute('aria-checked')).toBe('false');
-    expect(toggleOff.textContent).toContain('録音後文字起こし');
+    expect(screen.queryByRole('switch', { name: 'リアルタイム文字起こし切替' })).not.toBeInTheDocument();
   });
 
   it('renders recording bars using GPU transform scaleY instead of height reflow', () => {

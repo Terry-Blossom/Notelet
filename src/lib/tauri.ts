@@ -391,6 +391,18 @@ export async function apiTestLlmConnection(): Promise<string> {
   return invoke<string>('test_llm_connection_cmd');
 }
 
+export async function apiGetApiUsageTotals(): Promise<import('../types').ApiUsageTotals> {
+  return invoke('get_api_usage_totals_cmd');
+}
+
+export async function apiListLlmModels(): Promise<string[]> {
+  return invoke<string[]>('list_llm_models_cmd');
+}
+
+export async function apiListCloudAsrModels(provider: string): Promise<string[]> {
+  return invoke<string[]>('list_cloud_asr_models_cmd', { provider });
+}
+
 export async function apiStartMicTest(deviceId?: string | null): Promise<number> {
   return invoke<number>('start_mic_test_cmd', { deviceId: deviceId ?? null });
 }

@@ -14,7 +14,7 @@ use uuid::Uuid;
 mod cloud;
 mod stepfun;
 
-pub use cloud::test_cloud_asr_connection;
+pub use cloud::{list_cloud_asr_models, test_cloud_asr_connection};
 pub(crate) use stepfun::{
     classify_live_transcribe_error, LiveChunkQueue, PendingLiveChunk,
 };
@@ -1934,10 +1934,17 @@ pub async fn transcribe_wav_with_progress(
                 }
             };
             let api_key = api_key.trim().to_string();
+            let custom_ep = settings.asr_custom_endpoint.trim().trim_end_matches('/');
             let url = if is_groq {
-                "https://api.groq.com/openai/v1/audio/transcriptions"
+                if custom_ep.is_empty() {
+                    "https://api.groq.com/openai/v1/audio/transcriptions".to_string()
+                } else {
+                    format!("{custom_ep}/audio/transcriptions")
+                }
+            } else if custom_ep.is_empty() {
+                "https://api.openai.com/v1/audio/transcriptions".to_string()
             } else {
-                "https://api.openai.com/v1/audio/transcriptions"
+                format!("{custom_ep}/audio/transcriptions")
             };
             let custom_asr = settings.asr_custom_model.trim();
             let api_model = if !custom_asr.is_empty() {

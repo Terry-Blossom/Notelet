@@ -1,4 +1,5 @@
 pub mod android_audio;
+mod api_usage;
 pub mod asr;
 pub mod asr_diarization;
 pub mod audio;
@@ -1727,6 +1728,7 @@ async fn transcribe_recording(
     };
     storage::append_audit(&mut data, "transcribed", &format!("note_id={}", final_note.id));
     storage::save_snapshot(&data)?;
+    api_usage::record_asr_request(final_note.duration_sec);
     Ok(final_note)
 }
 
@@ -1862,6 +1864,7 @@ async fn summarize_note_cmd(
         });
     }
 
+    api_usage::record_llm_request(0.02);
     Ok(note)
 }
 
@@ -2140,6 +2143,7 @@ async fn chat_notes_cmd(
             thinking: ans.thinking.clone(),
         },
     );
+    api_usage::record_llm_request(0.01);
     if data.chat_history.len() > 200 {
         data.chat_history.truncate(200);
     }
@@ -2809,6 +2813,25 @@ async fn test_llm_connection_cmd(state: State<'_, AppState>) -> Result<String, S
 }
 
 #[tauri::command]
+fn get_api_usage_totals_cmd() -> api_usage::ApiUsageTotals {
+    api_usage::load_usage_totals()
+}
+
+#[tauri::command]
+async fn list_llm_models_cmd(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let settings = {
+        let data = lock_data(state.inner());
+        data.settings.clone()
+    };
+    llm::list_available_models(&settings).await
+}
+
+#[tauri::command]
+async fn list_cloud_asr_models_cmd(provider: models::AsrProviderKind) -> Result<Vec<String>, String> {
+    asr::list_cloud_asr_models(&provider).await
+}
+
+#[tauri::command]
 fn start_mic_test_cmd(
     app: tauri::AppHandle,
     state: State<AppState>,
@@ -3148,6 +3171,9 @@ pub fn run() {
             install_app_update,
                 test_cloud_asr_connection_cmd,
                 test_llm_connection_cmd,
+                get_api_usage_totals_cmd,
+                list_llm_models_cmd,
+                list_cloud_asr_models_cmd,
                 apply_chat_action_proposals_cmd,
                 cancel_chat_cmd,
             start_mic_test_cmd,

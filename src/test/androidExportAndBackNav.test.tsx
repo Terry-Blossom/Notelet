@@ -294,6 +294,14 @@ describe('#125: native export command & browser fallback', () => {
             models_count: 0,
             notes_bytes: 512,
           };
+        case 'get_api_usage_totals_cmd':
+          return {
+            asr_requests: 0,
+            llm_requests: 0,
+            asr_estimated_usd: 0,
+            llm_estimated_usd: 0,
+            daily: [],
+          };
         case 'export_all_data':
           return JSON.stringify(mockSnapshot);
         case 'save_export_file':

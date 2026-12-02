@@ -155,3 +155,82 @@ pub async fn test_cloud_asr_connection(provider: &AsrProviderKind) -> Result<Str
         _ => Err("選択されたプロバイダーはローカルモデルです。".to_string()),
     }
 }
+
+pub async fn list_cloud_asr_models(provider: &AsrProviderKind) -> Result<Vec<String>, String> {
+    let client = cloud_http_client();
+    let parse_openai_models = |body: &str| -> Vec<String> {
+        serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["data"].as_array().cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .filter(|id| {
+                        id.contains("whisper")
+                            || id.contains("transcribe")
+                            || id.contains("gpt-4o")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match provider {
+        AsrProviderKind::CloudOpenAi => {
+            let api_key = match secrets::get_secret("openai_api_key")? {
+                Some(k) => k,
+                None => secrets::get_secret("llm_openai_api_key")?
+                    .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?,
+            };
+            let resp = client
+                .get("https://api.openai.com/v1/models")
+                .bearer_auth(api_key.trim())
+                .send()
+                .await
+                .map_err(|e| format!("OpenAI: {e}"))?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!("OpenAI models HTTP {status}"));
+            }
+            let mut models = parse_openai_models(&body);
+            if models.is_empty() {
+                models = vec![
+                    "gpt-4o-transcribe".into(),
+                    "gpt-4o-mini-transcribe".into(),
+                    "whisper-1".into(),
+                ];
+            }
+            Ok(models)
+        }
+        AsrProviderKind::CloudGroq => {
+            let api_key = secrets::get_secret("groq_api_key")?
+                .ok_or_else(|| "Groq APIキーが未設定です。".to_string())?;
+            let resp = client
+                .get("https://api.groq.com/openai/v1/models")
+                .bearer_auth(api_key.trim())
+                .send()
+                .await
+                .map_err(|e| format!("Groq: {e}"))?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!("Groq models HTTP {status}"));
+            }
+            Ok(parse_openai_models(&body))
+        }
+        AsrProviderKind::CloudDeepgram => Ok(vec![
+            "nova-3".into(),
+            "nova-2".into(),
+            "nova".into(),
+        ]),
+        AsrProviderKind::CloudSoniox => Ok(vec![
+            "stt-async-v6".into(),
+            "stt-rt-v6".into(),
+        ]),
+        AsrProviderKind::CloudStepFun => Ok(vec![
+            "step-audio-3-asr-max".into(),
+            "step-audio-2.5-asr".into(),
+        ]),
+        _ => Ok(Vec::new()),
+    }
+}
