@@ -69,7 +69,6 @@ import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
 import {
   apiCreateIssueFromAction,
   apiFetchCloudNoteContent,
-  apiReadNoteAudio,
   isTauriRuntime,
 } from '../lib/tauri';
 
@@ -265,6 +264,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const titleSnapshotRef = useRef(note.title);
   const titleInputRef = useRef<HTMLTextAreaElement>(null);
   const skipTitleBlurSaveRef = useRef(false);
+  const titleDirtyRef = useRef(false);
 
   const adjustTitleHeight = useCallback(() => {
     const el = titleInputRef.current;
@@ -284,6 +284,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   useEffect(() => {
     setViewingFolderId(null);
     skipTitleBlurSaveRef.current = false;
+    titleDirtyRef.current = false;
     setTitleDraft(note.title);
     titleSnapshotRef.current = note.title;
     setExportMenuOpen(false);
@@ -292,7 +293,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [note.id, openNoteSeq]);
 
   useEffect(() => {
-    if (titleInputRef.current && document.activeElement === titleInputRef.current) {
+    if (titleDirtyRef.current || (titleInputRef.current && document.activeElement === titleInputRef.current)) {
       return;
     }
     setTitleDraft(note.title);
@@ -321,10 +322,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [localElapsedMs, setLocalElapsedMs] = useState(0);
   const [localRms, setLocalRms] = useState(0);
   const [localFallbackSegments, setLocalFallbackSegments] = useState<TranscriptSegment[]>([]);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [playbackMs, setPlaybackMs] = useState(0);
-  const [playbackRate, setPlaybackRate] = useState<number>(1.0);
-  const [audioUnavailable, setAudioUnavailable] = useState(false);
   const [editingSegId, setEditingSegId] = useState<string | null>(null);
   const [editingSegText, setEditingSegText] = useState('');
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
@@ -402,8 +399,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [viewerError, setViewerError] = useState<string | null>(null);
   const dateInputRef = useRef<HTMLInputElement>(null);
   const inNoteSearchInputRef = useRef<HTMLInputElement>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUrlCacheRef = useRef<Record<string, string>>({});
 
   const loadCloudNoteContent = async () => {
     if (!isTauriRuntime() || note.storage_mode !== 'cloud_only') {
@@ -414,7 +409,12 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     try {
       const fetched = await apiFetchCloudNoteContent(note.id);
       setViewerNote(fetched);
-      if (fetched.title && fetched.title !== titleDraft) {
+      if (
+        fetched.title &&
+        fetched.title !== titleDraft &&
+        !titleDirtyRef.current &&
+        !(titleInputRef.current && document.activeElement === titleInputRef.current)
+      ) {
         setTitleDraft(fetched.title);
       }
       if (onCloudNoteLoaded) {
@@ -433,7 +433,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     if (note.storage_mode === 'cloud_only' && isTauriRuntime()) {
       void loadCloudNoteContent();
     }
-  }, [note.id, note.storage_mode, note.updated_at]);
+  }, [note.id, note.storage_mode]);
 
   useEffect(() => {
     if (initialSearchQuery && initialSearchQuery.trim()) {
@@ -445,11 +445,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   useEffect(() => {
     if (pendingSeekMs !== null && pendingSeekMs !== undefined) {
       setActiveTab('transcript');
-      if (note.audio_path) {
-        void playNoteAudioFromMs(pendingSeekMs);
-      } else {
-        setPlaybackMs(pendingSeekMs);
-      }
     }
   }, [pendingSeekMs, note.id]);
 
@@ -723,8 +718,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     return 'idle';
   }, [isRecording, isProcessing, note.segments.length, note.duration_sec]);
 
-  // 音声が無い、または読み込み・再生に失敗したノートでは再生UIを出さない。
-  const canPlayAudio = phase === 'completed' && Boolean(note.audio_path) && !audioUnavailable;
+  const hasCompletedAudio = phase === 'completed' && Boolean(note.audio_path);
 
   // Announce phase transitions politely
   const prevPhaseRef = useRef<NotePhase>(phase);
@@ -748,175 +742,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       const elapsed = Date.now() - startAt;
       setLocalElapsedMs(elapsed);
       setLocalRms(0);
-    }, 200);
+    }, 1000);
     return () => clearInterval(id);
   }, [localRecording]);
-
-  // Stop audio when switching notes
-  useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    setIsPlaying(false);
-    setPlaybackMs(0);
-    setAudioUnavailable(false);
-  }, [note.id]);
-
-  // Real audio playback (with timer fallback in non-Tauri test env)
-  useEffect(() => {
-    if (!isPlaying || phase !== 'completed') return;
-    if (isTauriRuntime() && note.audio_path) return;
-    const dur = Math.max(totalDurationMs, 10000);
-    const id = setInterval(() => {
-      setPlaybackMs((prev) => {
-        if (prev + 250 >= dur) {
-          setIsPlaying(false);
-          return 0;
-        }
-        return prev + 250;
-      });
-    }, 250);
-    return () => clearInterval(id);
-  }, [isPlaying, phase, totalDurationMs, note.audio_path]);
-
-  // Auto-skip silence & auto-scroll active karaoke segment during playback
-  useEffect(() => {
-    if (!isPlaying) return;
-    if (settings.silence_skip_enabled && displayedSegments.length > 0) {
-      const inSegment = displayedSegments.some(
-        (s) => playbackMs >= s.start_ms && playbackMs <= s.end_ms + 300
-      );
-      if (!inSegment) {
-        const nextSeg = displayedSegments.find((s) => s.start_ms > playbackMs + 1200);
-        if (nextSeg) {
-          if (audioRef.current) {
-            audioRef.current.currentTime = nextSeg.start_ms / 1000;
-          }
-          setPlaybackMs(nextSeg.start_ms);
-        }
-      }
-    }
-    if (scrollRef.current) {
-      const activeEl = scrollRef.current.querySelector('.note-turn.playing');
-      if (activeEl && typeof activeEl.scrollIntoView === 'function') {
-        activeEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      }
-    }
-  }, [isPlaying, playbackMs, settings.silence_skip_enabled, displayedSegments]);
-
-  const cyclePlaybackRate = () => {
-    const rates = [1.0, 1.25, 1.5, 2.0];
-    const next = rates[(rates.indexOf(playbackRate) + 1) % rates.length];
-    setPlaybackRate(next);
-    if (audioRef.current) {
-      audioRef.current.playbackRate = next;
-    }
-  };
-
-  const playNoteAudioFromMs = async (startMs?: number) => {
-    if (isTauriRuntime()) {
-      if (!note.audio_path) {
-        setAudioUnavailable(true);
-        notify(t('このノートには保存された録音音声がありません'));
-        return;
-      }
-      try {
-        let playUrl = audioUrlCacheRef.current[note.id];
-        if (!playUrl) {
-          const dataUrl = await apiReadNoteAudio(note.id);
-          if (dataUrl.startsWith('data:')) {
-            const commaIdx = dataUrl.indexOf(',');
-            const header = dataUrl.slice(5, commaIdx);
-            const mime = header.split(';')[0] || 'audio/wav';
-            const b64 = dataUrl.slice(commaIdx + 1);
-            const bin = atob(b64);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i += 1) {
-              bytes[i] = bin.charCodeAt(i);
-            }
-            const blob = new Blob([bytes], { type: mime });
-            playUrl = URL.createObjectURL(blob);
-          } else {
-            playUrl = dataUrl;
-          }
-          audioUrlCacheRef.current[note.id] = playUrl;
-        }
-        if (!audioRef.current) {
-          const el = new Audio(playUrl);
-          el.addEventListener('timeupdate', () => {
-            setPlaybackMs(Math.round(el.currentTime * 1000));
-          });
-          el.addEventListener('ended', () => {
-            setIsPlaying(false);
-            setPlaybackMs(0);
-          });
-          audioRef.current = el;
-        } else if (audioRef.current.src !== playUrl) {
-          audioRef.current.src = playUrl;
-        }
-        audioRef.current.playbackRate = playbackRate;
-        const seekSec = ((startMs ?? playbackMs) || 0) / 1000;
-        audioRef.current.currentTime = seekSec;
-        await audioRef.current.play();
-        setIsPlaying(true);
-      } catch (err) {
-        setAudioUnavailable(true);
-        notify(t('音声の再生に失敗しました: {0}', [String(err)]));
-        setIsPlaying(false);
-      }
-    } else {
-      if (startMs !== undefined) setPlaybackMs(startMs);
-      setIsPlaying(true);
-    }
-  };
-
-  const togglePlayback = () => {
-    if (isPlaying) {
-      audioRef.current?.pause();
-      setIsPlaying(false);
-    } else {
-      void playNoteAudioFromMs();
-    }
-  };
-
-  const skipAudioBy = (deltaMs: number) => {
-    const nextMs = Math.max(0, playbackMs + deltaMs);
-    if (audioRef.current) {
-      audioRef.current.currentTime = nextMs / 1000;
-      setPlaybackMs(nextMs);
-    } else if (note.audio_path) {
-      void playNoteAudioFromMs(nextMs);
-    }
-  };
-
-  useEffect(() => {
-    const onPlayKeyDown = (e: KeyboardEvent) => {
-      if (phase !== 'completed' || !note.audio_path) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (e.code === 'Space') {
-        e.preventDefault();
-        togglePlayback();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        skipAudioBy(-5000);
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        skipAudioBy(5000);
-      }
-    };
-    window.addEventListener('keydown', onPlayKeyDown);
-    return () => window.removeEventListener('keydown', onPlayKeyDown);
-  }, [phase, note.audio_path, isPlaying, playbackMs]);
 
   const formatSrtTime = (ms: number, sep: ',' | '.' = ',') => {
     const totalMs = Math.max(0, Math.floor(ms));
@@ -1044,15 +872,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     prevSegCountRef.current = count;
   }, [displayedSegments.length, activeTab, phase, isAtBottom]);
 
-  // Auto-follow active transcript segment during audio playback
-  useEffect(() => {
-    if (!isPlaying || activeTab !== 'transcript' || !scrollRef.current) return;
-    const activeEl = scrollRef.current.querySelector('.note-turn.playing');
-    if (activeEl && typeof (activeEl as HTMLElement).scrollIntoView === 'function') {
-      (activeEl as HTMLElement).scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    }
-  }, [isPlaying, playbackMs, activeTab]);
-
   const highlightSearchText = React.useCallback((text: string) => {
     const q = inNoteSearchQuery.trim();
     if (!q) return text;
@@ -1094,7 +913,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   };
 
   const beginRecording = async () => {
-    setIsPlaying(false);
     setLocalFallbackSegments([]);
     setLocalElapsedMs(0);
     setIsAtBottom(true);
@@ -1189,15 +1007,20 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         return;
       }
       e.preventDefault();
+      titleDirtyRef.current = false;
+      skipTitleBlurSaveRef.current = true;
       const trimmed = titleDraft.trim();
       titleSnapshotRef.current = trimmed;
-      onUpdateNote({ ...latestNoteRef.current, title: trimmed, updated_at: new Date().toISOString() });
+      if (trimmed !== latestNoteRef.current.title) {
+        onUpdateNote({ ...latestNoteRef.current, title: trimmed, updated_at: new Date().toISOString() });
+        onFlushNote?.();
+      }
       titleInputRef.current?.blur();
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      titleDirtyRef.current = false;
       skipTitleBlurSaveRef.current = true;
       setTitleDraft(titleSnapshotRef.current);
-      onUpdateNote({ ...latestNoteRef.current, title: titleSnapshotRef.current });
       titleInputRef.current?.blur();
     }
   };
@@ -1518,19 +1341,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       : phase === 'completed'
         ? totalDurationMs
         : 0;
-  const playbackProgress =
-    phase === 'completed' && totalDurationMs > 0
-      ? Math.min(1, playbackMs / totalDurationMs)
-      : 0;
-
-  const activeSegId = useMemo(() => {
-    if (!isPlaying) return null;
-    return (
-      displayedSegments.find(
-        (s) => playbackMs >= s.start_ms && playbackMs < s.end_ms
-      )?.id ?? null
-    );
-  }, [isPlaying, playbackMs, displayedSegments]);
 
   return (
     <div className="note-shell">
@@ -2356,14 +2166,11 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               titleSnapshotRef.current = titleDraft;
             }}
             onChange={(e) => {
+              titleDirtyRef.current = true;
               setTitleDraft(e.target.value);
-              onUpdateNote({
-                ...latestNoteRef.current,
-                title: e.target.value,
-                updated_at: new Date().toISOString(),
-              });
             }}
             onBlur={() => {
+              titleDirtyRef.current = false;
               if (skipTitleBlurSaveRef.current) {
                 skipTitleBlurSaveRef.current = false;
                 return;
@@ -2376,9 +2183,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   title: trimmed,
                   updated_at: new Date().toISOString(),
                 });
+                // デバウンス中に閉じられても失われないよう即時 flush する。
+                onFlushNote?.();
               }
-              // デバウンス中に閉じられても失われないよう即時 flush する。
-              onFlushNote?.();
             }}
             onKeyDown={handleTitleKeyDown}
           />
@@ -2747,19 +2554,13 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             {/* Recording / Processing / Completed Pill */}
             <NoteRecordingPill
               phase={phase}
-              hasAudioPath={canPlayAudio}
+              hasAudioPath={hasCompletedAudio}
               isExternalRecording={isExternalRecording}
               isMobile={mobileLayout}
               levelRms={isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms}
               waveform={recordingStatus?.waveform ?? []}
               timerMs={timerMs}
-              isPlaying={isPlaying}
-              playbackProgress={playbackProgress}
-              playbackRate={playbackRate}
               onRecordButtonClick={handleRecordButtonClick}
-              onTogglePlayback={togglePlayback}
-              onSkipAudioBy={skipAudioBy}
-              onCyclePlaybackRate={cyclePlaybackRate}
             />
 
             {/* Share Pill */}
@@ -3205,7 +3006,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 ) : (
                   <NoteTranscriptPanel
                     segments={displayedSegments}
-                    activeSegId={activeSegId}
                     isRecording={isRecording}
                     isCompleted={phase === 'completed'}
                     editingSegId={editingSegId}
@@ -3227,9 +3027,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                       setEditingSegId(null);
                     }}
                     onCancelEdit={() => setEditingSegId(null)}
-                    canPlayAudio={canPlayAudio}
-                    onTogglePlayback={togglePlayback}
-                    onPlayFromMs={(ms) => void playNoteAudioFromMs(ms)}
                     onAddDictionaryTerm={onAddDictionaryTerm}
                     onNotify={notify}
                     highlightSearchText={highlightSearchText}

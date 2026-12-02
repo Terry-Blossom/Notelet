@@ -433,4 +433,50 @@ describe('Cloud-only auto summarization (#133)', () => {
       })
     );
   });
+
+  it('allows selecting Soniox as Cloud ASR provider in SettingsView', () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    const sonioxModel = {
+      ...cloudOnlyModels[0],
+      id: 'soniox-stt-async-v4',
+      name: 'Soniox Async v4',
+      provider: 'cloud_soniox' as const,
+      is_local: false,
+      installed: true,
+    };
+    render(
+      <SettingsView
+        settings={{
+          ...cloudOnlySettings,
+          active_asr_provider: 'local_whisper',
+          active_asr_model_id: 'whisper-tiny',
+          allow_cloud_asr: true,
+        }}
+        models={[...cloudOnlyModels, sonioxModel]}
+        secretStatus={null}
+        downloadProgress={{}}
+        updateProgress={null}
+        onSaveSettings={onSaveSettings}
+        onDownloadModel={vi.fn().mockResolvedValue(undefined)}
+        onInstallRuntime={vi.fn().mockResolvedValue(undefined)}
+        onCheckUpdate={vi.fn()}
+        onInstallUpdate={vi.fn()}
+        onSetSecret={vi.fn().mockResolvedValue(undefined)}
+        onExportAll={vi.fn().mockResolvedValue(undefined)}
+        onPurgeAll={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /クラウド API/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Soniox' }));
+    expect(screen.getByText('Soniox Async v4')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '選択する' }));
+    expect(onSaveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        active_asr_provider: 'cloud_soniox',
+        active_asr_model_id: 'soniox-stt-async-v4',
+      })
+    );
+  });
 });

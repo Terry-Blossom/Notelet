@@ -289,20 +289,27 @@ const RecordingOverlay: React.FC = () => {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 800);
-    let unlisten: (() => void) | null = null;
+    let unlistenSeg: (() => void) | null = null;
+    let unlistenStatus: (() => void) | null = null;
     void (async () => {
       try {
         const { listen } = await import('@tauri-apps/api/event');
-        const fn = await listen<TranscriptSegment>('live-transcript-segment', (ev) => {
+        const fn1 = await listen<TranscriptSegment>('live-transcript-segment', (ev) => {
           if (active && ev.payload?.text?.trim()) {
             setLiveText(ev.payload.text.trim());
           }
         });
+        const fn2 = await listen<RecordingStatus>('recording-status', (ev) => {
+          if (active && ev.payload) {
+            setStatus(ev.payload);
+          }
+        });
         if (active) {
-          unlisten = fn;
+          unlistenSeg = fn1;
+          unlistenStatus = fn2;
         } else {
-          fn();
+          fn1();
+          fn2();
         }
       } catch {
         // ignore
@@ -310,8 +317,8 @@ const RecordingOverlay: React.FC = () => {
     })();
     return () => {
       active = false;
-      clearInterval(timer);
-      if (unlisten) unlisten();
+      if (unlistenSeg) unlistenSeg();
+      if (unlistenStatus) unlistenStatus();
     };
   }, []);
 

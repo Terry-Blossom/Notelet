@@ -1,12 +1,11 @@
 import React, { useState } from 'react';
-import { BookPlus, Pause, Pencil, Play } from 'lucide-react';
+import { BookPlus, Pencil } from 'lucide-react';
 import { TranscriptSegment } from '../../types';
 import { formatNoteTimer } from '../../lib/format';
 import { t } from '../../i18n';
 
 interface NoteTranscriptPanelProps {
   segments: TranscriptSegment[];
-  activeSegId: string | null;
   isRecording: boolean;
   isCompleted: boolean;
   editingSegId: string | null;
@@ -15,9 +14,6 @@ interface NoteTranscriptPanelProps {
   onChangeEditText: (text: string) => void;
   onCommitEdit: (segId: string) => void;
   onCancelEdit: () => void;
-  canPlayAudio?: boolean;
-  onTogglePlayback: () => void;
-  onPlayFromMs: (startMs: number) => void;
   onAddDictionaryTerm: (term: string) => Promise<void>;
   onNotify: (msg: string) => void;
   highlightSearchText: (text: string) => React.ReactNode;
@@ -29,7 +25,6 @@ const WINDOW_STEP = 300;
 export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.memo(
   ({
     segments,
-    activeSegId,
     isRecording,
     isCompleted,
     editingSegId,
@@ -38,9 +33,6 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
     onChangeEditText,
     onCommitEdit,
     onCancelEdit,
-    canPlayAudio = true,
-    onTogglePlayback,
-    onPlayFromMs,
     onAddDictionaryTerm,
     onNotify,
     highlightSearchText,
@@ -61,53 +53,12 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
           </button>
         )}
         {visibleSegments.map((seg) => {
-          const isActiveSeg = activeSegId === seg.id;
           const isInterimSeg = isRecording || seg.id.startsWith('live-');
           const isEditingSeg = editingSegId === seg.id;
           return (
-            <article key={seg.id} className={`note-turn ${isActiveSeg ? 'playing' : ''}`}>
+            <article key={seg.id} className="note-turn">
               <div className="note-turn-meta">
-                {canPlayAudio ? (
-                  <>
-                    <button
-                      type="button"
-                      className={`note-seg-play-btn ${isActiveSeg ? 'active' : ''}`}
-                      aria-label={
-                        isActiveSeg
-                          ? t('一時停止')
-                          : t('{0} から再生', [formatNoteTimer(seg.start_ms)])
-                      }
-                      title={
-                        isActiveSeg
-                          ? t('一時停止')
-                          : t('{0} から再生', [formatNoteTimer(seg.start_ms)])
-                      }
-                      onClick={() => {
-                        if (isActiveSeg) {
-                          onTogglePlayback();
-                        } else {
-                          onPlayFromMs(seg.start_ms);
-                        }
-                      }}
-                    >
-                      {isActiveSeg ? (
-                        <Pause size={13} strokeWidth={2} />
-                      ) : (
-                        <Play size={13} strokeWidth={2} />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="note-turn-time note-turn-time-btn"
-                      title={t('{0} から再生', [formatNoteTimer(seg.start_ms)])}
-                      onClick={() => onPlayFromMs(seg.start_ms)}
-                    >
-                      {formatNoteTimer(seg.start_ms)}
-                    </button>
-                  </>
-                ) : (
-                  <span className="note-turn-time">{formatNoteTimer(seg.start_ms)}</span>
-                )}
+                <span className="note-turn-time">{formatNoteTimer(seg.start_ms)}</span>
                 {isInterimSeg && (
                   <span className="status-chip status-chip-muted">
                     {t('暫定')}

@@ -248,7 +248,8 @@ describe('App & Views', () => {
         onGoSettings={vi.fn()}
       />
     );
-    expect(screen.getByRole('button', { name: '録音を再生' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '録音を再生' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '再録音' })).toBeInTheDocument();
 
     // Re-record starts recording directly without confirmation popup
     fireEvent.click(screen.getByRole('button', { name: '再録音' }));
@@ -504,5 +505,84 @@ describe('App & Views', () => {
     expect(screen.getByRole('button', { name: 'アプリ全体' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '個人全体' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Notelet全体' })).not.toBeInTheDocument();
+  });
+
+  it('commits title edits on blur without firing per-keystroke updates or wiping transcript', () => {
+    const onUpdateNote = vi.fn();
+    const onFlushNote = vi.fn();
+    const note: Note = {
+      ...createEmptyNote(),
+      id: 'title-edit-1',
+      title: '元のタイトル',
+      segments: [{ id: 's1', start_ms: 0, end_ms: 2000, text: '残るべき文字起こし', speaker: '' }],
+    };
+
+    const { rerender } = render(
+      <NoteEditorView
+        note={note}
+        settings={baseSettings}
+        recipes={[]}
+        secretStatus={null}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onFlushNote={onFlushNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    const titleInput = screen.getByRole('textbox', { name: 'ノートタイトル' }) as HTMLTextAreaElement;
+    fireEvent.focus(titleInput);
+    fireEvent.change(titleInput, { target: { value: '新しいタイトル' } });
+
+    expect(onUpdateNote).not.toHaveBeenCalled();
+    expect(screen.getByText('残るべき文字起こし')).toBeInTheDocument();
+
+    // Simulated background sync prop update while editing does not clobber draft or transcript
+    rerender(
+      <NoteEditorView
+        note={{ ...note, updated_at: '2026-12-01T12:00:00Z' }}
+        settings={baseSettings}
+        recipes={[]}
+        secretStatus={null}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onFlushNote={onFlushNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+    expect(titleInput.value).toBe('新しいタイトル');
+    expect(screen.getByText('残るべき文字起こし')).toBeInTheDocument();
+
+    fireEvent.blur(titleInput);
+    expect(onUpdateNote).toHaveBeenCalledTimes(1);
+    expect(onUpdateNote).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'title-edit-1',
+        title: '新しいタイトル',
+      })
+    );
+    expect(onFlushNote).toHaveBeenCalledTimes(1);
   });
 });

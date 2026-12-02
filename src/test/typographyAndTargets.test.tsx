@@ -123,28 +123,16 @@ describe('#109: Type scale, spacing, control target sizes & inline style migrati
         levelRms={0}
         waveform={[]}
         timerMs={12000}
-        isPlaying={false}
-        playbackProgress={0.5}
-        playbackRate={1.0}
         onRecordButtonClick={vi.fn()}
-        onTogglePlayback={vi.fn()}
-        onSkipAudioBy={vi.fn()}
-        onCyclePlaybackRate={vi.fn()}
       />
     );
-    const backBtn = pillContainer.querySelector('button[aria-label="5秒戻る"]') as HTMLButtonElement;
-    const fwdBtn = pillContainer.querySelector('button[aria-label="5秒進む"]') as HTMLButtonElement;
-    const rateBtn = pillContainer.querySelector('button[aria-label="再生速度を切り替え"]') as HTMLButtonElement;
-    expect(backBtn.className).toContain('btn-sm');
-    expect(fwdBtn.className).toContain('btn-sm');
-    expect(rateBtn.className).toContain('btn-sm');
-    expect(backBtn.style.height).toBe('');
-    expect(fwdBtn.style.height).toBe('');
+    const rerecordBtn = pillContainer.querySelector('button[aria-label="再録音"]') as HTMLButtonElement;
+    expect(rerecordBtn).not.toBeNull();
+    expect(pillContainer.querySelector('button[aria-label="録音を再生"]')).toBeNull();
 
     const { container: txContainer } = render(
       <NoteTranscriptPanel
         segments={[{ id: 's1', start_ms: 0, end_ms: 3000, text: 'テスト発話です', speaker: '' }]}
-        activeSegId={null}
         isRecording={false}
         isCompleted
         editingSegId={null}
@@ -153,8 +141,6 @@ describe('#109: Type scale, spacing, control target sizes & inline style migrati
         onChangeEditText={vi.fn()}
         onCommitEdit={vi.fn()}
         onCancelEdit={vi.fn()}
-        onTogglePlayback={vi.fn()}
-        onPlayFromMs={vi.fn()}
         onAddDictionaryTerm={vi.fn()}
         onNotify={vi.fn()}
         highlightSearchText={(text) => text}

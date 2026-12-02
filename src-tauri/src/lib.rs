@@ -2822,24 +2822,26 @@ pub fn run() {
                     overlay::apply_window_constraints(&overlay_win);
                 }
 
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut last_notified: Option<String> = None;
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                        let is_rec = {
-                            let st = app_handle.state::<AppState>();
-                            let audio = st.audio.lock().unwrap_or_else(|e| e.into_inner());
-                            let s = audio.status().state;
-                            s == "recording" || s == "paused"
-                        };
-                        if is_rec {
-                            continue;
-                        }
-                        let detected = tokio::task::spawn_blocking(detect_active_meeting)
-                            .await
-                            .ok()
-                            .flatten();
+                #[cfg(not(target_os = "android"))]
+                {
+                    let app_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let mut last_notified: Option<String> = None;
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            let is_rec = {
+                                let st = app_handle.state::<AppState>();
+                                let audio = st.audio.lock().unwrap_or_else(|e| e.into_inner());
+                                let s = audio.status().state;
+                                s == "recording" || s == "paused"
+                            };
+                            if is_rec {
+                                continue;
+                            }
+                            let detected = tokio::task::spawn_blocking(detect_active_meeting)
+                                .await
+                                .ok()
+                                .flatten();
                         match detected {
                             Some(meeting_label) => {
                                 if last_notified.as_deref() != Some(meeting_label.as_str()) {
@@ -2863,9 +2865,10 @@ pub fn run() {
                             None => {
                                 last_notified = None;
                             }
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
 
             Ok(())

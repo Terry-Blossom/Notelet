@@ -143,9 +143,7 @@ describe('Regression fixes for #25-#31', () => {
     fireEvent.keyDown(input, { key: 'Escape' });
 
     expect(input.value).toBe('元のタイトル');
-    expect(onUpdateNote).toHaveBeenLastCalledWith(
-      expect.objectContaining({ title: '元のタイトル' })
-    );
+    expect(onUpdateNote).not.toHaveBeenCalled();
   });
 
   it('#26: opening active note from Ctrl+K quick search exits space view', async () => {
