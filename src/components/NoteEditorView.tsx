@@ -271,6 +271,50 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const titleInputRef = useRef<HTMLTextAreaElement>(null);
   const skipTitleBlurSaveRef = useRef(false);
   const titleDirtyRef = useRef(false);
+  const titleSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const TITLE_SAVE_DEBOUNCE_MS = 450;
+
+  const commitTitleDraft = useCallback(
+    (draft: string, flushImmediately: boolean) => {
+      const trimmed = draft.trim();
+      if (trimmed === latestNoteRef.current.title) {
+        if (titleSaveTimerRef.current) {
+          clearTimeout(titleSaveTimerRef.current);
+          titleSaveTimerRef.current = null;
+        }
+        return;
+      }
+      const save = () => {
+        titleSnapshotRef.current = trimmed;
+        onUpdateNote({
+          ...latestNoteRef.current,
+          title: trimmed,
+          updated_at: new Date().toISOString(),
+        });
+        onFlushNote?.();
+      };
+      if (flushImmediately) {
+        if (titleSaveTimerRef.current) {
+          clearTimeout(titleSaveTimerRef.current);
+          titleSaveTimerRef.current = null;
+        }
+        save();
+        return;
+      }
+      if (titleSaveTimerRef.current) clearTimeout(titleSaveTimerRef.current);
+      titleSaveTimerRef.current = setTimeout(() => {
+        titleSaveTimerRef.current = null;
+        save();
+      }, TITLE_SAVE_DEBOUNCE_MS);
+    },
+    [onUpdateNote, onFlushNote]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (titleSaveTimerRef.current) clearTimeout(titleSaveTimerRef.current);
+    };
+  }, []);
 
   const adjustTitleHeight = useCallback(() => {
     const el = titleInputRef.current;
@@ -1013,15 +1057,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       e.preventDefault();
       titleDirtyRef.current = false;
       skipTitleBlurSaveRef.current = true;
-      const trimmed = titleDraft.trim();
-      titleSnapshotRef.current = trimmed;
-      if (trimmed !== latestNoteRef.current.title) {
-        onUpdateNote({ ...latestNoteRef.current, title: trimmed, updated_at: new Date().toISOString() });
-        onFlushNote?.();
-      }
+      commitTitleDraft(titleDraft, true);
       titleInputRef.current?.blur();
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      if (titleSaveTimerRef.current) {
+        clearTimeout(titleSaveTimerRef.current);
+        titleSaveTimerRef.current = null;
+      }
       titleDirtyRef.current = false;
       skipTitleBlurSaveRef.current = true;
       setTitleDraft(titleSnapshotRef.current);
@@ -2172,24 +2215,15 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             onChange={(e) => {
               titleDirtyRef.current = true;
               setTitleDraft(e.target.value);
+              commitTitleDraft(e.target.value, false);
             }}
             onBlur={() => {
-              titleDirtyRef.current = false;
               if (skipTitleBlurSaveRef.current) {
                 skipTitleBlurSaveRef.current = false;
                 return;
               }
-              const trimmed = titleDraft.trim();
-              titleSnapshotRef.current = trimmed;
-              if (trimmed !== latestNoteRef.current.title) {
-                onUpdateNote({
-                  ...latestNoteRef.current,
-                  title: trimmed,
-                  updated_at: new Date().toISOString(),
-                });
-                // デバウンス中に閉じられても失われないよう即時 flush する。
-                onFlushNote?.();
-              }
+              titleDirtyRef.current = false;
+              commitTitleDraft(titleDraft, true);
             }}
             onKeyDown={handleTitleKeyDown}
           />

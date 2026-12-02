@@ -24,9 +24,9 @@ Notelet は、録音・文字起こし・AI による要約とノート整理を
 - **文字起こし**: Whisper.cpp、sherpa-onnx を使う Parakeet / Qwen3-ASR のローカルモデルに対応。実行エンジンとモデルは設定画面から導入できます。クラウド音声認識は OpenAI、Google Cloud Speech-to-Text、Google AI Studio、Groq、Deepgram、StepFun に対応し、明示的に有効化して API を設定した場合に利用できます。対応サービスでは録音中の逐次文字起こしも行います。
 - **ノートと AI**: 文字起こし、手入力メモ、要約、決定事項、アクション項目を編集・整理できます。AI 要約プリセット、ノートに関するチャット、引用元へ移動できる回答、音声の再生にも対応します。
 - **LLM 接続先**: OpenAI、Anthropic、Google Gemini、OpenAI 互換 API（OpenRouter など）、Ollama。Ollama はローカルの LLM サーバーを利用します。
-- **インポートとエクスポート**: Granola の CSV / JSON / Markdown / ZIP、Notion からの読み取り専用インポート、Obsidian 形式の Markdown ZIP 出力、JSON バックアップの作成・復元に対応します。
+- **インポートとエクスポート**: Granola の CSV / JSON / Markdown / ZIP、Obsidian 形式の Markdown ZIP 出力、JSON バックアップの作成・復元に対応します。
 - **連携**: 任意の ICS カレンダー、GitHub Issues / Linear / Jira へのアクション項目の起票、Slack Incoming Webhook と汎用 Webhook を利用できます。
-- **端末間同期**: Cloudflare D1 を同期先として設定できます。Cloudflare のアカウント、データベース、API トークンは利用者が用意します。同期を設定しない場合はローカルで利用できます。
+- **端末間同期**: Cloudflare D1 または Notelet-Server（Tailscale / 自前ホスト）を同期先に設定できます。同期を設定しない場合はローカルで利用できます。
 
 ## 対応環境と配布形式
 
@@ -44,7 +44,7 @@ Notelet は、録音・文字起こし・AI による要約とノート整理を
 1. お使いの環境に合うビルドを Releases からダウンロードしてインストールします。
 2. **設定 → 音声認識**で認識言語、ASR エンジン、モデルを選びます。ローカル ASR では、必要な実行エンジンとモデルを同画面から導入してください。Android ではクラウド ASR を設定します。
 3. AI 要約やチャットを使う場合は、**設定 → AI** でプロバイダー、モデル、必要な API キーを設定します。Ollama を選ぶ場合は、別途 Ollama サーバーを起動してください。
-4. 端末間同期が必要な場合は **設定 → 同期** で Cloudflare D1 を選び、Account ID、Database ID、API Token を登録して接続を確認します。
+4. 端末間同期が必要な場合は **設定 → 同期** で Cloudflare D1 または Notelet-Server を選び、必要な項目を登録して接続を確認します。
 
 ## データとプライバシー
 
@@ -55,7 +55,7 @@ Notelet は、録音・文字起こし・AI による要約とノート整理を
 
 ## MCP サーバーについて
 
-`mcp-server/index.mjs` は Node.js 18 以降で動作する読み取り専用 MCP サーバーです。現行アプリのデータベース `notelet.db` を直接読み取るものではなく、`notelet_data.json` 形式のデータを参照します。利用する場合は `NOTELET_DATA_PATH` で互換性のある JSON ファイルを指定してください。設定画面に表示される MCP 設定だけでは、SQLite のノートを直接参照できません。
+`mcp-server/index.mjs` は Node.js 24（推奨）または 22 以降で動作する読み取り専用 MCP サーバーです。アプリデータ内の `notelet.db` を優先して読み取り、無い場合は従来の `notelet_data.json` にフォールバックします。`NOTELET_DB_PATH` または `NOTELET_DATA_PATH` でパスを上書きできます。
 
 ## 開発
 
@@ -98,5 +98,5 @@ npx tauri android build --apk --target aarch64 --target armv7
 
 - Android ではローカル音声認識エンジンを利用できません。システム音声キャプチャは Android 10 以降が対象で、OS の権限が必要です。
 - macOS のシステム音声録音には、BlackHole などの仮想オーディオデバイスと適切な入出力設定が必要になる場合があります。
-- MCP サーバーは現行 SQLite データベースを直接参照しません。JSON データを指定した場合に限り利用できます。
+- MCP サーバーが SQLite を読むには Node.js 22 以降（`node:sqlite`）が必要です。それ未満の Node では JSON エクスポート（`NOTELET_DATA_PATH`）を使ってください。
 - Notelet が提供するサーバー側の SSO、SCIM、集中管理機能はありません。

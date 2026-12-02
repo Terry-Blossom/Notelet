@@ -219,6 +219,8 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
     let id = note.id.clone();
     let encrypt = data.settings.encrypt_retained_audio;
 
+    let existing_ix = data.notes.iter().position(|n| n.id == id);
+
     if let Some(ref p) = note.audio_path.clone() {
         let path_obj = std::path::Path::new(p);
         if p.contains("temp_recordings") && path_obj.exists() {
@@ -230,7 +232,8 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
                 note.audio_encrypted = encrypted;
             }
         }
-    } else if let Some(existing) = data.notes.iter().find(|n| n.id == id) {
+    } else if let Some(ix) = existing_ix {
+        let existing = &data.notes[ix];
         if existing.audio_path.is_some() {
             note.audio_path = existing.audio_path.clone();
             note.audio_encrypted = existing.audio_encrypted;
@@ -244,7 +247,8 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
     }
 
     let settings_for_sync = data.settings.clone();
-    if let Some(existing) = data.notes.iter().find(|n| n.id == id) {
+    if let Some(ix) = existing_ix {
+        let existing = &data.notes[ix];
         if note.segments.is_empty() && !existing.segments.is_empty() {
             note.segments = existing.segments.clone();
         } else if existing.segments.len() > note.segments.len()
@@ -3563,6 +3567,7 @@ mod tests {
                 "active_asr_model_id",
                 "active_asr_provider",
                 "asr_custom_model",
+                "asr_custom_endpoint",
                 "language",
                 "ui_language",
                 "allow_cloud_asr",
