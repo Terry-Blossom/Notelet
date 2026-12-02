@@ -36,6 +36,15 @@ pub struct RemoteNote {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RemoteChatRecord {
+    pub id: String,
+    pub kind: String, // "history" | "popup"
+    pub updated_at: String,
+    pub deleted: bool,
+    pub payload: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PresenceInfo {
     pub note_id: String,
@@ -54,6 +63,12 @@ pub trait SyncProvider: Send + Sync {
         cursor: Option<String>,
     ) -> BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>>;
     fn fetch_note<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<RemoteNote>, String>>;
+    fn push_chats<'a>(&'a self, _chats: &'a [RemoteChatRecord]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn pull_chats(&self) -> BoxFuture<'_, Result<Vec<RemoteChatRecord>, String>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
     fn upsert_presence(&self, presence: PresenceInfo) -> BoxFuture<'_, Result<(), String>>;
     fn clear_presence<'a>(
         &'a self,

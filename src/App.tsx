@@ -624,7 +624,28 @@ export function mergeSyncedSnapshot(
     }
   }
 
-  return changed ? { ...prev, notes, folders, popup_chat_sessions: popupChatSessions } : prev;
+  let chatHistory = prev.chat_history || [];
+  const incomingHistory = incoming.chat_history || [];
+  if (incomingHistory.length > 0) {
+    const historyMap = new Map(chatHistory.map((h) => [h.id, h]));
+    let historyChanged = false;
+    for (const item of incomingHistory) {
+      if (!historyMap.has(item.id)) {
+        historyMap.set(item.id, item);
+        historyChanged = true;
+      }
+    }
+    if (historyChanged) {
+      chatHistory = Array.from(historyMap.values())
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+        .slice(0, 200);
+      changed = true;
+    }
+  }
+
+  return changed
+    ? { ...prev, notes, folders, popup_chat_sessions: popupChatSessions, chat_history: chatHistory }
+    : prev;
 }
 
 export { sanitizeUserErrorText };
@@ -2208,6 +2229,39 @@ const MainApp: React.FC = () => {
               )}
             </div>
 
+            {(() => {
+              const syncEnabled = Boolean(
+                snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
+              );
+              const onSyncClick = syncEnabled ? () => void triggerSyncNow() : undefined;
+              if ((view === 'notes' || view === 'editor') && activeNote) {
+                return (
+                  <SyncBadge
+                    sync={activeNote.sync}
+                    storageMode={activeNote.storage_mode}
+                    onClick={onSyncClick}
+                    disabled={syncingNow}
+                  />
+                );
+              }
+              if (
+                syncEnabled &&
+                snapshot.notes.some(
+                  (n) => n.sync?.status === 'pending' || n.sync?.status === 'failed'
+                )
+              ) {
+                return (
+                  <SyncBadge
+                    sync={{ status: 'pending', last_synced_at: null, error: null }}
+                    storageMode={snapshot.settings.cloud_only_mode ? 'cloud_only' : 'local'}
+                    onClick={onSyncClick}
+                    disabled={syncingNow}
+                  />
+                );
+              }
+              return null;
+            })()}
+
             <button
               type="button"
               className="topbar-search"
@@ -2223,33 +2277,7 @@ const MainApp: React.FC = () => {
 
             <div id="topbar-share-slot" className="topbar-share-slot" />
 
-            {(view === 'notes' || view === 'editor') && activeNote && (
-              <SyncBadge sync={activeNote.sync} storageMode={activeNote.storage_mode} />
-            )}
-
             <div className="topbar-right">
-              {(() => {
-                const syncEnabled = Boolean(
-                  snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
-                );
-                const pendingSyncCount = syncEnabled
-                  ? snapshot.notes.filter(
-                      (n) => n.sync?.status === 'pending' || n.sync?.status === 'failed'
-                    ).length
-                  : 0;
-                if (pendingSyncCount === 0) return null;
-                return (
-                  <button
-                    type="button"
-                    className="status-chip warn topbar-sync-btn"
-                    disabled={syncingNow}
-                    title={t('未同期・再試行待ちのノートを今すぐ同期')}
-                    onClick={() => void triggerSyncNow()}
-                  >
-                    {t('同期待ち {0}件', [pendingSyncCount])}
-                  </button>
-                );
-              })()}
               {!mobile && (
                 <button
                   type="button"

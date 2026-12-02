@@ -298,7 +298,8 @@ describe('App & Views', () => {
     expect(screen.getByText('45日前の会議')).toBeInTheDocument();
     expect(screen.getByLabelText('同期済み')).toBeInTheDocument();
     expect(screen.getByLabelText('ローカル保存')).toBeInTheDocument();
-    expect(screen.getByText('同期待ち')).toBeInTheDocument();
+    expect(screen.getByLabelText('同期待ち')).toBeInTheDocument();
+    expect(screen.queryByText('同期待ち')).not.toBeInTheDocument();
   });
 
   it('keeps parent folder (Space) and child file (Note) separate when browsing another Space during recording', () => {

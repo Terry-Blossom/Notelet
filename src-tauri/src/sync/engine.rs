@@ -1,8 +1,10 @@
 use super::{
     build, is_provider_configured, load_provider_secrets, normalize_provider_id, parse_rfc3339_millis,
-    utc_now_rfc3339, PresenceInfo, RemoteNote, SyncProvider,
+    utc_now_rfc3339, PresenceInfo, RemoteChatRecord, RemoteNote, SyncProvider,
 };
-use crate::models::{AppDataSnapshot, AppSettings, Note, PopupChatSession, RemoteRecordingInfo};
+use crate::models::{
+    AppDataSnapshot, AppSettings, ChatHistoryItem, Note, PopupChatSession, RemoteRecordingInfo,
+};
 use crate::storage;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -448,12 +450,13 @@ pub async fn run_sync_cycle(
     device_id: &str,
     _device_name: &str,
 ) -> Result<SyncCycleResult, String> {
-    let (settings, folders, popup_chat_sessions, deleted_notes, notes_snapshot) = {
+    let (settings, folders, popup_chat_sessions, chat_history, deleted_notes, notes_snapshot) = {
         let guard = data.lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.settings.clone(),
             guard.folders.clone(),
             guard.popup_chat_sessions.clone(),
+            guard.chat_history.clone(),
             guard.deleted_notes.clone(),
             guard.notes.clone(),
         )
@@ -503,7 +506,9 @@ pub async fn run_sync_cycle(
 
     for note in &notes_snapshot {
         let status = note.sync.status.as_str();
-        let due = status == "pending" || (status == "failed" && sync_retry_is_due(note));
+        let due = status == "local"
+            || status == "pending"
+            || (status == "failed" && sync_retry_is_due(note));
         if !due {
             continue;
         }
@@ -533,13 +538,46 @@ pub async fn run_sync_cycle(
         return Err(e);
     }
 
-    let cursor = storage::kv_get("sync_cursor")?.filter(|s| !s.trim().is_empty());
+    // ローカルに同期済みノートが 0 件の場合はカーソルを使わず全件取得する（他デバイス初回接続時の取りこぼし防止）。
+    let has_synced_local = notes_snapshot.iter().any(|n| n.sync.status == "synced");
+    let cursor = if has_synced_local {
+        storage::kv_get("sync_cursor")?.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
     let (pulled, new_cursor) = provider
         .pull_notes_since(cursor)
         .await
         .inspect_err(|e| {
             let _ = storage::kv_set("last_sync_error", e);
         })?;
+
+    // チャット履歴（ChatView）およびポップアップチャットセッション（全スコープ）の双方向同期
+    let mut chat_push_batch: Vec<RemoteChatRecord> = Vec::new();
+    for item in &chat_history {
+        if let Ok(payload) = serde_json::to_value(item) {
+            chat_push_batch.push(RemoteChatRecord {
+                id: format!("history:{}", item.id),
+                kind: "history".to_string(),
+                updated_at: item.timestamp.clone(),
+                deleted: false,
+                payload,
+            });
+        }
+    }
+    for session in &popup_chat_sessions {
+        if let Ok(payload) = serde_json::to_value(session) {
+            chat_push_batch.push(RemoteChatRecord {
+                id: format!("popup:{}", session.id),
+                kind: "popup".to_string(),
+                updated_at: session.updated_at.clone(),
+                deleted: false,
+                payload,
+            });
+        }
+    }
+    let _ = provider.push_chats(&chat_push_batch).await;
+    let pulled_chats = provider.pull_chats().await.unwrap_or_default();
 
     let presences = provider.list_presence().await.ok();
 
@@ -551,13 +589,15 @@ pub async fn run_sync_cycle(
         let now_synced = utc_now_rfc3339();
 
         for note in &mut guard.notes {
-            if (note.sync.status == "pending" || note.sync.status == "failed")
+            if (note.sync.status == "local"
+                || note.sync.status == "pending"
+                || note.sync.status == "failed")
                 && push_batch.iter().any(|r| r.id == note.id && !r.deleted)
             {
-                    note.sync.status = "synced".to_string();
-                    note.sync.error = None;
-                    note.sync.last_synced_at = Some(now_synced.clone());
-                    clear_sync_retry(note);
+                note.sync.status = "synced".to_string();
+                note.sync.error = None;
+                note.sync.last_synced_at = Some(now_synced.clone());
+                clear_sync_retry(note);
                 if settings.cloud_only_mode && sync_configured(&settings) {
                     strip_cloud_only_local_body(note);
                 }
@@ -622,7 +662,7 @@ pub async fn run_sync_cycle(
                     },
                     pinned: false,
                     summary_history: Vec::new(),
-        transcribe_pending: false,
+                    transcribe_pending: false,
                     remote_recording: None,
                     imported_notion_page_id: None,
                 };
@@ -642,6 +682,62 @@ pub async fn run_sync_cycle(
 
         for (note_id, chats) in merged_chats {
             merge_note_chat_sessions(&mut guard.popup_chat_sessions, &note_id, chats);
+        }
+
+        // notelet_chats テーブルから取得したチャット履歴・全ポップアップチャットをマージ
+        if !pulled_chats.is_empty() {
+            let mut history_by_id: HashMap<String, ChatHistoryItem> = guard
+                .chat_history
+                .iter()
+                .cloned()
+                .map(|h| (h.id.clone(), h))
+                .collect();
+            let mut popup_by_id: HashMap<String, PopupChatSession> = guard
+                .popup_chat_sessions
+                .iter()
+                .cloned()
+                .map(|s| (s.id.clone(), s))
+                .collect();
+
+            for rec in pulled_chats {
+                if rec.deleted {
+                    if rec.kind == "history" {
+                        let raw_id = rec.id.strip_prefix("history:").unwrap_or(&rec.id);
+                        history_by_id.remove(raw_id);
+                    } else if rec.kind == "popup" {
+                        let raw_id = rec.id.strip_prefix("popup:").unwrap_or(&rec.id);
+                        popup_by_id.remove(raw_id);
+                    }
+                    continue;
+                }
+                if rec.kind == "history" {
+                    if let Ok(item) = serde_json::from_value::<ChatHistoryItem>(rec.payload) {
+                        history_by_id.entry(item.id.clone()).or_insert(item);
+                    }
+                } else if rec.kind == "popup" {
+                    if let Ok(session) = serde_json::from_value::<PopupChatSession>(rec.payload) {
+                        match popup_by_id.get(&session.id) {
+                            Some(cur)
+                                if cur.messages.len() > session.messages.len()
+                                    || (cur.messages.len() == session.messages.len()
+                                        && cur.updated_at >= session.updated_at) => {}
+                            _ => {
+                                popup_by_id.insert(session.id.clone(), session);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut next_history: Vec<ChatHistoryItem> = history_by_id.into_values().collect();
+            next_history.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            next_history.truncate(200);
+            guard.chat_history = next_history;
+
+            let mut next_popups: Vec<PopupChatSession> = popup_by_id.into_values().collect();
+            next_popups.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            next_popups.truncate(100);
+            guard.popup_chat_sessions = next_popups;
         }
 
         if let Some(presences) = presences {

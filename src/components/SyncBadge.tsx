@@ -6,9 +6,11 @@ import { t } from '../i18n';
 interface SyncBadgeProps {
   sync?: SyncState | null;
   storageMode?: Note['storage_mode'];
+  onClick?: () => void;
+  disabled?: boolean;
 }
 
-export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode }) => {
+export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode, onClick, disabled }) => {
   const status = sync?.status ?? 'local';
   const isCloudOnly = storageMode === 'cloud_only';
 
@@ -19,6 +21,7 @@ export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode }) => {
       <span
         title={title}
         aria-label={label}
+        onClick={onClick}
         style={{
           display: 'inline-flex',
           alignItems: 'center',
@@ -27,6 +30,7 @@ export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode }) => {
           fontWeight: 600,
           color: 'var(--danger)',
           flexShrink: 0,
+          cursor: onClick ? 'pointer' : undefined,
         }}
       >
         <CloudOff size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -37,6 +41,32 @@ export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode }) => {
 
   if (status === 'pending') {
     const label = t('同期待ち');
+    if (onClick) {
+      return (
+        <button
+          type="button"
+          title={t('未同期・再試行待ちのノートを今すぐ同期')}
+          aria-label={label}
+          disabled={disabled}
+          onClick={onClick}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: '24px',
+            height: '24px',
+            padding: 0,
+            border: 'none',
+            background: 'transparent',
+            color: 'var(--text-secondary)',
+            cursor: 'pointer',
+            flexShrink: 0,
+          }}
+        >
+          <Loader2 size={15} strokeWidth={1.75} className="spin" aria-hidden="true" />
+        </button>
+      );
+    }
     return (
       <span
         title={label}
@@ -44,15 +74,14 @@ export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode }) => {
         style={{
           display: 'inline-flex',
           alignItems: 'center',
-          gap: '4px',
-          fontSize: '12px',
-          fontWeight: 600,
+          justifyContent: 'center',
+          width: '24px',
+          height: '24px',
           color: 'var(--text-secondary)',
           flexShrink: 0,
         }}
       >
-        <Loader2 size={14} strokeWidth={1.75} className="spin" aria-hidden="true" />
-        <span>{label}</span>
+        <Loader2 size={15} strokeWidth={1.75} className="spin" aria-hidden="true" />
       </span>
     );
   }
@@ -62,18 +91,19 @@ export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode }) => {
     const title = status === 'synced' ? t('クラウドのみ（同期済み）') : label;
     return (
       <span
-        className="status-chip"
         title={title}
         aria-label={label}
         style={{
           display: 'inline-flex',
           alignItems: 'center',
-          gap: '4px',
+          justifyContent: 'center',
+          width: '24px',
+          height: '24px',
+          color: 'var(--text-primary)',
           flexShrink: 0,
         }}
       >
-        <Cloud size={13} strokeWidth={1.75} aria-hidden="true" />
-        <span>{label}</span>
+        <Cloud size={15} strokeWidth={1.75} aria-hidden="true" />
       </span>
     );
   }

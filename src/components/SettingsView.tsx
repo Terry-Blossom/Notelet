@@ -1043,7 +1043,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className="input"
                       value={settings.asr_custom_model ?? ''}
                       onChange={(e) => update({ asr_custom_model: e.target.value })}
-                      placeholder={t('空欄時は選択モデルの既定IDを使用（例: gpt-transcribe / nova-3 / gemini-3.8-flash / stt-async-v4）')}
+                      placeholder={t('空欄時は選択モデルの既定IDを使用（例: gpt-transcribe / nova-3 / gemini-3.8-flash / stt-async-v6）')}
                     />
                     <span className="text-muted" style={{ fontSize: '11.5px' }}>
                       {t('新しいモデルがリリースされた場合、ここに直接モデルIDを入力して切り替えることができます。')}

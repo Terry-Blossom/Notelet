@@ -164,7 +164,8 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
         storageMode="local"
       />
     );
-    expect(screen.getByText('同期待ち')).toBeInTheDocument();
+    expect(screen.getByLabelText('同期待ち')).toBeInTheDocument();
+    expect(screen.queryByText('同期待ち')).not.toBeInTheDocument();
 
     rerender(
       <SyncBadge
@@ -180,7 +181,8 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
         storageMode="cloud_only"
       />
     );
-    expect(screen.getByText('クラウドのみ')).toBeInTheDocument();
+    expect(screen.getByLabelText('クラウドのみ')).toBeInTheDocument();
+    expect(screen.queryByText('クラウドのみ')).not.toBeInTheDocument();
 
     rerender(
       <SyncBadge
@@ -198,7 +200,8 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
         storageMode="cloud_only"
       />
     );
-    expect(screen.getByText('Cloud only')).toBeInTheDocument();
+    expect(screen.getByLabelText('Cloud only')).toBeInTheDocument();
+    expect(screen.queryByText('Cloud only')).not.toBeInTheDocument();
   });
 
   it('loads cloud_only note body via fetch_cloud_note_content and removes Notion save UI from NoteEditorView', async () => {
@@ -322,14 +325,20 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
 
     render(<App />);
 
-    const pendingBtn = await screen.findByRole('button', { name: '同期待ち 1件' });
+    const pendingBtn = await screen.findByRole('button', { name: '同期待ち' });
+    expect(pendingBtn.textContent).toBe('');
+    expect(screen.queryByText(/^同期待ち( \d+件)?$/)).not.toBeInTheDocument();
+    const searchBtn = screen.getByRole('button', { name: 'ノートや会話を検索' });
+    expect(
+      Boolean(pendingBtn.compareDocumentPosition(searchBtn) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ).toBe(true);
     fireEvent.click(pendingBtn);
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('sync_now');
     });
     await waitFor(() => {
-      expect(screen.queryByRole('button', { name: '同期待ち 1件' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '同期待ち' })).not.toBeInTheDocument();
     });
 
     // Emit sync-status event with a newly pulled note

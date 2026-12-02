@@ -694,7 +694,7 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
         },
         AsrModelInfo {
             id: "soniox-stt-async-v4".to_string(),
-            name: "Soniox Async v4 (クラウド・多言語・話者分離)".to_string(),
+            name: "Soniox Async v6 (クラウド・多言語・話者分離)".to_string(),
             provider: AsrProviderKind::CloudSoniox,
             is_local: false,
             languages: vec![
@@ -2525,14 +2525,7 @@ pub async fn transcribe_wav_with_progress(
                 );
             }
 
-            let soniox_model = {
-                let custom = settings.asr_custom_model.trim();
-                if !custom.is_empty() {
-                    custom
-                } else {
-                    "stt-async-v4"
-                }
-            };
+            let soniox_model = normalize_soniox_async_model(&settings.asr_custom_model);
             let mut create_body = serde_json::json!({
                 "model": soniox_model,
                 "file_id": file_id,
@@ -3877,4 +3870,26 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn soniox_normalizes_realtime_model_to_async() {
+        assert_eq!(normalize_soniox_async_model(""), "stt-async-v6");
+        assert_eq!(normalize_soniox_async_model("  "), "stt-async-v6");
+        assert_eq!(normalize_soniox_async_model("stt-rt-v6"), "stt-async-v6");
+        assert_eq!(normalize_soniox_async_model("stt-rt-v4"), "stt-async-v4");
+        assert_eq!(normalize_soniox_async_model("stt-async-v6"), "stt-async-v6");
+    }
+}
+
+/// Soniox のファイル文字起こしは Async API (`/v1/transcriptions`) を使用するため、
+/// リアルタイム用モデル（`stt-rt-*`）が指定された場合は対応する `stt-async-*` へ自動正規化する。
+fn normalize_soniox_async_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "stt-async-v6".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("stt-rt-") {
+        return format!("stt-async-{rest}");
+    }
+    trimmed.to_string()
 }

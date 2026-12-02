@@ -1,6 +1,6 @@
 use super::{
     normalize_utc_timestamp, redact_secret, BoxFuture, PresenceInfo, ProviderField, ProviderInfo,
-    RemoteNote, SyncProvider,
+    RemoteChatRecord, RemoteNote, SyncProvider,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -221,6 +221,29 @@ fn row_to_remote_note(row: &Value) -> Option<RemoteNote> {
     })
 }
 
+fn row_to_remote_chat(row: &Value) -> Option<RemoteChatRecord> {
+    let id = row.get("id")?.as_str()?.to_string();
+    let kind = row.get("kind")?.as_str()?.to_string();
+    let updated_at = row.get("updated_at")?.as_str()?.to_string();
+    let deleted = match row.get("deleted") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    };
+    let payload = match row.get("payload") {
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+        Some(other) => other.clone(),
+        None => json!({}),
+    };
+    Some(RemoteChatRecord {
+        id,
+        kind,
+        updated_at,
+        deleted,
+        payload,
+    })
+}
+
 fn row_to_presence(row: &Value) -> Option<PresenceInfo> {
     Some(PresenceInfo {
         note_id: row.get("note_id")?.as_str()?.to_string(),
@@ -275,6 +298,8 @@ impl SyncProvider for D1Provider {
             let statements = [
                 "CREATE TABLE IF NOT EXISTS notelet_notes (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, device_id TEXT, payload TEXT NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS idx_notelet_notes_updated_at ON notelet_notes (updated_at)",
+                "CREATE TABLE IF NOT EXISTS notelet_chats (id TEXT PRIMARY KEY, kind TEXT NOT NULL, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS idx_notelet_chats_updated_at ON notelet_chats (updated_at)",
                 "CREATE TABLE IF NOT EXISTS notelet_presence (note_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, device_name TEXT, heartbeat_at TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS notelet_meta (key TEXT PRIMARY KEY, value TEXT)",
             ];
@@ -335,53 +360,73 @@ impl SyncProvider for D1Provider {
         cursor: Option<String>,
     ) -> BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
         Box::pin(async move {
-            let resp = match cursor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-                Some(raw_cursor) => {
-                    if let Some((ts, last_id)) = raw_cursor.split_once('|') {
-                        let norm_ts = normalize_utc_timestamp(ts);
+            const PAGE_SIZE: usize = 20;
+            const MAX_PAGES: usize = 500;
+            let mut all_notes: Vec<RemoteNote> = Vec::new();
+            let mut current_cursor = cursor
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+
+            for _ in 0..MAX_PAGES {
+                let resp = match current_cursor.as_deref() {
+                    Some(raw_cursor) => {
+                        if let Some((ts, last_id)) = raw_cursor.split_once('|') {
+                            let norm_ts = normalize_utc_timestamp(ts);
+                            self.transport
+                                .query(
+                                    "SELECT id, updated_at, deleted, device_id, payload \
+                                     FROM notelet_notes \
+                                     WHERE (updated_at > ?1) OR (updated_at = ?1 AND id > ?2) \
+                                     ORDER BY updated_at ASC, id ASC \
+                                     LIMIT ?3",
+                                    vec![json!(norm_ts), json!(last_id), json!(PAGE_SIZE as i64)],
+                                )
+                                .await?
+                        } else {
+                            let norm_ts = normalize_utc_timestamp(raw_cursor);
+                            self.transport
+                                .query(
+                                    "SELECT id, updated_at, deleted, device_id, payload \
+                                     FROM notelet_notes \
+                                     WHERE updated_at > ?1 \
+                                     ORDER BY updated_at ASC, id ASC \
+                                     LIMIT ?2",
+                                    vec![json!(norm_ts), json!(PAGE_SIZE as i64)],
+                                )
+                                .await?
+                        }
+                    }
+                    None => {
                         self.transport
                             .query(
                                 "SELECT id, updated_at, deleted, device_id, payload \
                                  FROM notelet_notes \
-                                 WHERE (updated_at > ?1) OR (updated_at = ?1 AND id > ?2) \
-                                 ORDER BY updated_at ASC, id ASC",
-                                vec![json!(norm_ts), json!(last_id)],
-                            )
-                            .await?
-                    } else {
-                        let norm_ts = normalize_utc_timestamp(raw_cursor);
-                        self.transport
-                            .query(
-                                "SELECT id, updated_at, deleted, device_id, payload \
-                                 FROM notelet_notes \
-                                 WHERE updated_at > ?1 \
-                                 ORDER BY updated_at ASC, id ASC",
-                                vec![json!(norm_ts)],
+                                 ORDER BY updated_at ASC, id ASC \
+                                 LIMIT ?1",
+                                vec![json!(PAGE_SIZE as i64)],
                             )
                             .await?
                     }
-                }
-                None => {
-                    self.transport
-                        .query(
-                            "SELECT id, updated_at, deleted, device_id, payload \
-                             FROM notelet_notes \
-                             ORDER BY updated_at ASC, id ASC",
-                            Vec::new(),
-                        )
-                        .await?
-                }
-            };
+                };
 
-            let notes: Vec<RemoteNote> = extract_rows(&resp)
-                .iter()
-                .filter_map(row_to_remote_note)
-                .collect();
-            let new_cursor = notes
-                .last()
-                .map(|last| format!("{}|{}", last.updated_at, last.id))
-                .or(cursor);
-            Ok((notes, new_cursor))
+                let batch: Vec<RemoteNote> = extract_rows(&resp)
+                    .iter()
+                    .filter_map(row_to_remote_note)
+                    .collect();
+                let batch_len = batch.len();
+                if let Some(last) = batch.last() {
+                    current_cursor = Some(format!("{}|{}", last.updated_at, last.id));
+                }
+                all_notes.extend(batch);
+                if batch_len < PAGE_SIZE {
+                    break;
+                }
+            }
+
+            let new_cursor = current_cursor.or(cursor);
+            Ok((all_notes, new_cursor))
         })
     }
 
@@ -398,6 +443,91 @@ impl SyncProvider for D1Provider {
                 .await?;
             let row = extract_rows(&resp).into_iter().next();
             Ok(row.as_ref().and_then(row_to_remote_note))
+        })
+    }
+
+    fn push_chats<'a>(&'a self, chats: &'a [RemoteChatRecord]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if chats.is_empty() {
+                return Ok(());
+            }
+            let sql = "INSERT INTO notelet_chats (id, kind, updated_at, deleted, payload) \
+                       VALUES (?1, ?2, ?3, ?4, ?5) \
+                       ON CONFLICT(id) DO UPDATE SET \
+                           kind = excluded.kind, \
+                           updated_at = excluded.updated_at, \
+                           deleted = excluded.deleted, \
+                           payload = excluded.payload \
+                       WHERE excluded.updated_at >= notelet_chats.updated_at";
+            for chat in chats {
+                let updated_at = normalize_utc_timestamp(&chat.updated_at);
+                let deleted_int: i64 = if chat.deleted { 1 } else { 0 };
+                let payload_str = serde_json::to_string(&chat.payload)
+                    .map_err(|e| format!("チャット同期ペイロードのシリアライズに失敗: {e}"))?;
+                self.transport
+                    .query(
+                        sql,
+                        vec![
+                            json!(chat.id),
+                            json!(chat.kind),
+                            json!(updated_at),
+                            json!(deleted_int),
+                            json!(payload_str),
+                        ],
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn pull_chats(&self) -> BoxFuture<'_, Result<Vec<RemoteChatRecord>, String>> {
+        Box::pin(async move {
+            const PAGE_SIZE: usize = 50;
+            const MAX_PAGES: usize = 200;
+            let mut all_chats: Vec<RemoteChatRecord> = Vec::new();
+            let mut cursor: Option<(String, String)> = None;
+
+            for _ in 0..MAX_PAGES {
+                let resp = match cursor.as_ref() {
+                    Some((ts, last_id)) => {
+                        self.transport
+                            .query(
+                                "SELECT id, kind, updated_at, deleted, payload \
+                                 FROM notelet_chats \
+                                 WHERE (updated_at > ?1) OR (updated_at = ?1 AND id > ?2) \
+                                 ORDER BY updated_at ASC, id ASC \
+                                 LIMIT ?3",
+                                vec![json!(ts), json!(last_id), json!(PAGE_SIZE as i64)],
+                            )
+                            .await?
+                    }
+                    None => {
+                        self.transport
+                            .query(
+                                "SELECT id, kind, updated_at, deleted, payload \
+                                 FROM notelet_chats \
+                                 ORDER BY updated_at ASC, id ASC \
+                                 LIMIT ?1",
+                                vec![json!(PAGE_SIZE as i64)],
+                            )
+                            .await?
+                    }
+                };
+                let batch: Vec<RemoteChatRecord> = extract_rows(&resp)
+                    .iter()
+                    .filter_map(row_to_remote_chat)
+                    .collect();
+                let batch_len = batch.len();
+                if let Some(last) = batch.last() {
+                    cursor = Some((last.updated_at.clone(), last.id.clone()));
+                }
+                all_chats.extend(batch);
+                if batch_len < PAGE_SIZE {
+                    break;
+                }
+            }
+            Ok(all_chats)
         })
     }
 
@@ -778,5 +908,47 @@ mod tests {
         let err = provider.test_connection().await.unwrap_err();
         assert!(!err.contains("cf_secret_tok_999"), "token leaked in error: {err}");
         assert!(err.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn d1_paginates_62_notes_and_syncs_chats() {
+        let transport = Arc::new(mock::SqliteMockD1Transport::new());
+        let provider = D1Provider::with_transport(transport);
+        provider.ensure_schema().await.unwrap();
+
+        let notes: Vec<RemoteNote> = (0..62)
+            .map(|i| RemoteNote {
+                id: format!("note-{i:03}"),
+                updated_at: format!("2026-12-01T00:{:02}:00Z", i % 60),
+                deleted: false,
+                device_id: "dev-a".to_string(),
+                payload: json!({ "title": format!("Note {i}") }),
+            })
+            .collect();
+        provider.push_notes(&notes).await.unwrap();
+
+        let (pulled, cursor) = provider.pull_notes_since(None).await.unwrap();
+        assert_eq!(pulled.len(), 62);
+        assert!(cursor.is_some());
+
+        let chats = vec![
+            RemoteChatRecord {
+                id: "history:h1".to_string(),
+                kind: "history".to_string(),
+                updated_at: "2026-12-01T10:00:00Z".to_string(),
+                deleted: false,
+                payload: json!({ "id": "h1", "question": "Q1", "answer": "A1" }),
+            },
+            RemoteChatRecord {
+                id: "popup:p1".to_string(),
+                kind: "popup".to_string(),
+                updated_at: "2026-12-01T10:01:00Z".to_string(),
+                deleted: false,
+                payload: json!({ "id": "p1", "scopeKey": "all", "messages": [] }),
+            },
+        ];
+        provider.push_chats(&chats).await.unwrap();
+        let pulled_chats = provider.pull_chats().await.unwrap();
+        assert_eq!(pulled_chats.len(), 2);
     }
 }

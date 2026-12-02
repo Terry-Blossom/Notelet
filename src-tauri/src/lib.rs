@@ -477,13 +477,20 @@ fn apply_popup_chat_sessions_update(
 
 #[tauri::command]
 fn save_popup_chat_sessions(
+    app: tauri::AppHandle,
     state: State<AppState>,
     sessions: Vec<models::PopupChatSession>,
 ) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
     apply_popup_chat_sessions_update(&mut data, sessions);
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let should_sync = sync_configured(&data.settings);
+    let snap = data.clone();
+    drop(data);
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1988,6 +1995,11 @@ async fn chat_notes_cmd(
         data.chat_history.truncate(200);
     }
     let _ = storage::save_snapshot(&data);
+    let should_sync = sync_configured(&data.settings);
+    drop(data);
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
     Ok(ans)
 }
 
@@ -2114,6 +2126,8 @@ fn sync_set_config(
         }
     }
     storage::save_snapshot(&data)?;
+    // 接続先やプロバイダ変更時に古いカーソルが残っていると過去ノートを取りこぼすためリセットする。
+    let _ = storage::kv_delete("sync_cursor");
     Ok(())
 }
 
@@ -3391,6 +3405,7 @@ mod tests {
                 "plan_tier",
                 "active_asr_model_id",
                 "active_asr_provider",
+                "asr_custom_model",
                 "language",
                 "ui_language",
                 "allow_cloud_asr",
