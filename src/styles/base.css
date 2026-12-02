@@ -55,11 +55,59 @@ button {
   cursor: pointer;
   border: none;
   background: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 button:disabled {
   cursor: not-allowed;
   opacity: 0.48;
+}
+
+/* 押下時の水色タップハイライト・フォーカス枠（タッチ端末／マウスクリック） */
+button:focus:not(:focus-visible),
+input[type='button']:focus:not(:focus-visible),
+input[type='submit']:focus:not(:focus-visible),
+input[type='reset']:focus:not(:focus-visible),
+[role='button']:focus:not(:focus-visible),
+.btn:focus:not(:focus-visible),
+.chip-filter:focus:not(:focus-visible),
+.tab-btn:focus:not(:focus-visible),
+.btn-icon-circle:focus:not(:focus-visible) {
+  outline: none;
+}
+
+input[type='button'],
+input[type='submit'],
+input[type='reset'],
+[role='button'],
+.btn,
+.chip-filter,
+.tab-btn,
+.btn-icon-circle {
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  button:focus,
+  button:focus-visible,
+  input[type='button']:focus,
+  input[type='button']:focus-visible,
+  input[type='submit']:focus,
+  input[type='submit']:focus-visible,
+  input[type='reset']:focus,
+  input[type='reset']:focus-visible,
+  [role='button']:focus,
+  [role='button']:focus-visible,
+  .btn:focus,
+  .btn:focus-visible,
+  .chip-filter:focus,
+  .chip-filter:focus-visible,
+  .tab-btn:focus,
+  .tab-btn:focus-visible,
+  .btn-icon-circle:focus,
+  .btn-icon-circle:focus-visible {
+    outline: none;
+  }
 }
 
 .mono-num {
