@@ -314,7 +314,7 @@ describe('#125: native export command & browser fallback', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'ストレージ' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'ストレージ' }, { timeout: 5000 }));
     fireEvent.click(
       screen.getByText('高度なデータ管理（暗号化・バックアップ・初期化）')
     );

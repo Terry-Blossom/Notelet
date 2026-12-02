@@ -10,7 +10,15 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+
   publish-release:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -111,11 +119,9 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: release_assets/*
-          generate_release_notes: true
 
   android-release:
-    # リリースが作成されてから APK を追加する（並列実行によるリリース本文の欠落を防ぐ）
-    needs: publish-release
+    needs: create-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -129,6 +135,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Setup Android SDK / NDK
         uses: android-actions/setup-android@v3

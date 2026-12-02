@@ -1456,35 +1456,44 @@ pub async fn transcribe_wav_with_progress(
         return Ok((Vec::new(), false, model.name));
     }
 
-    // Split large (>18MB) recordings into 9-minute chunks so Cloud ASR providers (25MB limit / HTTP timeout) handle multi-hour recordings reliably.
+    // Split large (>12MB) recordings into <=12MB / <=4-minute chunks so Cloud ASR providers
+    // (StepFun 50MB limit, OpenAI/Groq 25MB limit, HTTP timeouts) handle multi-hour recordings reliably.
     if !model.is_local && model.provider != AsrProviderKind::CloudGoogleStt {
         let file_bytes = fs::metadata(wav_path).map(|m| m.len()).unwrap_or(0);
-        if file_bytes > 18 * 1024 * 1024 {
-            if let Ok(mut reader) = hound::WavReader::open(wav_path) {
-                let spec = reader.spec();
-                let chunk_frames = (spec.sample_rate as usize) * 540; // 9 minutes
-                let samples_per_chunk = chunk_frames * (spec.channels as usize).max(1);
-                let all_samples: Vec<i16> = reader.samples::<i16>().filter_map(|s| s.ok()).collect();
+        if file_bytes > 12 * 1024 * 1024 {
+            if let Ok((sample_rate, channels, all_samples)) = decode_wav_to_pcm_i16(wav_path) {
+                let channels_usize = (channels as usize).max(1);
+                let samples_by_time = (sample_rate as usize).max(1) * channels_usize * 240; // max 4 minutes
+                let samples_by_size = 6_000_000usize; // ~12MB raw PCM (~16MB base64)
+                let samples_per_chunk = samples_by_time
+                    .min(samples_by_size)
+                    .max((sample_rate as usize).max(1) * channels_usize);
                 if all_samples.len() > samples_per_chunk {
                     let temp_dir = storage::app_data_dir().join("temp_recordings");
                     let _ = fs::create_dir_all(&temp_dir);
                     let total_chunks = all_samples.chunks(samples_per_chunk).len().max(1);
                     let mut merged_segments = Vec::new();
                     let mut offset_ms: u64 = 0;
+                    let out_spec = hound::WavSpec {
+                        channels,
+                        sample_rate,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    };
                     for (idx, chunk) in all_samples.chunks(samples_per_chunk).enumerate() {
                         if let Some((app, note_id)) = progress_target {
-                            let pct = (20 + ((idx * 75) / total_chunks)) as u8;
+                            let pct = (20 + ((idx * 70) / total_chunks)) as u8;
                             let _ = app.emit(
                                 "asr-transcribe-progress",
                                 serde_json::json!({
                                     "note_id": note_id,
                                     "progress": pct,
-                                    "label": format!("長時間音声を分割文字起こし中 ({}/{})", idx + 1, total_chunks)
+                                    "label": format!("{} ({}/{})", model.name, idx + 1, total_chunks)
                                 }),
                             );
                         }
                         let chunk_path = temp_dir.join(format!("cloud_split_{}_{}.wav", Uuid::new_v4(), idx));
-                        if let Ok(mut w) = hound::WavWriter::create(&chunk_path, spec) {
+                        if let Ok(mut w) = hound::WavWriter::create(&chunk_path, out_spec) {
                             for &s in chunk {
                                 let _ = w.write_sample(s);
                             }
@@ -1504,8 +1513,18 @@ pub async fn transcribe_wav_with_progress(
                             seg.end_ms += offset_ms;
                             merged_segments.push(seg);
                         }
-                        let chunk_frames_len = (chunk.len() / (spec.channels as usize).max(1)) as u64;
-                        offset_ms += (chunk_frames_len * 1000) / (spec.sample_rate as u64).max(1);
+                        let chunk_frames_len = (chunk.len() / channels_usize) as u64;
+                        offset_ms += (chunk_frames_len * 1000) / (sample_rate as u64).max(1);
+                    }
+                    if let Some((app, note_id)) = progress_target {
+                        let _ = app.emit(
+                            "asr-transcribe-progress",
+                            serde_json::json!({
+                                "note_id": note_id,
+                                "progress": 90,
+                                "label": "文字起こし結果を整形中..."
+                            }),
+                        );
                     }
                     return Ok((merged_segments, false, model.name));
                 }
@@ -1910,6 +1929,16 @@ pub async fn transcribe_wav_with_progress(
             if !prompt_hint.is_empty() {
                 form = form.text("prompt", prompt_hint);
             }
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 35,
+                        "label": format!("{} へ送信・文字起こし中...", model.name)
+                    }),
+                );
+            }
             let client = cloud_http_client();
             let resp = client
                 .post(url)
@@ -1918,6 +1947,16 @@ pub async fn transcribe_wav_with_progress(
                 .send()
                 .await
                 .map_err(|e| format!("クラウドASR通信エラー: {e}"))?;
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 90,
+                        "label": "文字起こし結果を整形中..."
+                    }),
+                );
+            }
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -1974,8 +2013,37 @@ pub async fn transcribe_wav_with_progress(
             Ok((segs, false, model.name))
         }
         AsrProviderKind::CloudStepFun => {
-            stepfun::transcribe_stepfun_wav(cloud_http_client(), wav_path, settings, &model, None)
-                .await
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 35,
+                        "label": format!("{} へ送信・文字起こし中...", model.name)
+                    }),
+                );
+            }
+            let res = stepfun::transcribe_stepfun_wav(
+                cloud_http_client(),
+                wav_path,
+                settings,
+                &model,
+                None,
+            )
+            .await;
+            if res.is_ok() {
+                if let Some((app, note_id)) = progress_target {
+                    let _ = app.emit(
+                        "asr-transcribe-progress",
+                        serde_json::json!({
+                            "note_id": note_id,
+                            "progress": 90,
+                            "label": "文字起こし結果を整形中..."
+                        }),
+                    );
+                }
+            }
+            res
         }
         AsrProviderKind::CloudDeepgram => {
             let api_key = secrets::get_secret("deepgram_api_key")?
@@ -1990,6 +2058,16 @@ pub async fn transcribe_wav_with_progress(
             let url = format!(
                 "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true&diarize=true&utterances=true&{lang_param}"
             );
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 35,
+                        "label": format!("{} へ送信・文字起こし中...", model.name)
+                    }),
+                );
+            }
             let client = cloud_http_client();
             let resp = client
                 .post(url)
@@ -1999,6 +2077,16 @@ pub async fn transcribe_wav_with_progress(
                 .send()
                 .await
                 .map_err(|e| format!("Deepgram 通信エラー: {e}"))?;
+            if let Some((app, note_id)) = progress_target {
+                let _ = app.emit(
+                    "asr-transcribe-progress",
+                    serde_json::json!({
+                        "note_id": note_id,
+                        "progress": 90,
+                        "label": "文字起こし結果を整形中..."
+                    }),
+                );
+            }
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();

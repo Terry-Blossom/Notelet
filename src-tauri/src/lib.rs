@@ -1440,10 +1440,26 @@ async fn transcribe_recording(
                     let _ = storage::save_snapshot(&data);
                 }
             }
+            let _ = app.emit(
+                "asr-transcribe-progress",
+                serde_json::json!({
+                    "note_id": note.id,
+                    "progress": 100,
+                    "label": "エラー"
+                }),
+            );
             return Err(err);
         }
     };
     note.transcribe_pending = false;
+    let _ = app.emit(
+        "asr-transcribe-progress",
+        serde_json::json!({
+            "note_id": note.id,
+            "progress": 95,
+            "label": "音声・ノートを保存中..."
+        }),
+    );
 
     if append_audio && existing_duration_ms > 0 {
         for seg in segments.iter_mut() {
