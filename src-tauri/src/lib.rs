@@ -1410,6 +1410,14 @@ async fn transcribe_recording(
     let (mut segments, diarization_supported, model_name) = match transcribe_res {
         Ok(ok) => ok,
         Err(err) => {
+            let _ = app.emit(
+                "asr-transcribe-progress",
+                serde_json::json!({
+                    "note_id": note.id,
+                    "progress": 100,
+                    "label": "エラー"
+                }),
+            );
             if let Some(ref dec) = cleanup_decrypted {
                 let _ = std::fs::remove_file(dec);
             }
@@ -1440,14 +1448,6 @@ async fn transcribe_recording(
                     let _ = storage::save_snapshot(&data);
                 }
             }
-            let _ = app.emit(
-                "asr-transcribe-progress",
-                serde_json::json!({
-                    "note_id": note.id,
-                    "progress": 100,
-                    "label": "エラー"
-                }),
-            );
             return Err(err);
         }
     };
