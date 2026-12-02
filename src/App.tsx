@@ -529,11 +529,13 @@ function timestampMs(value: string | null | undefined): number {
 
 export function mergeSyncedSnapshot(
   prev: AppDataSnapshot,
-  incoming: AppDataSnapshot
+  incoming: AppDataSnapshot,
+  pendingNoteIds?: Set<string>
 ): AppDataSnapshot {
   const incomingById = new Map(incoming.notes.map((n) => [n.id, n]));
   let changed = false;
   const notes = prev.notes.map((note) => {
+    if (pendingNoteIds?.has(note.id)) return note;
     const next = incomingById.get(note.id);
     if (!next) return note;
     const localUpdatedMs = timestampMs(note.updated_at);
@@ -565,6 +567,13 @@ export function mergeSyncedSnapshot(
       remoteRecordingChanged
     ) {
       changed = true;
+      if (
+        note.segments.length > 0 &&
+        next.segments.length === 0 &&
+        next.storage_mode !== 'cloud_only'
+      ) {
+        return { ...next, segments: note.segments };
+      }
       return next;
     }
     return note;
@@ -998,7 +1007,11 @@ const MainApp: React.FC = () => {
     if (isTauriRuntime()) {
       void apiGetSnapshot()
         .then((snap) => {
-          if (snap) setSnapshot((prev) => mergeSyncedSnapshot(prev, snap));
+          if (snap) {
+            setSnapshot((prev) =>
+              mergeSyncedSnapshot(prev, snap, new Set(Object.keys(notePendingRef.current)))
+            );
+          }
         })
         .catch(() => {});
     }
@@ -1006,7 +1019,9 @@ const MainApp: React.FC = () => {
 
   useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
     if (payload && Array.isArray(payload.notes)) {
-      setSnapshot((prev) => mergeSyncedSnapshot(prev, payload));
+      setSnapshot((prev) =>
+        mergeSyncedSnapshot(prev, payload, new Set(Object.keys(notePendingRef.current)))
+      );
     }
   }, []);
 
@@ -1615,11 +1630,23 @@ const MainApp: React.FC = () => {
   const handleUpdateNote = async (updated: Note) => {
     noteSaveSeqRef.current[updated.id] = (noteSaveSeqRef.current[updated.id] ?? 0) + 1;
     const previous = snapshot.notes.find((n) => n.id === updated.id);
-    const contentChanged = previous ? syncedContentChanged(previous, updated) : false;
+    const mergedUpdated: Note =
+      previous &&
+      previous.segments.length > 0 &&
+      updated.segments.length === 0 &&
+      updated.storage_mode !== 'cloud_only'
+        ? {
+            ...updated,
+            segments: previous.segments,
+            summary: updated.summary.trim() ? updated.summary : previous.summary,
+            audio_path: updated.audio_path ?? previous.audio_path,
+          }
+        : updated;
+    const contentChanged = previous ? syncedContentChanged(previous, mergedUpdated) : false;
     const syncEnabled = Boolean(
       snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
     );
-    let sync = updated.sync;
+    let sync = mergedUpdated.sync;
     if (contentChanged && syncEnabled) {
       sync = {
         ...sync,
@@ -1629,22 +1656,33 @@ const MainApp: React.FC = () => {
         next_retry_at: null,
       };
     }
-    const normalized: Note = contentChanged && syncEnabled ? { ...updated, sync } : updated;
+    const normalized: Note =
+      contentChanged && syncEnabled ? { ...mergedUpdated, sync } : mergedUpdated;
     setSnapshot((prev) => ({
       ...prev,
       notes: prev.notes.some((n) => n.id === normalized.id)
-        ? prev.notes.map((n) => (n.id === normalized.id ? normalized : n))
+        ? prev.notes.map((n) => {
+            if (n.id !== normalized.id) return n;
+            if (
+              n.segments.length > normalized.segments.length &&
+              normalized.segments.length === 0 &&
+              normalized.storage_mode !== 'cloud_only'
+            ) {
+              return { ...normalized, segments: n.segments };
+            }
+            return normalized;
+          })
         : [normalized, ...prev.notes],
     }));
     setActiveNoteId((prevId) => prevId || normalized.id);
     if (isTauriRuntime()) {
-      // キーストローク毎の IPC・全スナップショット返却を避け、短時間デバウンスして保存する。
+      // キーストローク毎の IPC・全スナップショット返却を避け、デバウンスして保存する。
       notePendingRef.current[normalized.id] = normalized;
       const existing = noteSaveTimersRef.current[normalized.id];
       if (existing) clearTimeout(existing);
       noteSaveTimersRef.current[normalized.id] = setTimeout(() => {
         void flushPendingNote(normalized.id);
-      }, 300);
+      }, 800);
     }
   };
 

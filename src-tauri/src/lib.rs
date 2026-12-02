@@ -242,6 +242,16 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
 
     let settings_for_sync = data.settings.clone();
     if let Some(existing) = data.notes.iter().find(|n| n.id == id) {
+        if note.segments.is_empty() && !existing.segments.is_empty() {
+            note.segments = existing.segments.clone();
+        } else if existing.segments.len() > note.segments.len()
+            && existing.updated_at > note.updated_at
+        {
+            note.segments = existing.segments.clone();
+        }
+        if note.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
+            note.summary = existing.summary.clone();
+        }
         if synced_content_changed(existing, &note) {
             if sync_configured(&settings_for_sync) {
                 if note.sync.status == "synced" || note.sync.status == "local" {

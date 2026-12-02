@@ -767,3 +767,151 @@ describe('#138: portrait chat history opens from the topbar heading', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 });
+
+describe('mobile portrait minimal recording pill with volume bars and resume button', () => {
+  it('hides toolbar record button, shows minimal recording pill with volume bars while recording, and shows resume button when stopped', () => {
+    setMobileViewport(true);
+    const folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }];
+    const note: Note = {
+      ...createEmptyNote('personal'),
+      id: 'n-mob-rec',
+      title: 'モバイル録音ノート',
+      segments: [{ id: 's1', speaker: 'You', start_ms: 0, end_ms: 1000, text: '既存文字起こし' }],
+    };
+
+    const { container, rerender } = render(
+      <NoteEditorView
+        note={note}
+        folders={folders}
+        settings={{
+          plan_tier: 'enterprise',
+          asr_mode: 'cloud',
+          active_asr_provider: 'cloud_stepfun',
+          active_asr_model_id: 'stepfun-stepaudio-3-asr-max',
+          allow_cloud_asr: true,
+          llm_provider: 'none',
+          llm_model: '',
+          language: 'ja',
+          auto_summary: false,
+          auto_live_assist: false,
+          save_audio_locally: true,
+          encrypt_retained_audio: false,
+          delete_audio_after_transcribe: false,
+          enable_local_diarization: false,
+          silence_skip_enabled: false,
+          preferred_audio_device_id: null,
+          audio_source_mode: 'mic',
+          system_audio_gain: 1.0,
+          live_transcript_enabled: true,
+          live_assist_interval_sec: 30,
+          default_summary_template_id: 'meeting',
+          sync_provider: 'none',
+          cloud_only_mode: false,
+          sync_endpoint: '',
+          notion_database_id: '',
+          slack_webhook_url: '',
+          webhook_url: '',
+          shortcut_record: '',
+          shortcut_voice_typing: '',
+          android_recording_notification_transcript: false,
+          device_id: 'dev-1',
+        } as any}
+        recipes={[]}
+        secretStatus={null}
+        transcribing={false}
+        transcribeError={null}
+        recordingStatus={{
+          state: 'recording',
+          elapsed_ms: 12_000,
+          level_rms: 0.35,
+          waveform: [0.2, 0.4, 0.5, 0.3],
+          device_name: 'Mic',
+          source_mode: 'mic',
+          is_silent_warning: false,
+          error_message: null,
+          recovery_hint: null,
+          temp_wav_path: null,
+        }}
+        onUpdateNote={vi.fn()}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByRole('button', { name: '録音を開始' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '録音を停止' })).not.toBeInTheDocument();
+    const pill = container.querySelector('.note-meta-recording-pill');
+    expect(pill).toBeInTheDocument();
+    expect(pill?.querySelector('.note-meta-recording-dot')).toBeInTheDocument();
+    expect(pill?.querySelectorAll('.note-meta-recording-bar').length).toBe(4);
+    expect(pill).toHaveTextContent('00:12');
+
+    rerender(
+      <NoteEditorView
+        note={note}
+        folders={folders}
+        settings={{
+          plan_tier: 'enterprise',
+          asr_mode: 'cloud',
+          active_asr_provider: 'cloud_stepfun',
+          active_asr_model_id: 'stepfun-stepaudio-3-asr-max',
+          allow_cloud_asr: true,
+          llm_provider: 'none',
+          llm_model: '',
+          language: 'ja',
+          auto_summary: false,
+          auto_live_assist: false,
+          save_audio_locally: true,
+          encrypt_retained_audio: false,
+          delete_audio_after_transcribe: false,
+          enable_local_diarization: false,
+          silence_skip_enabled: false,
+          preferred_audio_device_id: null,
+          audio_source_mode: 'mic',
+          system_audio_gain: 1.0,
+          live_transcript_enabled: true,
+          live_assist_interval_sec: 30,
+          default_summary_template_id: 'meeting',
+          sync_provider: 'none',
+          cloud_only_mode: false,
+          sync_endpoint: '',
+          notion_database_id: '',
+          slack_webhook_url: '',
+          webhook_url: '',
+          shortcut_record: '',
+          shortcut_voice_typing: '',
+          android_recording_notification_transcript: false,
+          device_id: 'dev-1',
+        } as any}
+        recipes={[]}
+        secretStatus={null}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={vi.fn()}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    expect(container.querySelector('.note-meta-recording-pill')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '録音を再開' })).toBeInTheDocument();
+  });
+});

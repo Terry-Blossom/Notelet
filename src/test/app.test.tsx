@@ -192,13 +192,9 @@ describe('App & Views', () => {
       />
     );
 
-    // Toolbar recording button is removed; metadata row shows recording pill (red dot + timer)
-    expect(screen.queryByRole('button', { name: '録音を開始' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '録音を停止' })).not.toBeInTheDocument();
-    const recPill = container.querySelector('.note-meta-recording-pill');
-    expect(recPill).toBeInTheDocument();
-    expect(recPill?.querySelector('.note-meta-recording-dot')).toBeInTheDocument();
-    expect(recPill).toHaveTextContent('01:05');
+    // Desktop keeps classic horizontal recording bar without minimal metadata pill
+    expect(screen.getByRole('button', { name: '録音を停止' })).toBeInTheDocument();
+    expect(container.querySelector('.note-meta-recording-pill')).not.toBeInTheDocument();
 
     const completedNote: Note = {
       ...note,
@@ -257,7 +253,7 @@ describe('App & Views', () => {
     // Re-record starts recording directly without confirmation popup
     fireEvent.click(screen.getByRole('button', { name: '再録音' }));
     expect(screen.queryByText('録音をやり直しますか？')).not.toBeInTheDocument();
-    expect(container.querySelector('.note-meta-recording-pill')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '録音を停止' })).toBeInTheDocument();
   });
 
   it('shows all notes and sync status indicators', () => {

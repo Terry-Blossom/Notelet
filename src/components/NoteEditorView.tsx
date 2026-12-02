@@ -18,6 +18,7 @@ import {
   List,
   Loader2,
   Menu,
+  Mic,
   Pencil,
   Plus,
   Search,
@@ -255,6 +256,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     () => (allNotes && allNotes.length > 0 ? allNotes : [note]),
     [allNotes, note]
   );
+
+  const latestNoteRef = useRef(note);
+  latestNoteRef.current = note;
 
   // Inline title editing with Enter confirm / Esc cancel
   const [titleDraft, setTitleDraft] = useState(note.title);
@@ -1187,13 +1191,13 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       e.preventDefault();
       const trimmed = titleDraft.trim();
       titleSnapshotRef.current = trimmed;
-      onUpdateNote({ ...note, title: trimmed, updated_at: new Date().toISOString() });
+      onUpdateNote({ ...latestNoteRef.current, title: trimmed, updated_at: new Date().toISOString() });
       titleInputRef.current?.blur();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       skipTitleBlurSaveRef.current = true;
       setTitleDraft(titleSnapshotRef.current);
-      onUpdateNote({ ...note, title: titleSnapshotRef.current });
+      onUpdateNote({ ...latestNoteRef.current, title: titleSnapshotRef.current });
       titleInputRef.current?.blur();
     }
   };
@@ -2354,7 +2358,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             onChange={(e) => {
               setTitleDraft(e.target.value);
               onUpdateNote({
-                ...note,
+                ...latestNoteRef.current,
                 title: e.target.value,
                 updated_at: new Date().toISOString(),
               });
@@ -2366,9 +2370,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               }
               const trimmed = titleDraft.trim();
               titleSnapshotRef.current = trimmed;
-              if (trimmed !== note.title) {
+              if (trimmed !== latestNoteRef.current.title) {
                 onUpdateNote({
-                  ...note,
+                  ...latestNoteRef.current,
                   title: trimmed,
                   updated_at: new Date().toISOString(),
                 });
@@ -2562,18 +2566,51 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               </div>
             )}
 
-            {phase === 'recording' && (
-              <div
-                className="note-meta-recording-pill"
-                role="status"
-                aria-label={t('録音中')}
-              >
-                <span className="note-meta-recording-dot" aria-hidden="true" />
-                <span className="note-meta-recording-time mono-num">
-                  {formatNoteTimer(timerMs)}
-                </span>
-              </div>
-            )}
+            {mobileLayout && phase === 'recording' && (() => {
+              const wf = recordingStatus?.waveform ?? [];
+              const rms = isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms;
+              const barValues = [0.65, 1.0, 0.85, 0.55].map((scale, idx) => {
+                const sample = wf.length > 0 ? wf[(wf.length - 4 + idx + wf.length) % wf.length] ?? rms : rms;
+                const normalized = Math.min(1, Math.max(0.15, sample * 2.8 * scale));
+                return Math.round(3 + normalized * 11);
+              });
+              return (
+                <div
+                  className="note-meta-recording-pill"
+                  role="status"
+                  aria-label={t('録音中')}
+                >
+                  <span className="note-meta-recording-dot" aria-hidden="true" />
+                  <span className="note-meta-recording-bars" aria-hidden="true">
+                    {barValues.map((h, i) => (
+                      <span
+                        key={i}
+                        className="note-meta-recording-bar"
+                        style={{ height: `${h}px` }}
+                      />
+                    ))}
+                  </span>
+                  <span className="note-meta-recording-time mono-num">
+                    {formatNoteTimer(timerMs)}
+                  </span>
+                </div>
+              );
+            })()}
+
+            {mobileLayout &&
+              phase !== 'recording' &&
+              phase !== 'processing' &&
+              (phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path)) && (
+                <button
+                  type="button"
+                  className="note-meta-resume-btn"
+                  aria-label={t('録音を再開')}
+                  onClick={handleRecordButtonClick}
+                >
+                  <Mic size={13} strokeWidth={2} aria-hidden="true" />
+                  <span>{t('録音再開')}</span>
+                </button>
+              )}
           </div>
 
 
@@ -2712,6 +2749,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               phase={phase}
               hasAudioPath={canPlayAudio}
               isExternalRecording={isExternalRecording}
+              isMobile={mobileLayout}
               levelRms={isExternalRecording ? recordingStatus?.level_rms ?? 0 : localRms}
               waveform={recordingStatus?.waveform ?? []}
               timerMs={timerMs}

@@ -9,6 +9,7 @@ interface NoteRecordingPillProps {
   phase: NotePhase;
   hasAudioPath: boolean;
   isExternalRecording: boolean;
+  isMobile?: boolean;
   levelRms: number;
   waveform: number[];
   timerMs: number;
@@ -25,9 +26,10 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
   ({
     phase,
     hasAudioPath,
-    isExternalRecording: _isExternalRecording,
-    levelRms: _levelRms,
-    waveform: _waveform,
+    isExternalRecording,
+    isMobile = false,
+    levelRms,
+    waveform,
     timerMs,
     isPlaying,
     playbackProgress,
@@ -38,7 +40,39 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
     onCyclePlaybackRate,
   }) => {
     if (phase === 'idle' || phase === 'recording') {
-      return null;
+      if (isMobile) {
+        return null;
+      }
+      return (
+        <div className="note-rec-pill">
+          <button
+            type="button"
+            className={`note-rec-btn ${phase === 'recording' ? 'recording' : ''}`}
+            aria-pressed={phase === 'recording'}
+            aria-label={phase === 'recording' ? t('録音を停止') : t('録音を開始')}
+            onClick={onRecordButtonClick}
+          >
+            {phase === 'recording' ? (
+              <span className="note-rec-btn-square" />
+            ) : (
+              <span className="note-rec-btn-dot" />
+            )}
+          </button>
+
+          <NoteWaveform
+            mode={phase === 'recording' ? 'recording' : 'idle'}
+            levelRms={isExternalRecording ? levelRms : 0}
+            waveform={waveform}
+          />
+
+          <span
+            className={`note-timer ${phase === 'idle' ? 'muted' : ''}`}
+            aria-hidden="true"
+          >
+            {formatNoteTimer(timerMs)}
+          </span>
+        </div>
+      );
     }
 
     if (phase === 'processing') {
@@ -100,16 +134,22 @@ export const NoteRecordingPill: React.FC<NoteRecordingPillProps> = React.memo(
             {playbackRate}x
           </button>
 
-          <button
-            type="button"
-            className="note-rerecord-btn"
-            aria-label={t('再録音')}
-            onClick={onRecordButtonClick}
-          >
-            <Mic size={12} strokeWidth={1.75} />
-          </button>
+          {!isMobile && (
+            <button
+              type="button"
+              className="note-rerecord-btn"
+              aria-label={t('再録音')}
+              onClick={onRecordButtonClick}
+            >
+              <Mic size={12} strokeWidth={1.75} />
+            </button>
+          )}
         </div>
       );
+    }
+
+    if (isMobile) {
+      return null;
     }
 
     return (

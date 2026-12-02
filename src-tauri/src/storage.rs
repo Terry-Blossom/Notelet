@@ -214,9 +214,8 @@ pub fn validate_note_audio_path(path: &str, note_id: &str) -> Option<PathBuf> {
         // temp_recordings 配下は録音中の一時ファイルとして許可する。
         return Some(canonical);
     }
-    let expected_stem = format!("{note_id}.wav");
-    let stem = canonical.file_stem()?.to_string_lossy().to_string();
-    if stem == expected_stem {
+    let file_name = canonical.file_name()?.to_string_lossy().to_string();
+    if file_name == format!("{note_id}.wav") || file_name == format!("{note_id}.wav.enc") {
         Some(canonical)
     } else {
         None
