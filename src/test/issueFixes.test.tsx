@@ -362,11 +362,8 @@ describe('Regression fixes for #25-#31', () => {
     });
 
     render(<App />);
-    await screen.findByRole('button', { name: '録音' });
-    fireEvent.click(screen.getByRole('button', { name: '録音' }));
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('ASRモデルが選択されていません');
-    expect(screen.getByRole('dialog', { name: '設定' })).toBeInTheDocument();
+    const recordBtn = await screen.findByRole('button', { name: '録音' });
+    expect(recordBtn).toBeDisabled();
     expect(invokeMock).not.toHaveBeenCalledWith('start_recording', expect.anything());
     expect(invokeMock).not.toHaveBeenCalledWith('save_note', expect.anything());
   });
@@ -393,10 +390,8 @@ describe('Regression fixes for #25-#31', () => {
     render(<App />);
     await screen.findByText('元のタイトル');
     fireEvent.click(screen.getByRole('button', { name: 'ノート' }));
-    fireEvent.click(await screen.findByRole('button', { name: '録音を再開' }));
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('選択中のASRモデルを確認できません');
-    expect(screen.getByRole('dialog', { name: '設定' })).toBeInTheDocument();
+    const resumeBtn = await screen.findByRole('button', { name: '録音を再開' });
+    expect(resumeBtn).toBeDisabled();
     expect(invokeMock).not.toHaveBeenCalledWith('start_recording', expect.anything());
   });
 

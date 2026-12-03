@@ -35,7 +35,7 @@ import {
 import { GranolaImportCard } from './GranolaImportCard';
 import { UpdateSettingsPanel } from './settings/UpdateSettingsPanel';
 import { SyncSettingsPanel } from './settings/SyncSettingsPanel';
-import { NotionImportPanel } from './settings/NotionImportPanel';
+import { ApiUsagePanel } from './settings/ApiUsagePanel';
 import {
   apiCompressRetainedAudio,
   apiDetectGpuCapabilities,
@@ -45,6 +45,8 @@ import {
   apiStartMicTest,
   apiStopMicTest,
   apiTestCloudAsrConnection,
+  apiListCloudAsrModels,
+  apiListLlmModels,
   apiTestLlmConnection,
   isTauriRuntime,
 } from '../lib/tauri';
@@ -323,6 +325,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       ? settings.active_asr_provider
       : 'cloud_openai'
   );
+  const [remoteAsrModels, setRemoteAsrModels] = useState<string[]>([]);
+  const [remoteLlmModels, setRemoteLlmModels] = useState<string[]>([]);
 
   const renderModelRow = (m: AsrModelInfo) => {
     const selected = settings.active_asr_model_id === m.id;
@@ -365,49 +369,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : 'var(--border-strong)',
                 }}
               />
-              <strong style={{ fontWeight: 600 }}>{m.name}</strong>
-              {m.id === 'whisper-large-v3-turbo-q5' && (
-                <span className="status-chip ok">{t('高精度・推奨')}</span>
-              )}
-              {(m.id === 'whisper-large-v3' || m.id === 'kotoba-whisper-v2') && (
-                <span className="status-chip accent">{t('最高精度 (FP16)')}</span>
-              )}
-              {(m.id === 'whisper-large-v3-turbo' || m.id === 'whisper-large-v3-q5') && (
-                <span className="status-chip ok">{t('上位モデル')}</span>
-              )}
-              {m.id === 'whisper-small-q5' && (
-                <span className="status-chip">{t('軽量・省メモリ')}</span>
-              )}
-              {m.id === 'stepfun-stepaudio-3-asr-max' && (
-                <span className="status-chip ok">{t('日本語対応・推奨')}</span>
-              )}
-              {m.id === 'stepfun-stepaudio-2.5-asr' && (
-                <span className="status-chip">{t('中英特化（日本語時は3-Maxへ自動切替）')}</span>
-              )}
+              <strong style={{ fontWeight: 600 }}>{m.name.replace(/\s*\([^)]*\)\s*/g, ' ').trim()}</strong>
+              {selected && <span className="status-chip ok">{t('使用中')}</span>}
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '4px' }}>
-              {m.languages.map((lang) => {
-                const label =
-                  lang === '多言語(自動判定)' ? t('多言語対応・自動判定') : lang;
-                return (
-                  <span key={lang} className="status-chip">
-                    {label}
-                  </span>
-                );
-              })}
-              {!m.is_local && (
-                <>
-                  <span className="status-chip">
-                    {t('クラウドAPI')}
-                  </span>
-                  {m.supports_realtime && (
-                    <span className="status-chip ok">
-                      {t('リアルタイム対応')}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
+            {m.is_local && (
+              <span className="text-muted" style={{ fontSize: '11px' }}>
+                {t('モデル容量 {0}MB', [m.size_mb])}
+              </span>
+            )}
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', flexShrink: 0 }}>
@@ -1067,6 +1036,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span className="text-muted" style={{ fontSize: '11.5px' }}>
                       {t('新しいモデルがリリースされた場合、ここに直接モデルIDを入力して切り替えることができます。')}
                     </span>
+                    <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
+                      {t('カスタム API エンドポイント（ASR・任意）')}
+                    </label>
+                    <input
+                      type="url"
+                      className="input"
+                      value={settings.asr_custom_endpoint ?? ''}
+                      onChange={(e) => update({ asr_custom_endpoint: e.target.value })}
+                      placeholder="https://api.openai.com/v1"
+                    />
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={async () => {
+                          if (!isTauriRuntime()) return;
+                          try {
+                            const list = await apiListCloudAsrModels(selectedCloudProvider);
+                            setRemoteAsrModels(list);
+                            flash(t('{0} 件の ASR モデルを取得しました', [list.length]));
+                          } catch (e) {
+                            flash(e instanceof Error ? e.message : String(e));
+                          }
+                        }}
+                      >
+                        {t('接続先からモデル一覧を取得')}
+                      </button>
+                    </div>
+                    {remoteAsrModels.length > 0 && (
+                      <select
+                        className="input"
+                        aria-label={t('取得した ASR モデル')}
+                        value={settings.asr_custom_model}
+                        onChange={(e) => update({ asr_custom_model: e.target.value })}
+                      >
+                        <option value="">{t('既定モデルを使用')}</option>
+                        {remoteAsrModels.map((id) => (
+                          <option key={id} value={id}>
+                            {id}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 </div>
               )}
@@ -1328,6 +1340,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 )}
 
+                {(settings.llm_provider === 'openai' ||
+                  settings.llm_provider === 'gemini' ||
+                  settings.llm_provider === 'anthropic') && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <label className="text-muted">{t('カスタム API エンドポイント（LLM・任意）')}</label>
+                    <input
+                      type="url"
+                      className="input"
+                      value={settings.llm_endpoint}
+                      onChange={(e) => update({ llm_endpoint: e.target.value })}
+                      placeholder={
+                        settings.llm_provider === 'openai'
+                          ? 'https://api.openai.com/v1'
+                          : settings.llm_provider === 'gemini'
+                            ? 'https://generativelanguage.googleapis.com/v1beta'
+                            : 'https://api.anthropic.com/v1'
+                      }
+                    />
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                     <label className="text-muted">{t('モデル名')}</label>
@@ -1433,7 +1466,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           {testingProvider === 'llm' ? t('確認中...') : t('接続テスト')}
                         </button>
                       )}
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={async () => {
+                            try {
+                              const list = await apiListLlmModels();
+                              setRemoteLlmModels(list);
+                              flash(t('{0} 件の LLM モデルを取得しました', [list.length]));
+                            } catch (e) {
+                              flash(e instanceof Error ? e.message : String(e));
+                            }
+                          }}
+                        >
+                          {t('接続先からモデル一覧を取得')}
+                        </button>
+                      )}
                     </div>
+                    {remoteLlmModels.length > 0 && (
+                      <select
+                        className="input"
+                        aria-label={t('取得した LLM モデル')}
+                        value={settings.llm_model}
+                        onChange={(e) => update({ llm_model: e.target.value })}
+                      >
+                        {remoteLlmModels.map((id) => (
+                          <option key={id} value={id}>
+                            {id}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     {testFeedback['llm'] && (
                       <div
                         className={`status-chip ${testFeedback['llm'].ok ? 'ok' : 'danger'}`}
@@ -1757,6 +1821,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* 5. Data Management: Storage */}
         {tab === 'storage' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+            <ApiUsagePanel />
             <div>
               <h2 className="section-title">{t('ストレージ管理')}</h2>
               <p className="text-muted" style={{ margin: '4px 0 0' }}>
@@ -1962,13 +2027,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>
               <h2 className="section-title">{t('データインポート')}</h2>
               <p className="text-muted" style={{ margin: '4px 0 0' }}>
-                {t('Notion や Granola などの外部ノートアプリからのデータ取り込みを行います。')}
+                {t('Granola などの外部ノートアプリからのデータ取り込みを行います。')}
               </p>
             </div>
-            <NotionImportPanel
-              onAfterImport={onRefreshAll}
-              onNotice={flash}
-            />
             {onImportNotes && (
               <GranolaImportCard
                 folders={folders}

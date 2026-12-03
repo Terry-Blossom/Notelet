@@ -146,7 +146,8 @@ interface NoteEditorViewProps {
   onGoHome?: () => void;
   drawerOpen?: boolean;
   onDrawerOpenChange?: (open: boolean) => void;
-  onToggleRealtimeTranscription?: (enabled: boolean) => Promise<void> | void;
+  recordingAsrBlocked?: boolean;
+  recordingAsrBlockReason?: string | null;
 }
 
 export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
@@ -193,7 +194,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   onGoSettings,
   drawerOpen: controlledDrawerOpen,
   onDrawerOpenChange,
-  onToggleRealtimeTranscription,
+  recordingAsrBlocked = false,
+  recordingAsrBlockReason = null,
 }) => {
   // Sidebar & responsive drawer
   const mobileLayout = useMobileLayout();
@@ -975,7 +977,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const handleRecordButtonClick = () => {
     if (phase === 'recording') {
       void stopRecording();
-    } else if (phase === 'completed' || phase === 'idle') {
+    } else if ((phase === 'completed' || phase === 'idle') && !recordingAsrBlocked) {
       void beginRecording();
     }
   };
@@ -2412,31 +2414,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
             {phase !== 'recording' && phase !== 'processing' && (() => {
               const isResume =
                 phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path);
-              const realtimeEnabled = settings.realtime_transcription_enabled !== false;
               return (
                 <div className="note-meta-record-controls">
-                  {onToggleRealtimeTranscription && (
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={realtimeEnabled}
-                      className={`note-meta-rt-toggle ${realtimeEnabled ? 'active' : ''}`.trim()}
-                      aria-label={t('リアルタイム文字起こし切替')}
-                      title={
-                        realtimeEnabled
-                          ? t('リアルタイム文字起こし ON（タップで非リアルタイムへ切替）')
-                          : t('非リアルタイム（録音後文字起こし）（タップでリアルタイムへ切替）')
-                      }
-                      onClick={() => void onToggleRealtimeTranscription(!realtimeEnabled)}
-                    >
-                      <span className="note-meta-rt-dot" aria-hidden="true" />
-                      <span>{realtimeEnabled ? t('リアルタイム') : t('録音後文字起こし')}</span>
-                    </button>
-                  )}
                   <button
                     type="button"
                     className={`note-meta-resume-btn ${isResume ? '' : 'note-meta-start-btn'}`.trim()}
                     aria-label={isResume ? t('録音を再開') : t('録音を開始')}
+                    disabled={recordingAsrBlocked}
+                    title={recordingAsrBlockReason || undefined}
                     onClick={handleRecordButtonClick}
                   >
                     {isResume ? (

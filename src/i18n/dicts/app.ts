@@ -40,6 +40,8 @@ export const dict: Record<string, string> = {
   '保存先スペース': 'Save to space',
   '録音先のスペース': 'Recording destination space',
   '録音オプション': 'Recording options',
+  '長押しで録音オプション': 'Long-press for recording options',
+  'ASRモデル': 'ASR model',
   'サイドバーを開く': 'Open sidebar',
   'サイドバーを閉じる': 'Close sidebar',
   'ノート一覧を開く': 'Open note list',

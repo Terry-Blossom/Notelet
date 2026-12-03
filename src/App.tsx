@@ -1,4 +1,6 @@
-import React, { useCallback, useDeferredValue, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { MobileRecordQuickPopover } from './components/MobileRecordQuickPopover';
+import { getRecordingAsrBlockReason } from './lib/recordingAsr';
 import {
   ChevronDown,
   Home,
@@ -671,6 +673,9 @@ const MainApp: React.FC = () => {
     return () => window.removeEventListener('resize', onResize);
   }, []);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [recordQuickOpen, setRecordQuickOpen] = useState(false);
+  const recordLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recordLongPressTriggeredRef = useRef(false);
   const [recordingSpaceId, setRecordingSpaceId] = useState('personal');
   const [snapshot, setSnapshot] = useState<AppDataSnapshot>({
     notes: [],
@@ -1296,26 +1301,22 @@ const MainApp: React.FC = () => {
       .catch(() => {});
   }, []);
 
+  const recordingAsrBlockReason = useMemo(
+    () => getRecordingAsrBlockReason(snapshot.settings, models),
+    [snapshot.settings, models],
+  );
+  const canStartRecording = !recordingAsrBlockReason;
+
+  const clearRecordLongPress = () => {
+    if (recordLongPressTimerRef.current) {
+      clearTimeout(recordLongPressTimerRef.current);
+      recordLongPressTimerRef.current = null;
+    }
+  };
+
   const ensureRecordingAsrReady = () => {
     if (!isTauriRuntime()) return true;
-
-    const modelId = snapshot.settings.active_asr_model_id.trim();
-    const model = models.find((item) => item.id === modelId);
-    let error: string | null = null;
-    if (!modelId) {
-      error = t('ASRモデルが選択されていません。設定画面でモデルを選択してください。');
-    } else if (!model) {
-      error = t('選択中のASRモデルを確認できません。設定画面でモデルを選択してください。');
-    } else if (model.is_local && !model.is_compatible) {
-      error = model.compatibility_reason || t('ASRランタイムが利用できません。設定画面を確認してください。');
-    } else if (model.is_local && !model.installed) {
-      error = t('選択中のASRモデルが未導入です。設定画面からモデルをダウンロードしてください。');
-    } else if (!model.is_local && !model.is_compatible) {
-      error = model.compatibility_reason || t('クラウドASRのAPIキーが未設定です。設定画面を確認してください。');
-    } else if (!model.is_local && !snapshot.settings.allow_cloud_asr) {
-      error = t('クラウドASRが許可されていません。設定画面で利用を許可してください。');
-    }
-
+    const error = getRecordingAsrBlockReason(snapshot.settings, models);
     setRecordingStartError(error);
     if (error) setSettingsOpen(true);
     return !error;
@@ -2187,6 +2188,7 @@ const MainApp: React.FC = () => {
               <button
                 type="button"
                 className="record-split-btn"
+                disabled={!isRecordingActive && !canStartRecording}
                 onClick={() => {
                   setRecordOptionsOpen(false);
                   if (isRecordingActive) {
@@ -2616,6 +2618,8 @@ const MainApp: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-secondary"
+                disabled={!canStartRecording}
+                title={recordingAsrBlockReason || undefined}
                 onClick={() => void handleStartRecording()}
               >
                 <Mic size={14} strokeWidth={1.5} />
@@ -2636,17 +2640,8 @@ const MainApp: React.FC = () => {
             recordingNoteId={isRecordingActive ? recordingNoteId : null}
             localDeviceId={localDeviceId}
             settings={snapshot.settings}
-            onToggleRealtimeTranscription={async (enabled) => {
-              const nextSettings = {
-                ...snapshot.settings,
-                realtime_transcription_enabled: enabled,
-              };
-              if (isTauriRuntime()) {
-                setSnapshot(await apiSaveSettings(nextSettings));
-              } else {
-                setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
-              }
-            }}
+            recordingAsrBlocked={Boolean(recordingAsrBlockReason)}
+            recordingAsrBlockReason={recordingAsrBlockReason}
             recipes={snapshot.recipes}
             secretStatus={secretStatus}
             chatHistory={snapshot.chat_history || []}
@@ -2812,21 +2807,72 @@ const MainApp: React.FC = () => {
             <FileText size={20} strokeWidth={1.5} />
             <span>{t('ノート')}</span>
           </button>
-          <button
-            type="button"
-            className={`mobile-record ${isRecordingActive ? 'recording' : ''}`}
-            aria-label={isRecordingActive ? t('録音を停止') : t('録音を開始')}
-            onClick={() => {
-              setMoreSheetOpen(false);
-              if (isRecordingActive) {
-                void handleStopAndFinish();
-              } else {
-                void handleStartRecording();
-              }
-            }}
-          >
-            {isRecordingActive ? <Square size={20} strokeWidth={1.5} /> : <Mic size={20} strokeWidth={1.5} />}
-          </button>
+          <div className="mobile-record-anchor">
+            <MobileRecordQuickPopover
+              open={recordQuickOpen}
+              onClose={() => setRecordQuickOpen(false)}
+              settings={snapshot.settings}
+              models={models}
+              folders={snapshot.folders}
+              recordingSpaceId={recordingSpaceId}
+              sourceMode={effectiveSourceMode}
+              systemAudioDisabled={systemAudioDisabled}
+              onSelectModel={async (modelId, provider) => {
+                const nextSettings = {
+                  ...snapshot.settings,
+                  active_asr_model_id: modelId,
+                  active_asr_provider: provider,
+                };
+                if (isTauriRuntime()) {
+                  setSnapshot(await apiSaveSettings(nextSettings));
+                } else {
+                  setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
+                }
+              }}
+              onSelectSpace={(folderId) => setRecordingSpaceId(folderId)}
+              onSelectSource={(mode) => void handleSelectSourceMode(mode)}
+              onOpenSettings={() => {
+                setRecordQuickOpen(false);
+                setSettingsOpen(true);
+              }}
+            />
+            <button
+              type="button"
+              className={`mobile-record ${isRecordingActive ? 'recording' : ''}`}
+              aria-label={isRecordingActive ? t('録音を停止') : t('録音を開始')}
+              aria-haspopup="dialog"
+              aria-expanded={recordQuickOpen}
+              disabled={!isRecordingActive && !canStartRecording}
+              title={!isRecordingActive && recordingAsrBlockReason ? recordingAsrBlockReason : t('長押しで録音オプション')}
+              onPointerDown={() => {
+                recordLongPressTriggeredRef.current = false;
+                clearRecordLongPress();
+                recordLongPressTimerRef.current = setTimeout(() => {
+                  recordLongPressTriggeredRef.current = true;
+                  setRecordQuickOpen(true);
+                  setMoreSheetOpen(false);
+                }, 480);
+              }}
+              onPointerUp={clearRecordLongPress}
+              onPointerCancel={clearRecordLongPress}
+              onPointerLeave={clearRecordLongPress}
+              onClick={() => {
+                if (recordLongPressTriggeredRef.current) {
+                  recordLongPressTriggeredRef.current = false;
+                  return;
+                }
+                setRecordQuickOpen(false);
+                setMoreSheetOpen(false);
+                if (isRecordingActive) {
+                  void handleStopAndFinish();
+                } else if (canStartRecording) {
+                  void handleStartRecording();
+                }
+              }}
+            >
+              {isRecordingActive ? <Square size={20} strokeWidth={1.5} /> : <Mic size={20} strokeWidth={1.5} />}
+            </button>
+          </div>
           <button
             type="button"
             className={`mobile-tab ${view === 'chat' ? 'active' : ''}`}
@@ -2889,49 +2935,6 @@ const MainApp: React.FC = () => {
                 <Settings size={20} strokeWidth={1.5} />
                 <span>{t('設定')}</span>
               </button>
-            </div>
-            <div className="mobile-more-row">
-              <span className="mobile-more-label">{t('保存先スペース')}</span>
-              <select
-                aria-label={t('録音先のスペース')}
-                className="input"
-                value={recordingSpaceId}
-                onChange={(e) => setRecordingSpaceId(e.target.value)}
-              >
-                {snapshot.folders.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="mobile-more-row">
-              <span className="mobile-more-label">{t('録音ソース')}</span>
-              <div style={{ display: 'flex', gap: '4px' }}>
-                {(
-                  [
-                    { id: 'mic', label: t('マイク') },
-                    { id: 'system', label: t('本体音声') },
-                    { id: 'both', label: t('両方') },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`tab-btn ${effectiveSourceMode === opt.id ? 'active' : ''}`}
-                    style={{ height: '32px', padding: '0 12px', fontSize: '12px' }}
-                    disabled={opt.id !== 'mic' && systemAudioDisabled}
-                    onClick={() => handleSelectSourceMode(opt.id)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              {systemAudioDisabled && (
-                <p className="text-muted" style={{ margin: '4px 0 0', fontSize: '11px', lineHeight: 1.4 }}>
-                  {t('本体の音・両方の録音は Android 10（API 29）以上で利用できます。現在はマイク録音のみ使用できます。')}
-                </p>
-              )}
             </div>
           </div>
         </div>

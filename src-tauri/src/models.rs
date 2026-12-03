@@ -278,6 +278,8 @@ pub struct AppSettings {
     pub active_asr_provider: AsrProviderKind,
     #[serde(default)]
     pub asr_custom_model: String,
+    #[serde(default)]
+    pub asr_custom_endpoint: String,
     pub language: String, // "auto" | "ja" | "en"
     #[serde(default = "default_ui_language")]
     pub ui_language: String, // "en" | "ja"

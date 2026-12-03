@@ -241,12 +241,14 @@ describe('#135: Android audio source selection UI and fallback notices', () => {
     });
   });
 
-  it('shows recording source choices inside portrait mobile More sheet on Android 10+', async () => {
+  it('shows recording source choices in mobile record long-press popover on Android 10+', async () => {
     setMobileViewport(true);
     setupAndroidAppInvoke({ supportsSystemAudio: true, apiLevel: 34 });
 
     render(<App />);
-    fireEvent.click(await screen.findByRole('button', { name: 'その他' }));
+    const recordBtn = await screen.findByRole('button', { name: '録音を開始' });
+    fireEvent.pointerDown(recordBtn);
+    await new Promise((r) => setTimeout(r, 520));
 
     const sysBtn = await screen.findByRole('button', { name: '本体音声' });
     const bothBtn = screen.getByRole('button', { name: '両方' });

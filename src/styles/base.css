@@ -1146,6 +1146,35 @@ button:disabled {
   padding: var(--sp-4);
 }
 
+.api-usage-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: var(--sp-3);
+}
+
+.api-usage-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-height: 88px;
+  padding-top: var(--sp-2);
+}
+
+.api-usage-bar {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.api-usage-bar-label {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
 /* Buttons (Unified control height scale via tokens.css) */
 .btn {
   display: inline-flex;

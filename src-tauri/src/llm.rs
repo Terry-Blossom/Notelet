@@ -1656,6 +1656,93 @@ pub async fn test_llm_connection(settings: &AppSettings) -> Result<String, Strin
     Ok(format!("LLM ({}) への接続に成功しました: {preview}", settings.llm_provider))
 }
 
+pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>, String> {
+    if !is_llm_provider_configured(settings) {
+        return Ok(Vec::new());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+    match settings.llm_provider.as_str() {
+        "openai" => {
+            let key = secrets::get_secret("llm_openai_api_key")?
+                .or_else(|| secrets::get_secret("openai_api_key")?)
+                .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?;
+            let base = settings.llm_endpoint.trim();
+            let url = if base.is_empty() {
+                "https://api.openai.com/v1/models".to_string()
+            } else {
+                format!("{}/models", base.trim_end_matches('/'))
+            };
+            let resp = client.get(url).bearer_auth(key.trim()).send().await.map_err(|e| format!("{e}"))?;
+            let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+            let mut models: Vec<String> = v["data"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m["id"].as_str().map(str::to_string))
+                        .filter(|id| id.contains("gpt") || id.contains("o1") || id.contains("o3"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            models.sort();
+            models.dedup();
+            Ok(models)
+        }
+        "openai_compatible" | "ollama" => {
+            let raw_ep = settings.llm_endpoint.trim();
+            if settings.llm_provider == "ollama" {
+                let endpoint = if raw_ep.is_empty() {
+                    "http://localhost:11434"
+                } else {
+                    raw_ep.trim_end_matches("/v1")
+                };
+                let resp = client
+                    .get(format!("{endpoint}/api/tags"))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Ollama: {e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+                let mut models: Vec<String> = v["models"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                models.sort();
+                Ok(models)
+            } else {
+                let url = format!("{}/models", raw_ep.trim_end_matches('/'));
+                let key = secrets::get_secret("llm_openai_compatible_api_key")?.unwrap_or_default();
+                let mut req = client.get(url);
+                if !key.trim().is_empty() {
+                    req = req.bearer_auth(key.trim());
+                }
+                let resp = req.send().await.map_err(|e| format!("{e}"))?;
+                let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+                let mut models: Vec<String> = v["data"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                models.sort();
+                models.dedup();
+                Ok(models)
+            }
+        }
+        "gemini" => Ok(vec![
+            "gemini-3.8-flash".into(),
+            "gemini-3.5-flash-lite".into(),
+            "gemini-2.5-flash".into(),
+            "gemini-2.5-pro".into(),
+        ]),
+        "anthropic" => Ok(vec![
+            "claude-sonnet-5-5".into(),
+            "claude-haiku-5-5".into(),
+            "claude-opus-5-5".into(),
+        ]),
+        _ => Ok(Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
