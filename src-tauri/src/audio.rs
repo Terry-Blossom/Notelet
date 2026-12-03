@@ -321,13 +321,15 @@ pub fn drain_and_mix_queues(
     }
 }
 
+type PendingSourceSwitch = Arc<Mutex<Option<(AudioSourceMode, Option<String>)>>>;
+
 pub struct AudioManager {
     runtime: Arc<Mutex<RecordingRuntime>>,
     live_chunk_pcm: Arc<Mutex<Vec<i16>>>,
     live_chunk_energy: Arc<Mutex<(f64, f64)>>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
-    pending_source_switch: Arc<Mutex<Option<(AudioSourceMode, Option<String>)>>>,
+    pending_source_switch: PendingSourceSwitch,
     #[cfg(target_os = "android")]
     android_sys_queue: Arc<Mutex<VecDeque<f32>>>,
     #[cfg(target_os = "android")]
@@ -1402,7 +1404,7 @@ fn build_resampled_stream(
             .or_else(|_| device.default_input_config())
     } else {
         select_preferred_16k_mono_input(device).or_else(|| device.default_input_config().ok())
-            .ok_or_else(|| cpal::DefaultStreamConfigError::StreamTypeNotSupported)
+            .ok_or(cpal::DefaultStreamConfigError::StreamTypeNotSupported)
     }
     .map_err(|e| format!("オーディオ設定を取得できませんでした（{e}）"))?;
 
