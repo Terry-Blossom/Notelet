@@ -1666,9 +1666,11 @@ pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>
         .map_err(|e| format!("HTTP client: {e}"))?;
     match settings.llm_provider.as_str() {
         "openai" => {
-            let key = secrets::get_secret("llm_openai_api_key")?
-                .or_else(|| secrets::get_secret("openai_api_key")?)
-                .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?;
+            let key = match secrets::get_secret("llm_openai_api_key")? {
+                Some(k) => Some(k),
+                None => secrets::get_secret("openai_api_key")?,
+            }
+            .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?;
             let base = settings.llm_endpoint.trim();
             let url = if base.is_empty() {
                 "https://api.openai.com/v1/models".to_string()

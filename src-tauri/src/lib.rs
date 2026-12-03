@@ -1732,7 +1732,7 @@ async fn transcribe_recording(
     };
     storage::append_audit(&mut data, "transcribed", &format!("note_id={}", final_note.id));
     storage::save_snapshot(&data)?;
-    api_usage::record_asr_request(final_note.duration_sec);
+    api_usage::record_asr_request(u32::try_from(final_note.duration_sec).unwrap_or(u32::MAX));
     Ok(final_note)
 }
 
