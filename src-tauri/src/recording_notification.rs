@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn throttler_enforces_min_interval_and_flushes_latest_update() {
-        let mut throttler = NotificationThrottler::new(MIN_UPDATE_INTERVAL_MS);
+        let mut throttler = NotificationThrottler::new(1500);
 
         // 初回は即時反映
         let p1 = sample_payload("1行目", false);
