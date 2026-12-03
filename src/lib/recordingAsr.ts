@@ -26,7 +26,7 @@ export function getRecordingAsrBlockReason(
   if (!model.is_local && !model.is_compatible) {
     return model.compatibility_reason || t('クラウドASRのAPIキーが未設定です。設定画面を確認してください。');
   }
-  if (!model.is_local && !settings.allow_cloud_asr) {
+  if (!model.is_local && model.provider !== 'notelet_server' && !settings.allow_cloud_asr) {
     return t('クラウドASRが許可されていません。設定画面で利用を許可してください。');
   }
   return null;

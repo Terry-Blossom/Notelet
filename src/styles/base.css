@@ -776,16 +776,18 @@ button:focus-visible,
 .topbar {
   height: 48px;
   flex-shrink: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 340px) minmax(max-content, 1fr);
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--sp-4);
   padding: 0 var(--sp-4);
   border-bottom: 1px solid var(--border-subtle);
   background-color: var(--bg-canvas);
+  min-width: 0;
 }
 
 .topbar-left {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -804,13 +806,15 @@ button:focus-visible,
 }
 
 .topbar-search {
+  flex: 0 1 340px;
+  max-width: 340px;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   height: var(--control-sm);
   min-height: var(--control-sm);
   width: 100%;
-  min-width: 0;
+  min-width: 120px;
   padding: 0 var(--sp-3);
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
@@ -865,6 +869,7 @@ button:focus-visible,
 }
 
 .topbar-right {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -973,9 +978,13 @@ button:focus-visible,
   }
 
   .topbar {
-    grid-template-columns: minmax(0, auto) minmax(96px, 1fr) auto;
     gap: var(--sp-2);
     padding: 0 var(--sp-3);
+  }
+
+  .topbar-search {
+    flex: 1 1 180px;
+    min-width: 96px;
   }
 
   .page-container {
