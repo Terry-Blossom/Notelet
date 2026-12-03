@@ -10,9 +10,6 @@ use std::sync::{Mutex, OnceLock};
 
 const SERVICE_NAME: &str = "app.notelet.desktop";
 const KEYCHAIN_ACCOUNT: &str = "__notelet_master_key__";
-// Legacy KoeNote migration fallback (scheduled for removal in v1.0.0)
-const LEGACY_SERVICE_NAME: &str = "app.koenote.desktop";
-const LEGACY_KEYCHAIN_ACCOUNT: &str = "__koenote_master_key__";
 const ENC_PREFIX: &str = "ENCv1:";
 const DPAPI_PREFIX: &str = "DPAPIv1:";
 
@@ -164,7 +161,6 @@ mod win_dpapi {
     }
 
     const ENTROPY: &[u8] = b"app.notelet.desktop.vault.v1";
-    const LEGACY_ENTROPY: &[u8] = b"app.koenote.desktop.vault.v1";
 
     pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
         protect_with_entropy(plain, ENTROPY)
@@ -174,9 +170,6 @@ mod win_dpapi {
         unprotect_with_entropy(cipher, ENTROPY)
     }
 
-    pub fn unprotect_legacy(cipher: &[u8]) -> Option<Vec<u8>> {
-        unprotect_with_entropy(cipher, LEGACY_ENTROPY)
-    }
 }
 
 fn write_protected_master_key_fallback(encoded_b64: &str) {
@@ -196,17 +189,13 @@ fn write_protected_master_key_fallback(encoded_b64: &str) {
     restrict_file_permissions(&path);
 }
 
-fn read_master_key_file(path: &Path, legacy: bool) -> Option<[u8; 32]> {
+fn read_master_key_file(path: &Path) -> Option<[u8; 32]> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     #[cfg(windows)]
     if let Some(rest) = trimmed.strip_prefix(DPAPI_PREFIX) {
         let protected = B64.decode(rest.trim()).ok()?;
-        let plain = if legacy {
-            win_dpapi::unprotect_legacy(&protected)?
-        } else {
-            win_dpapi::unprotect(&protected)?
-        };
+        let plain = win_dpapi::unprotect(&protected)?;
         if plain.len() == 32 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&plain);
@@ -214,7 +203,6 @@ fn read_master_key_file(path: &Path, legacy: bool) -> Option<[u8; 32]> {
         }
         return None;
     }
-    let _ = legacy;
     if let Ok(bytes) = B64.decode(trimmed) {
         if bytes.len() == 32 {
             let mut key = [0u8; 32];
@@ -227,7 +215,7 @@ fn read_master_key_file(path: &Path, legacy: bool) -> Option<[u8; 32]> {
 
 fn read_protected_master_key_fallback() -> Option<[u8; 32]> {
     let path = master_key_fallback_path();
-    let key = read_master_key_file(&path, false)?;
+    let key = read_master_key_file(&path)?;
     let raw = fs::read_to_string(&path).ok()?;
     if !raw.trim().starts_with(DPAPI_PREFIX) {
         // Upgrade legacy plaintext fallback key to DPAPI-protected / 0600
@@ -236,53 +224,13 @@ fn read_protected_master_key_fallback() -> Option<[u8; 32]> {
     Some(key)
 }
 
-/// 旧 KoeNote のキーチェーン・マスターキーを Notelet 側へ移行する。
-pub fn migrate_legacy_secrets() {
-    let new_key_path = master_key_fallback_path();
-    if !new_key_path.exists() {
-        let candidates = [
-            vault_dir().join(".koenote_master_key"),
-            legacy_vault_dir().join(".koenote_master_key"),
-        ];
-        for old_path in candidates {
-            if !old_path.is_file() {
-                continue;
-            }
-            if let Some(key) = read_master_key_file(&old_path, true) {
-                write_protected_master_key_fallback(&B64.encode(key));
-                let _ = fs::remove_file(&old_path);
-                break;
-            }
-        }
-    }
-
-    if let Ok(new_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
-        if new_entry.get_password().is_err() {
-            if let Ok(old_entry) = Entry::new(LEGACY_SERVICE_NAME, LEGACY_KEYCHAIN_ACCOUNT) {
-                if let Ok(encoded) = old_entry.get_password() {
-                    let _ = new_entry.set_password(encoded.trim());
-                }
-            }
-        }
-    }
-
-    let new_vault = secrets_vault_path();
-    let old_vault = legacy_vault_dir().join("secrets_vault.json");
-    if !new_vault.exists() && old_vault.exists() {
-        let _ = fs::copy(&old_vault, &new_vault);
-        restrict_file_permissions(&new_vault);
-    }
-}
+pub fn migrate_legacy_secrets() {}
 
 fn vault_dir() -> PathBuf {
     let dir = crate::storage::default_data_root().join("Notelet");
     let _ = fs::create_dir_all(&dir);
     restrict_dir_permissions(&dir);
     dir
-}
-
-fn legacy_vault_dir() -> PathBuf {
-    crate::storage::default_data_root().join("KoeNote")
 }
 
 fn master_key_fallback_path() -> PathBuf {

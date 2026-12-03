@@ -49,7 +49,7 @@ Download installers from [GitHub Releases](../../releases). The Android universa
 ## Data and privacy
 
 - The note database is stored at `Notelet/notelet.db` in the OS application-data directory. Recordings and models are stored in the app data directory as well.
-- Set `NOTELET_DATA_DIR` to change the app data location. Migration from legacy KoeNote data is supported.
+- Set `NOTELET_DATA_DIR` to change the app data location.
 - API keys and other credentials are stored in the OS credential store or encrypted storage.
 - Local ASR and Ollama can process audio or LLM requests locally. When cloud ASR, cloud LLMs, or Cloudflare D1 sync are enabled, the audio, text, or note data needed for those operations is sent to the selected service. Review each service's terms and privacy policy.
 
