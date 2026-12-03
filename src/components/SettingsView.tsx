@@ -139,7 +139,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (isAndroidRuntime()) return 'cloud';
     if (settings.active_asr_provider === 'local_parakeet') return 'parakeet';
     if (settings.active_asr_provider === 'local_qwen') return 'qwen';
-    if (settings.active_asr_provider.startsWith('cloud_')) return 'cloud';
+    if (settings.active_asr_provider.startsWith('cloud_') || settings.active_asr_provider === 'notelet_server') return 'cloud';
     return 'whisper';
   });
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
@@ -321,7 +321,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const qwenModels = realtimeModels.filter((m) => m.provider === 'local_qwen');
   const cloudModels = realtimeModels.filter((m) => !m.is_local);
   const [selectedCloudProvider, setSelectedCloudProvider] = useState<string>(() =>
-    settings.active_asr_provider && settings.active_asr_provider.startsWith('cloud_')
+    settings.active_asr_provider &&
+    (settings.active_asr_provider.startsWith('cloud_') || settings.active_asr_provider === 'notelet_server')
       ? settings.active_asr_provider
       : 'cloud_openai'
   );
@@ -998,6 +999,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         { id: 'cloud_deepgram', label: 'Deepgram' },
                         { id: 'cloud_stepfun', label: 'StepFun' },
                         { id: 'cloud_soniox', label: 'Soniox' },
+                        { id: 'notelet_server', label: 'Notelet-Server (ローカルASR)' },
                       ].map((p) => (
                         <button
                           key={p.id}

@@ -10,7 +10,8 @@ export type AsrProviderKind =
   | 'cloud_stepfun'
   | 'cloud_google'
   | 'cloud_google_ai_studio'
-  | 'cloud_soniox';
+  | 'cloud_soniox'
+  | 'notelet_server';
 
 export interface AudioDeviceInfo {
   id: string;

@@ -1605,40 +1605,40 @@ export const MainApp: React.FC = () => {
               ) : (
                 <h1 className="topbar-title">{topbarTitle}</h1>
               )}
-            </div>
 
-            {(() => {
-              const syncEnabled = Boolean(
-                snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
-              );
-              const onSyncClick = syncEnabled ? () => void triggerSyncNow() : undefined;
-              if ((view === 'notes' || view === 'editor') && activeNote) {
-                return (
-                  <SyncBadge
-                    sync={activeNote.sync}
-                    storageMode={activeNote.storage_mode}
-                    onClick={onSyncClick}
-                    disabled={syncingNow}
-                  />
+              {(() => {
+                const syncEnabled = Boolean(
+                  snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
                 );
-              }
-              if (
-                syncEnabled &&
-                snapshot.notes.some(
-                  (n) => n.sync?.status === 'pending' || n.sync?.status === 'failed'
-                )
-              ) {
-                return (
-                  <SyncBadge
-                    sync={{ status: 'pending', last_synced_at: null, error: null }}
-                    storageMode={snapshot.settings.cloud_only_mode ? 'cloud_only' : 'local'}
-                    onClick={onSyncClick}
-                    disabled={syncingNow}
-                  />
-                );
-              }
-              return null;
-            })()}
+                const onSyncClick = syncEnabled ? () => void triggerSyncNow() : undefined;
+                if ((view === 'notes' || view === 'editor') && activeNote) {
+                  return (
+                    <SyncBadge
+                      sync={activeNote.sync}
+                      storageMode={activeNote.storage_mode}
+                      onClick={onSyncClick}
+                      disabled={syncingNow}
+                    />
+                  );
+                }
+                if (
+                  syncEnabled &&
+                  snapshot.notes.some(
+                    (n) => n.sync?.status === 'pending' || n.sync?.status === 'failed'
+                  )
+                ) {
+                  return (
+                    <SyncBadge
+                      sync={{ status: 'pending', last_synced_at: null, error: null }}
+                      storageMode={snapshot.settings.cloud_only_mode ? 'cloud_only' : 'local'}
+                      onClick={onSyncClick}
+                      disabled={syncingNow}
+                    />
+                  );
+                }
+                return null;
+              })()}
+            </div>
 
             <button
               type="button"
@@ -1653,9 +1653,8 @@ export const MainApp: React.FC = () => {
               <span>{t('ノートや会話を検索...')}</span>
             </button>
 
-            <div id="topbar-share-slot" className="topbar-share-slot" />
-
             <div className="topbar-right">
+              <div id="topbar-share-slot" className="topbar-share-slot" />
               {!mobile && (
                 <button
                   type="button"
