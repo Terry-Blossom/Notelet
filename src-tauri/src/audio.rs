@@ -327,6 +327,7 @@ pub struct AudioManager {
     live_chunk_energy: Arc<Mutex<(f64, f64)>>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    pending_source_switch: Arc<Mutex<Option<(AudioSourceMode, Option<String>)>>>,
     #[cfg(target_os = "android")]
     android_sys_queue: Arc<Mutex<VecDeque<f32>>>,
     #[cfg(target_os = "android")]
@@ -404,6 +405,7 @@ impl AudioManager {
             live_chunk_energy: Arc::new(Mutex::new((0.0, 0.0))),
             stop_flag: Arc::new(AtomicBool::new(false)),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            pending_source_switch: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "android")]
             android_sys_queue: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(target_os = "android")]
@@ -842,9 +844,14 @@ impl AudioManager {
             };
         }
 
+        *self
+            .pending_source_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let runtime = Arc::clone(&self.runtime);
         let stop_flag = Arc::clone(&self.stop_flag);
         let paused_flag = Arc::clone(&self.paused_flag);
+        let pending_source_switch = Arc::clone(&self.pending_source_switch);
         let chunk_cb = Arc::clone(&self.live_chunk_pcm);
         let energy_cb = Arc::clone(&self.live_chunk_energy);
         #[cfg(target_os = "android")]
@@ -969,6 +976,127 @@ impl AudioManager {
                 let now = Instant::now();
                 let dt = now.duration_since(last_tick).as_millis() as u64;
                 last_tick = now;
+
+                if let Some((next_mode, next_did)) = pending_source_switch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    streams.clear();
+                    if let Ok(mut mq) = mic_queue.lock() {
+                        mq.clear();
+                    }
+                    if let Ok(mut sq) = sys_queue.lock() {
+                        sq.clear();
+                    }
+                    let switch_host = cpal::default_host();
+                    let want_mic = matches!(next_mode, AudioSourceMode::Mic | AudioSourceMode::Both);
+                    let want_sys = matches!(next_mode, AudioSourceMode::System | AudioSourceMode::Both);
+                    let mut new_dev_name = String::new();
+
+                    if want_mic {
+                        let mdev = if let Some(ref d_str) = next_did {
+                            if d_str.starts_with("in:") {
+                                let target_name = d_str.splitn(3, ':').nth(2).unwrap_or("");
+                                switch_host
+                                    .input_devices()
+                                    .ok()
+                                    .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(target_name)))
+                                    .or_else(|| switch_host.default_input_device())
+                            } else {
+                                switch_host.default_input_device()
+                            }
+                        } else {
+                            switch_host.default_input_device()
+                        };
+                        if let Some(mdev) = mdev {
+                            new_dev_name = mdev.name().unwrap_or_else(|_| "Microphone".to_string());
+                            if let Ok(s) = build_resampled_stream(
+                                &mdev,
+                                false,
+                                Arc::clone(&mic_queue),
+                                Arc::clone(&paused_flag),
+                                Arc::clone(&runtime),
+                            ) {
+                                if s.play().is_ok() {
+                                    streams.push(s);
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(not(target_os = "android"))]
+                    if want_sys {
+                        #[cfg(target_os = "linux")]
+                        let sdev = {
+                            let default_output_name = switch_host
+                                .default_output_device()
+                                .and_then(|d| d.name().ok())
+                                .map(|n| n.to_ascii_lowercase());
+                            switch_host
+                                .input_devices()
+                                .ok()
+                                .and_then(|it| {
+                                    let list: Vec<Device> = it.collect();
+                                    list.into_iter().find(|d| {
+                                        let lower = d.name().unwrap_or_default().to_ascii_lowercase();
+                                        lower.contains(".monitor")
+                                            && default_output_name
+                                                .as_ref()
+                                                .map(|dn| lower.contains(dn))
+                                                .unwrap_or(true)
+                                    })
+                                })
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let sdev = {
+                            if let Some(ref d_str) = next_did {
+                                if d_str.starts_with("out:") {
+                                    let target_name = d_str
+                                        .splitn(3, ':')
+                                        .nth(2)
+                                        .unwrap_or("")
+                                        .trim_end_matches("（システム音声）");
+                                    switch_host
+                                        .output_devices()
+                                        .ok()
+                                        .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(target_name)))
+                                        .or_else(|| switch_host.default_output_device())
+                                } else {
+                                    switch_host.default_output_device()
+                                }
+                            } else {
+                                switch_host.default_output_device()
+                            }
+                        };
+                        if let Some(sdev) = sdev {
+                            let sname = sdev.name().unwrap_or_else(|_| "System Audio".to_string());
+                            if new_dev_name.is_empty() {
+                                new_dev_name = format!("{sname} (Loopback)");
+                            } else {
+                                new_dev_name = format!("{new_dev_name} + {sname}");
+                            }
+                            if let Ok(s) = build_resampled_stream(
+                                &sdev,
+                                !cfg!(target_os = "linux"),
+                                Arc::clone(&sys_queue),
+                                Arc::clone(&paused_flag),
+                                Arc::clone(&runtime),
+                            ) {
+                                if s.play().is_ok() {
+                                    streams.push(s);
+                                }
+                            }
+                        }
+                    }
+
+                    active_mode = next_mode.clone();
+                    let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    rt.source_mode = next_mode;
+                    if !new_dev_name.is_empty() {
+                        rt.device_name = new_dev_name;
+                    }
+                }
 
                 if paused_flag.load(Ordering::SeqCst) {
                     if let Ok(mut mq) = mic_queue.lock() {
@@ -1147,6 +1275,25 @@ impl AudioManager {
 
         self.worker = Some(handle);
         Ok(self.status())
+    }
+
+    pub fn switch_source(
+        &mut self,
+        source_mode: AudioSourceMode,
+        device_id: Option<String>,
+    ) -> Result<RecordingStatus, String> {
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if rt.state != "recording" && rt.state != "paused" {
+            return Err("録音中ではありません。".to_string());
+        }
+        *self
+            .pending_source_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((source_mode.clone(), device_id));
+        rt.source_mode = source_mode;
+        rt.fallback_reason = None;
+        rt.fallback_detail = None;
+        Ok(rt.to_status())
     }
 
     pub fn pause(&mut self) -> RecordingStatus {

@@ -1005,7 +1005,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           key={p.id}
                           type="button"
                           className={`chip-filter ${selectedCloudProvider === p.id ? 'active' : ''}`}
-                          onClick={() => setSelectedCloudProvider(p.id)}
+                          onClick={() => {
+                            setSelectedCloudProvider(p.id);
+                            setRemoteAsrModels([]);
+                            const primary = cloudModels.find((m) => m.provider === p.id);
+                            if (primary) {
+                              update({
+                                active_asr_provider: primary.provider,
+                                active_asr_model_id: primary.id,
+                                asr_custom_model: '',
+                              });
+                            }
+                          }}
                         >
                           {p.label}
                         </button>
@@ -1013,75 +1024,164 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="stack-sm">
-                    {cloudModels
-                      .filter((m) => m.provider === selectedCloudProvider)
-                      .map(renderModelRow)}
-                  </div>
+                  {(() => {
+                    const primaryModel = cloudModels.find((m) => m.provider === selectedCloudProvider);
+                    const isProviderActive = primaryModel && settings.active_asr_provider === selectedCloudProvider;
+                    const keyInfo =
+                      selectedCloudProvider === 'cloud_openai'
+                        ? { key: 'openai_api_key', label: 'OpenAI API Key', saved: secretStatus?.openai_api_key }
+                        : selectedCloudProvider === 'cloud_deepgram'
+                        ? { key: 'deepgram_api_key', label: 'Deepgram API Key', saved: secretStatus?.deepgram_api_key }
+                        : selectedCloudProvider === 'cloud_groq'
+                        ? { key: 'groq_api_key', label: 'Groq API Key', saved: secretStatus?.groq_api_key }
+                        : selectedCloudProvider === 'cloud_stepfun'
+                        ? { key: 'stepfun_api_key', label: 'StepFun API Key', saved: secretStatus?.stepfun_api_key }
+                        : selectedCloudProvider === 'cloud_google'
+                        ? { key: 'google_stt_api_key', label: 'Google Cloud OAuth2 Token (ya29...)', saved: secretStatus?.google_stt_api_key }
+                        : selectedCloudProvider === 'cloud_google_ai_studio'
+                        ? { key: 'google_ai_studio_api_key', label: 'Google AI Studio API Key (AIza...)', saved: secretStatus?.google_ai_studio_api_key }
+                        : selectedCloudProvider === 'cloud_soniox'
+                        ? { key: 'soniox_api_key', label: 'Soniox API Key', saved: secretStatus?.soniox_api_key }
+                        : null;
+                    return (
+                      <div className="surface-card stack-sm">
+                        <div className="row-between">
+                          <strong>{primaryModel?.name ?? selectedCloudProvider}</strong>
+                          {isProviderActive ? (
+                            <span className="status-chip ok">{t('使用中')}</span>
+                          ) : (
+                            primaryModel && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() =>
+                                  update({
+                                    active_asr_provider: primaryModel.provider,
+                                    active_asr_model_id: primaryModel.id,
+                                  })
+                                }
+                              >
+                                {t('この接続先を使用')}
+                              </button>
+                            )
+                          )}
+                        </div>
 
-                  <div className="surface-subtle stack-xs">
-                    <label
-                      htmlFor="asr-custom-model-input"
-                      className="text-muted"
-                      style={{ fontSize: '12px', fontWeight: 600 }}
-                    >
-                      {t('クラウド ASR モデル名の上書き（任意）')}
-                    </label>
-                    <input
-                      id="asr-custom-model-input"
-                      type="text"
-                      className="input"
-                      value={settings.asr_custom_model ?? ''}
-                      onChange={(e) => update({ asr_custom_model: e.target.value })}
-                      placeholder={t('空欄時は選択モデルの既定IDを使用（例: gpt-transcribe / nova-3 / gemini-3.8-flash / stt-async-v6）')}
-                    />
-                    <span className="text-muted" style={{ fontSize: '11.5px' }}>
-                      {t('新しいモデルがリリースされた場合、ここに直接モデルIDを入力して切り替えることができます。')}
-                    </span>
-                    <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
-                      {t('カスタム API エンドポイント（ASR・任意）')}
-                    </label>
-                    <input
-                      type="url"
-                      className="input"
-                      value={settings.asr_custom_endpoint ?? ''}
-                      onChange={(e) => update({ asr_custom_endpoint: e.target.value })}
-                      placeholder="https://api.openai.com/v1"
-                    />
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={async () => {
-                          if (!isTauriRuntime()) return;
-                          try {
-                            const list = await apiListCloudAsrModels(selectedCloudProvider);
-                            setRemoteAsrModels(list);
-                            flash(t('{0} 件の ASR モデルを取得しました', [list.length]));
-                          } catch (e) {
-                            flash(e instanceof Error ? e.message : String(e));
-                          }
-                        }}
-                      >
-                        {t('接続先からモデル一覧を取得')}
-                      </button>
-                    </div>
-                    {remoteAsrModels.length > 0 && (
-                      <select
-                        className="input"
-                        aria-label={t('取得した ASR モデル')}
-                        value={settings.asr_custom_model}
-                        onChange={(e) => update({ asr_custom_model: e.target.value })}
-                      >
-                        <option value="">{t('既定モデルを使用')}</option>
-                        {remoteAsrModels.map((id) => (
-                          <option key={id} value={id}>
-                            {id}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
+                        {selectedCloudProvider === 'notelet_server' ? (
+                          <div className="text-muted" style={{ fontSize: '12px' }}>
+                            {t('「設定 ＞ 同期 ＞ Notelet-Server (Tailscale)」に登録したサーバーURLとトークンを使用して Windows 側のローカル Whisper で文字起こしします。')}
+                          </div>
+                        ) : (
+                          <>
+                            {keyInfo && (
+                              <div className="stack-xs">
+                                <div className="row-between">
+                                  <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
+                                    {keyInfo.label}
+                                  </label>
+                                  <span className={`status-chip ${keyInfo.saved ? 'ok' : 'warn'}`}>
+                                    {keyInfo.saved ? t('保存済み') : t('未設定')}
+                                  </span>
+                                </div>
+                                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                  <input
+                                    type="password"
+                                    className="input"
+                                    style={{ flex: '1 1 200px', minWidth: 0 }}
+                                    placeholder={keyInfo.saved ? t('保存済み（更新する場合のみ入力）') : t('APIキーを入力')}
+                                    value={secretInputs[keyInfo.key] || ''}
+                                    onChange={(e) =>
+                                      setSecretInputs((p) => ({ ...p, [keyInfo.key]: e.target.value }))
+                                    }
+                                    onBlur={() => {
+                                      if ((secretInputs[keyInfo.key] || '').trim()) {
+                                        void saveKey(keyInfo.key);
+                                      }
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-sm"
+                                    onClick={() => saveKey(keyInfo.key)}
+                                  >
+                                    <Key size={14} strokeWidth={1.5} />
+                                    {t('保存')}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="stack-xs">
+                              <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
+                                {t('カスタム API エンドポイント（ASR・任意）')}
+                              </label>
+                              <input
+                                type="url"
+                                className="input"
+                                value={settings.asr_custom_endpoint ?? ''}
+                                onChange={(e) => update({ asr_custom_endpoint: e.target.value })}
+                                placeholder="https://api.openai.com/v1"
+                              />
+                            </div>
+
+                            <div className="stack-xs">
+                              <div className="row-between" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                                <label
+                                  htmlFor="asr-custom-model-input"
+                                  className="text-muted"
+                                  style={{ fontSize: '12px', fontWeight: 600 }}
+                                >
+                                  {t('使用モデル（接続先ごとに1つ）')}
+                                </label>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={async () => {
+                                    if (!isTauriRuntime()) return;
+                                    try {
+                                      const list = await apiListCloudAsrModels(selectedCloudProvider);
+                                      setRemoteAsrModels(list);
+                                      if (list.length > 0 && !list.includes(settings.asr_custom_model || '')) {
+                                        update({ asr_custom_model: list[0] });
+                                      }
+                                      flash(t('{0} 件の ASR モデルを取得しました', [list.length]));
+                                    } catch (e) {
+                                      flash(e instanceof Error ? e.message : String(e));
+                                    }
+                                  }}
+                                >
+                                  {t('接続先からモデル一覧を取得')}
+                                </button>
+                              </div>
+                              {remoteAsrModels.length > 0 && (
+                                <select
+                                  className="input"
+                                  aria-label={t('取得した ASR モデル')}
+                                  value={settings.asr_custom_model}
+                                  onChange={(e) => update({ asr_custom_model: e.target.value })}
+                                >
+                                  <option value="">{t('既定モデルを使用')}</option>
+                                  {remoteAsrModels.map((id) => (
+                                    <option key={id} value={id}>
+                                      {id}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <input
+                                id="asr-custom-model-input"
+                                type="text"
+                                className="input"
+                                value={settings.asr_custom_model ?? ''}
+                                onChange={(e) => update({ asr_custom_model: e.target.value })}
+                                placeholder={t('空欄時は既定モデルを使用（または取得一覧から選択）')}
+                              />
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </section>
@@ -1364,35 +1464,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                    <label className="text-muted">{t('モデル名')}</label>
-                    <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                      {settings.llm_provider === 'openai' &&
-                        ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.4'].map((preset) => (
-                          <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
-                            {preset}
-                          </button>
-                        ))}
-                      {settings.llm_provider === 'gemini' &&
-                        ['gemini-3.8-flash', 'gemini-3.5-flash-lite'].map((preset) => (
-                          <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
-                            {preset}
-                          </button>
-                        ))}
-                      {settings.llm_provider === 'anthropic' &&
-                        ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5'].map((preset) => (
-                          <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
-                            {preset}
-                          </button>
-                        ))}
-                      {settings.llm_provider === 'ollama' &&
-                        ['qwen3:8b', 'gemma3:4b', 'llama3.3'].map((preset) => (
-                          <button key={preset} type="button" className="chip-filter" onClick={() => update({ llm_model: preset })}>
-                            {preset}
-                          </button>
-                        ))}
-                    </div>
-                  </div>
+                  <label className="text-muted">{t('使用モデル（接続先ごとに1つ）')}</label>
                   <input
                     type="text"
                     className="input"
