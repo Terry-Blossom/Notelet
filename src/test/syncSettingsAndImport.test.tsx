@@ -18,7 +18,6 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 import { SettingsView } from '../components/SettingsView';
 import { SyncSettingsPanel } from '../components/settings/SyncSettingsPanel';
-import { NotionImportPanel } from '../components/settings/NotionImportPanel';
 
 const baseSettings: AppSettings = {
   plan_tier: 'enterprise',
@@ -63,7 +62,7 @@ const d1Provider: ProviderInfo = {
   ],
 };
 
-describe('#137: SyncSettingsPanel & NotionImportPanel', () => {
+describe('SyncSettingsPanel', () => {
   beforeEach(() => {
     setLocale('ja');
     invokeMock.mockReset();
@@ -233,70 +232,7 @@ describe('#137: SyncSettingsPanel & NotionImportPanel', () => {
     });
   });
 
-  it('runs read-only Notion import flow (token -> search -> select -> import -> counts)', async () => {
-    const onAfterImport = vi.fn();
-
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'notion_import_search') {
-        return [
-          { id: 'db-1', title: '議事録DB', kind: 'database' },
-          { id: 'pg-2', title: 'プロジェクトメモ', kind: 'page' },
-        ];
-      }
-      if (cmd === 'notion_import_run') {
-        return {
-          imported: 5,
-          updated: 0,
-          skipped: 2,
-          failed: 1,
-          errors: ['page-x: unsupported block'],
-        };
-      }
-      return null;
-    });
-
-    render(<NotionImportPanel onAfterImport={onAfterImport} />);
-
-    // Read-only notice must be explicitly shown
-    expect(screen.getByText(/Notion には書き込みません/)).toBeInTheDocument();
-
-    const tokenInput = screen.getByLabelText('Notion トークン') as HTMLInputElement;
-    expect(tokenInput.type).toBe('password');
-    fireEvent.change(tokenInput, { target: { value: 'ntn_readonly_token' } });
-
-    const queryInput = screen.getByLabelText('Notion 検索キーワード');
-    fireEvent.change(queryInput, { target: { value: '議事録' } });
-
-    fireEvent.click(screen.getByRole('button', { name: '検索' }));
-
-    const targetOption = await screen.findByRole('option', { name: /議事録DB（データベース）/ });
-    expect(invokeMock).toHaveBeenCalledWith('notion_import_search', {
-      token: 'ntn_readonly_token',
-      query: '議事録',
-    });
-
-    // Import button is disabled until a target is selected
-    const importBtn = screen.getByRole('button', { name: '取り込みを実行' });
-    expect(importBtn).toBeDisabled();
-
-    fireEvent.click(targetOption);
-    expect(importBtn).not.toBeDisabled();
-
-    fireEvent.click(importBtn);
-
-    expect(
-      await screen.findByText('取り込み完了: 新規 5 件 / 更新 0 件 / スキップ 2 件 / 失敗 1 件')
-    ).toBeInTheDocument();
-    expect(screen.getByText('page-x: unsupported block')).toBeInTheDocument();
-    expect(invokeMock).toHaveBeenCalledWith('notion_import_run', {
-      token: 'ntn_readonly_token',
-      targetId: 'db-1',
-      targetKind: 'database',
-    });
-    expect(onAfterImport).toHaveBeenCalledTimes(1);
-  });
-
-  it('exposes Sync and Notion import inside SettingsView and removes Notion viewer from Storage tab', async () => {
+  it('exposes Sync inside SettingsView and keeps import tab without Notion UI', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       switch (cmd) {
         case 'list_audio_devices':
@@ -342,6 +278,9 @@ describe('#137: SyncSettingsPanel & NotionImportPanel', () => {
         onSetSecret={vi.fn()}
         onExportAll={vi.fn()}
         onPurgeAll={vi.fn()}
+        folders={[]}
+        notes={[]}
+        onImportNotes={vi.fn()}
       />
     );
 

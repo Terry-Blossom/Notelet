@@ -397,6 +397,13 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
 
     expect(mergeSyncedSnapshot(prev, staleIncoming)).toBe(prev);
 
+    const deletedElsewhere: AppDataSnapshot = {
+      ...prev,
+      notes: [],
+    };
+    const mergedAfterDelete = mergeSyncedSnapshot(prev, deletedElsewhere);
+    expect(mergedAfterDelete.notes).toHaveLength(0);
+
     const metadataOnly: Note = {
       ...syncedNote,
       tags: ['tag-1'],

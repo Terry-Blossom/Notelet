@@ -64,6 +64,7 @@ import { NoteMemoPanel } from './note-editor/NoteMemoPanel';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
+import { NoteTitleInput, NoteTitleEditState } from './note-editor/NoteTitleInput';
 import { SyncBadge } from './SyncBadge';
 import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
 import {
@@ -265,46 +266,18 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const latestNoteRef = useRef(note);
   latestNoteRef.current = note;
 
-  // Inline title editing with Enter confirm / Esc cancel
-  const [titleDraft, setTitleDraft] = useState(note.title);
-  const titleSnapshotRef = useRef(note.title);
-  const titleInputRef = useRef<HTMLTextAreaElement>(null);
-  const skipTitleBlurSaveRef = useRef(false);
-  const titleDirtyRef = useRef(false);
-
-  const adjustTitleHeight = useCallback(() => {
-    const el = titleInputRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    if (el.scrollHeight > 0) {
-      el.style.height = `${el.scrollHeight}px`;
-    }
-  }, []);
-
-  useEffect(() => {
-    adjustTitleHeight();
-    window.addEventListener('resize', adjustTitleHeight);
-    return () => window.removeEventListener('resize', adjustTitleHeight);
-  }, [titleDraft, note.id, viewingFolderId, adjustTitleHeight]);
+  const titleEditStateRef = useRef<NoteTitleEditState>({
+    dirty: false,
+    focused: false,
+    draft: note.title,
+  });
 
   useEffect(() => {
     setViewingFolderId(null);
-    skipTitleBlurSaveRef.current = false;
-    titleDirtyRef.current = false;
-    setTitleDraft(note.title);
-    titleSnapshotRef.current = note.title;
     setExportMenuOpen(false);
     setDictSuggestionsOpen(false);
     setDictSuggestionsDismissed(false);
   }, [note.id, openNoteSeq]);
-
-  useEffect(() => {
-    if (titleDirtyRef.current || (titleInputRef.current && document.activeElement === titleInputRef.current)) {
-      return;
-    }
-    setTitleDraft(note.title);
-    titleSnapshotRef.current = note.title;
-  }, [note.title]);
 
   // Tabs: 3 stages (文字起こし / 要約 / メモ)
   const [activeTab, setActiveTab] = useState<'transcript' | 'summary' | 'memo'>('transcript');
@@ -415,13 +388,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     try {
       const fetched = await apiFetchCloudNoteContent(note.id);
       setViewerNote(fetched);
+      const titleState = titleEditStateRef.current;
       if (
         fetched.title &&
-        fetched.title !== titleDraft &&
-        !titleDirtyRef.current &&
-        !(titleInputRef.current && document.activeElement === titleInputRef.current)
+        fetched.title !== titleState.draft &&
+        !titleState.dirty &&
+        !titleState.focused
       ) {
-        setTitleDraft(fetched.title);
+        onUpdateNote({ ...note, title: fetched.title });
       }
       if (onCloudNoteLoaded) {
         await onCloudNoteLoaded(fetched);
@@ -1002,30 +976,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       } else {
         memoTabRef.current?.focus();
       }
-    }
-  };
-
-  const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter') {
-      if (e.nativeEvent.isComposing || e.keyCode === 229) {
-        return;
-      }
-      e.preventDefault();
-      titleDirtyRef.current = false;
-      skipTitleBlurSaveRef.current = true;
-      const trimmed = titleDraft.trim();
-      titleSnapshotRef.current = trimmed;
-      if (trimmed !== latestNoteRef.current.title) {
-        onUpdateNote({ ...latestNoteRef.current, title: trimmed, updated_at: new Date().toISOString() });
-        onFlushNote?.();
-      }
-      titleInputRef.current?.blur();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      titleDirtyRef.current = false;
-      skipTitleBlurSaveRef.current = true;
-      setTitleDraft(titleSnapshotRef.current);
-      titleInputRef.current?.blur();
     }
   };
 
@@ -2158,40 +2108,12 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         )}
         {/* Header */}
         <header className="note-header">
-          <textarea
-            ref={titleInputRef}
-            rows={1}
-            aria-label={t('ノートタイトル')}
-            className="note-title-input"
-            value={titleDraft}
-            placeholder={t('無題のノート')}
-            onInput={adjustTitleHeight}
-            onFocus={() => {
-              titleSnapshotRef.current = titleDraft;
-            }}
-            onChange={(e) => {
-              titleDirtyRef.current = true;
-              setTitleDraft(e.target.value);
-            }}
-            onBlur={() => {
-              titleDirtyRef.current = false;
-              if (skipTitleBlurSaveRef.current) {
-                skipTitleBlurSaveRef.current = false;
-                return;
-              }
-              const trimmed = titleDraft.trim();
-              titleSnapshotRef.current = trimmed;
-              if (trimmed !== latestNoteRef.current.title) {
-                onUpdateNote({
-                  ...latestNoteRef.current,
-                  title: trimmed,
-                  updated_at: new Date().toISOString(),
-                });
-                // デバウンス中に閉じられても失われないよう即時 flush する。
-                onFlushNote?.();
-              }
-            }}
-            onKeyDown={handleTitleKeyDown}
+          <NoteTitleInput
+            note={note}
+            openNoteSeq={openNoteSeq}
+            editStateRef={titleEditStateRef}
+            onUpdateNote={onUpdateNote}
+            onFlushNote={onFlushNote}
           />
 
           {/* Metadata Pills */}

@@ -492,10 +492,22 @@ fn migrate_legacy_json_to_sqlite_if_needed(conn: &mut Connection) {
         return;
     }
 
-    let mut snap = fs::read_to_string(&json_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<AppDataSnapshot>(&raw).ok())
-        .unwrap_or_else(default_snapshot);
+    let raw = match fs::read_to_string(&json_path) {
+        Ok(content) => content,
+        Err(_) => {
+            if journal.exists() {
+                eprintln!("notelet: legacy JSON migration skipped (missing notelet_data.json, journal present)");
+            }
+            return;
+        }
+    };
+    let mut snap = match serde_json::from_str::<AppDataSnapshot>(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("notelet: legacy JSON migration skipped (invalid JSON): {err}");
+            return;
+        }
+    };
     apply_legacy_journal(&mut snap, &journal);
     snap.folders.retain(|f| f.id != "team-shared" && !f.is_shared);
     if snap.folders.is_empty() {

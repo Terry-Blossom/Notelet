@@ -25,7 +25,7 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
-export const NoteWaveform: React.FC<NoteWaveformProps> = ({
+export const NoteWaveform: React.FC<NoteWaveformProps> = React.memo(({
   mode,
   levelRms = 0,
   waveform = [],
@@ -75,4 +75,6 @@ export const NoteWaveform: React.FC<NoteWaveformProps> = ({
       })}
     </div>
   );
-};
+});
+
+NoteWaveform.displayName = 'NoteWaveform';

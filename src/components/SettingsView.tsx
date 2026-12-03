@@ -32,10 +32,10 @@ import {
   SyncStatusEvent,
   UpdateCheckResult,
 } from '../types';
-import { GranolaImportCard } from './GranolaImportCard';
 import { UpdateSettingsPanel } from './settings/UpdateSettingsPanel';
 import { SyncSettingsPanel } from './settings/SyncSettingsPanel';
 import { ApiUsagePanel } from './settings/ApiUsagePanel';
+import { ImportSettingsPanel } from './settings/ImportSettingsPanel';
 import {
   apiCompressRetainedAudio,
   apiDetectGpuCapabilities,
@@ -2022,22 +2022,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         {/* 6. Data Management: Import */}
-        {tab === 'import' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            <div>
-              <h2 className="section-title">{t('データインポート')}</h2>
-              <p className="text-muted" style={{ margin: '4px 0 0' }}>
-                {t('Granola などの外部ノートアプリからのデータ取り込みを行います。')}
-              </p>
-            </div>
-            {onImportNotes && (
-              <GranolaImportCard
-                folders={folders}
-                existingNotes={notes}
-                onImportNotes={onImportNotes}
-              />
-            )}
-          </div>
+        {tab === 'import' && onImportNotes && (
+          <ImportSettingsPanel folders={folders} notes={notes} onImportNotes={onImportNotes} />
         )}
 
         {/* 6. App Update */}

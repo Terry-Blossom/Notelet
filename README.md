@@ -2,7 +2,7 @@
 
 # Notelet
 
-Notelet is a local-first note app for recording, transcription, AI summaries, and organizing notes. On desktop, it can record microphone and system audio. Transcription can use local models or explicitly configured cloud APIs. Notes are stored in SQLite, with optional cross-device sync through Cloudflare D1.
+Notelet is a local-first note app for recording, transcription, AI summaries, and organizing notes. On desktop, it can record microphone and system audio. Transcription can use local models or explicitly configured cloud APIs. Notes are stored in SQLite, with optional cross-device sync through Cloudflare D1 or a self-hosted Notelet-Server over Tailscale.
 
 Notelet does not join meetings as a bot. The UI is available in English and Japanese, with English as the initial language.
 
@@ -24,9 +24,9 @@ Notelet does not join meetings as a bot. The UI is available in English and Japa
 - **Transcription**: Local Whisper.cpp and Parakeet / Qwen3-ASR models through sherpa-onnx. Install the runtime and models from Settings. Cloud transcription supports OpenAI, Google Cloud Speech-to-Text, Google AI Studio, Groq, Deepgram, and StepFun. Enable and configure a provider to use it; supported services can also transcribe during recording.
 - **Notes and AI**: Edit transcripts, handwritten notes, summaries, decisions, and action items. Use summary presets, chat about notes with source-linked answers, and play back recordings.
 - **LLM providers**: OpenAI, Anthropic, Google Gemini, OpenAI-compatible APIs (such as OpenRouter), and Ollama. Ollama uses a locally running LLM server.
-- **Import and export**: Import Granola CSV / JSON / Markdown / ZIP files and read-only imports from Notion. Export Obsidian-compatible Markdown ZIP files and create or restore JSON backups.
+- **Import and export**: Import Granola CSV / JSON / Markdown / ZIP files. Export Obsidian-compatible Markdown ZIP files and create or restore JSON backups.
 - **Integrations**: ICS calendars, filing action items as GitHub Issues / Linear / Jira issues, Slack Incoming Webhooks, and generic webhooks.
-- **Cross-device sync**: Configure Cloudflare D1 as the sync destination. You provide the Cloudflare account, database, and API token. The app remains local when sync is not configured.
+- **Cross-device sync**: Configure Cloudflare D1 or a Notelet-Server URL (Tailscale / self-hosted) as the sync destination. The app remains fully local when sync is not configured.
 
 ## Supported platforms and packages
 
@@ -44,7 +44,7 @@ Download installers from [GitHub Releases](../../releases). The Android universa
 1. Download and install the package for your platform from Releases.
 2. In **Settings → Speech Recognition**, choose a language, ASR engine, and model. For local ASR, install the required runtime and model from the same screen. On Android, configure a cloud ASR provider.
 3. To use AI summaries or chat, configure a provider, model, and any required API key in **Settings → AI**. For Ollama, start an Ollama server separately.
-4. For cross-device sync, select Cloudflare D1 in **Settings → Sync**, enter the Account ID, Database ID, and API Token, and test the connection.
+4. For cross-device sync, open **Settings → Sync**, choose Cloudflare D1 or Notelet-Server, enter the required fields, and test the connection.
 
 ## Data and privacy
 
@@ -55,7 +55,7 @@ Download installers from [GitHub Releases](../../releases). The Android universa
 
 ## MCP server
 
-`mcp-server/index.mjs` is a read-only MCP server that runs on Node.js 18 or later. It does not read the current app database (`notelet.db`); it reads data in the `notelet_data.json` format. To use it, set `NOTELET_DATA_PATH` to a compatible JSON file. The MCP configuration shown in Settings does not provide direct access to SQLite notes.
+`mcp-server/index.mjs` is a read-only MCP server for Node.js 24 (recommended) or 22+. It reads `notelet.db` in the app data directory when present, otherwise falls back to legacy `notelet_data.json`. Override paths with `NOTELET_DB_PATH` or `NOTELET_DATA_PATH`.
 
 ## Development
 
@@ -98,5 +98,5 @@ npx tauri android build --apk --target aarch64 --target armv7
 
 - Local speech-recognition engines are unavailable on Android. System-audio capture requires Android 10+ and OS permission.
 - macOS system-audio recording may require a virtual audio device such as BlackHole and appropriate input/output configuration.
-- The MCP server does not read the current SQLite database; it can only use a compatible JSON data file.
+- The MCP server requires Node.js 22+ (`node:sqlite`) to read the live SQLite database; older Node versions need a JSON export via `NOTELET_DATA_PATH`.
 - Notelet does not provide server-side SSO, SCIM, or centralized administration.

@@ -95,9 +95,9 @@ pub fn normalize_provider_id(raw: &str) -> String {
     }
 }
 
-/// 登録済み同期プロバイダ一覧を返す（Tailscale 経由の Notelet-Server）。
+/// 登録済み同期プロバイダ一覧を返す（Cloudflare D1 と Tailscale 経由の Notelet-Server）。
 pub fn providers() -> Vec<ProviderInfo> {
-    vec![tailscale::provider_info()]
+    vec![d1::provider_info(), tailscale::provider_info()]
 }
 
 pub fn find_provider_info(provider_id: &str) -> Option<ProviderInfo> {
@@ -122,7 +122,10 @@ pub fn build(
             values,
             provider_secrets,
         )?))),
-        d1::PROVIDER_ID => Ok(None),
+        d1::PROVIDER_ID => Ok(Some(Box::new(d1::D1Provider::from_config(
+            values,
+            provider_secrets,
+        )?))),
         other => Err(format!("未対応の同期プロバイダです: {other}")),
     }
 }
@@ -219,14 +222,23 @@ mod tests {
     #[test]
     fn registry_lists_d1_and_handles_none_provider() {
         let list = providers();
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "d1");
         assert_eq!(list[0].name, "Cloudflare D1");
         let keys: Vec<&str> = list[0].fields.iter().map(|f| f.key.as_str()).collect();
         assert_eq!(keys, vec!["account_id", "database_id", "api_token"]);
+        assert_eq!(list[1].id, "tailscale");
 
         let none_provider = build("none", &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert!(none_provider.is_none());
+
+        let mut values = BTreeMap::new();
+        values.insert("account_id".to_string(), "acc".to_string());
+        values.insert("database_id".to_string(), "db".to_string());
+        let mut secrets = BTreeMap::new();
+        secrets.insert("api_token".to_string(), "token".to_string());
+        let d1_provider = build("d1", &values, &secrets).unwrap();
+        assert!(d1_provider.is_some());
 
         let unknown = build("unknown_db", &BTreeMap::new(), &BTreeMap::new());
         assert!(unknown.is_err());

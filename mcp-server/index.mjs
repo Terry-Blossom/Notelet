@@ -13,6 +13,14 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
+/** @type {typeof import('node:sqlite').DatabaseSync | null} */
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
+
 function readAppVersion() {
   try {
     const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
@@ -71,50 +79,124 @@ function parseArgs(argv) {
   return { dataDir, scope };
 }
 
+function resolveDataDir(dataDir) {
+  if (dataDir) return dataDir;
+  const home = os.homedir();
+  const platform = process.platform;
+  if (platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'Notelet');
+  }
+  if (platform === 'win32') {
+    const appData = process.env.LOCALAPPDATA || process.env.APPDATA || path.join(home, 'AppData', 'Local');
+    return path.join(appData, 'Notelet');
+  }
+  const xdgData = process.env.XDG_DATA_HOME || path.join(home, '.local', 'share');
+  return path.join(xdgData, 'Notelet');
+}
+
+function resolveSqliteDbPath(dataDir) {
+  const explicitPath = process.env.NOTELET_DB_PATH;
+  if (explicitPath) {
+    return explicitPath;
+  }
+  const base = resolveDataDir(dataDir);
+  return path.join(base, 'notelet.db');
+}
+
 function resolveDataFilePath(dataDir) {
   const explicitPath = process.env.NOTELET_DATA_PATH || process.env.KOENOTE_DATA_PATH;
   if (explicitPath) {
     return explicitPath;
   }
-  if (dataDir) {
-    return firstExisting([
-      path.join(dataDir, 'notelet_data.json'),
-      path.join(dataDir, 'koenote_data.json'),
-    ]);
-  }
-  const home = os.homedir();
-  const platform = process.platform;
-  if (platform === 'darwin') {
-    const base = path.join(home, 'Library', 'Application Support');
-    return firstExisting([
-      path.join(base, 'Notelet', 'notelet_data.json'),
-      path.join(base, 'KoeNote', 'koenote_data.json'),
-    ]);
-  }
-  if (platform === 'win32') {
-    const appData = process.env.LOCALAPPDATA || process.env.APPDATA || path.join(home, 'AppData', 'Local');
-    return firstExisting([
-      path.join(appData, 'Notelet', 'notelet_data.json'),
-      path.join(appData, 'KoeNote', 'koenote_data.json'),
-    ]);
-  }
-  const xdgData = process.env.XDG_DATA_HOME || path.join(home, '.local', 'share');
+  const base = resolveDataDir(dataDir);
   return firstExisting([
-    path.join(xdgData, 'Notelet', 'notelet_data.json'),
-    path.join(xdgData, 'KoeNote', 'koenote_data.json'),
+    path.join(base, 'notelet_data.json'),
+    path.join(base, 'koenote_data.json'),
+    path.join(path.dirname(base), 'KoeNote', 'koenote_data.json'),
   ]);
 }
 
 let snapshotCache = { key: null, snapshot: null };
 
-function loadSnapshot(dataFilePath, scope) {
+function loadSnapshotFromSqlite(dbPath, scope) {
+  if (!DatabaseSync) {
+    throw new Error('node:sqlite unavailable');
+  }
+  let stat;
+  try {
+    stat = fs.statSync(dbPath);
+  } catch {
+    return null;
+  }
+  const cacheKey = `sqlite:${dbPath}:${stat.mtimeMs}:${stat.size}:${scope}`;
+  if (snapshotCache.key === cacheKey) {
+    return snapshotCache.snapshot;
+  }
+  const db = new DatabaseSync(dbPath, { open: 'readonly' });
+  try {
+    let notes = [];
+  const noteRows = db.prepare('SELECT json FROM notes ORDER BY updated_at DESC, id ASC').all();
+    notes = noteRows
+      .map((row) => {
+        try {
+          return JSON.parse(row.json);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    let folders = [];
+    try {
+      const folderRow = db.prepare("SELECT value FROM kv WHERE key = 'folders' LIMIT 1").get();
+      if (folderRow?.value) {
+        folders = JSON.parse(folderRow.value);
+      }
+    } catch {
+      folders = [];
+    }
+    let dictionary = [];
+    try {
+      const dictRow = db.prepare("SELECT value FROM kv WHERE key = 'dictionary' LIMIT 1").get();
+      if (dictRow?.value) {
+        dictionary = JSON.parse(dictRow.value);
+      }
+    } catch {
+      dictionary = [];
+    }
+
+    if (scope.startsWith('personal_30d')) {
+      const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+      notes = notes.filter((n) => {
+        const ts = Date.parse(n.created_at || '');
+        return !Number.isNaN(ts) && ts >= cutoff;
+      });
+    }
+
+    const snapshot = {
+      notes,
+      folders: Array.isArray(folders) ? folders : [],
+      dictionary: Array.isArray(dictionary) ? dictionary : [],
+    };
+    snapshotCache = { key: cacheKey, snapshot };
+    return snapshot;
+  } finally {
+    db.close();
+  }
+}
+
+function loadSnapshot(dataFilePath, sqliteDbPath, scope) {
+  if (sqliteDbPath && fs.existsSync(sqliteDbPath) && DatabaseSync) {
+    const fromDb = loadSnapshotFromSqlite(sqliteDbPath, scope);
+    if (fromDb) return fromDb;
+  }
+
   let stat;
   try {
     stat = fs.statSync(dataFilePath);
   } catch {
     return { notes: [], folders: [], dictionary: [] };
   }
-  const cacheKey = `${dataFilePath}:${stat.mtimeMs}:${stat.size}:${scope}`;
+  const cacheKey = `json:${dataFilePath}:${stat.mtimeMs}:${stat.size}:${scope}`;
   if (snapshotCache.key === cacheKey) {
     return snapshotCache.snapshot;
   }
@@ -177,6 +259,7 @@ function formatNoteFull(note) {
 
 const { dataDir, scope } = parseArgs(process.argv);
 const dataFilePath = resolveDataFilePath(dataDir);
+const sqliteDbPath = resolveSqliteDbPath(dataDir);
 
 const TOOLS = [
   {
@@ -259,7 +342,7 @@ function handleRequest(req) {
   if (method === 'tools/call') {
     const toolName = params?.name;
     const args = params?.arguments || {};
-    const snap = loadSnapshot(dataFilePath, scope);
+    const snap = loadSnapshot(dataFilePath, sqliteDbPath, scope);
 
     if (toolName === 'list_recent_notes') {
       const limit = clampLimit(args.limit, 20);
@@ -350,7 +433,7 @@ function handleRequest(req) {
   }
 
   if (method === 'resources/list') {
-    const snap = loadSnapshot(dataFilePath, scope);
+    const snap = loadSnapshot(dataFilePath, sqliteDbPath, scope);
     const resources = snap.notes.slice(0, 50).map((n) => ({
       uri: `notelet://note/${n.id}`,
       name: n.title || '無題のノート',
@@ -362,7 +445,7 @@ function handleRequest(req) {
   if (method === 'resources/read') {
     const uri = String(params?.uri || '');
     const noteId = uri.replace(/^notelet:\/\/note\//, '');
-    const snap = loadSnapshot(dataFilePath, scope);
+    const snap = loadSnapshot(dataFilePath, sqliteDbPath, scope);
     const note = snap.notes.find((n) => n.id === noteId);
     if (!note) {
       return {
