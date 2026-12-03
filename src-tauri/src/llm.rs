@@ -1040,13 +1040,13 @@ fn parse_partial_action_array(json_str: &str) -> Vec<ChatActionSpec> {
 }
 
 fn extract_actions_and_clean_answer(raw: &str) -> (String, Vec<ChatActionSpec>) {
-    for marker in ["```notelet-actions", "```koenote-actions", "```json"] {
+    for marker in ["```notelet-actions", "```json"] {
         if let Some(start_idx) = raw.find(marker) {
             let after_marker = &raw[start_idx + marker.len()..];
             if let Some(end_rel) = after_marker.find("```") {
                 let json_block = after_marker[..end_rel].trim();
                 let specs = parse_partial_action_array(json_block);
-                if !specs.is_empty() || marker == "```notelet-actions" || marker == "```koenote-actions" {
+                if !specs.is_empty() || marker == "```notelet-actions" {
                     let before = raw[..start_idx].trim_end();
                     let after = after_marker[end_rel + 3..].trim_start();
                     let cleaned = if after.is_empty() {

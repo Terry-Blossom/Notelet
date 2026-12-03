@@ -64,9 +64,8 @@ function firstExisting(candidates) {
 }
 
 function parseArgs(argv) {
-  // Legacy KOENOTE_* / koenote_data.json migration fallbacks are scheduled for removal in v1.0.0.
-  let dataDir = process.env.NOTELET_DATA_DIR || process.env.KOENOTE_DATA_DIR || '';
-  let scope = process.env.NOTELET_MCP_SCOPE || process.env.KOENOTE_MCP_SCOPE || 'workspace';
+  let dataDir = process.env.NOTELET_DATA_DIR || '';
+  let scope = process.env.NOTELET_MCP_SCOPE || 'workspace';
   for (let i = 2; i < argv.length; i += 1) {
     if (argv[i] === '--data-dir' && argv[i + 1]) {
       dataDir = argv[i + 1];
@@ -104,15 +103,13 @@ function resolveSqliteDbPath(dataDir) {
 }
 
 function resolveDataFilePath(dataDir) {
-  const explicitPath = process.env.NOTELET_DATA_PATH || process.env.KOENOTE_DATA_PATH;
+  const explicitPath = process.env.NOTELET_DATA_PATH;
   if (explicitPath) {
     return explicitPath;
   }
   const base = resolveDataDir(dataDir);
   return firstExisting([
     path.join(base, 'notelet_data.json'),
-    path.join(base, 'koenote_data.json'),
-    path.join(path.dirname(base), 'KoeNote', 'koenote_data.json'),
   ]);
 }
 
