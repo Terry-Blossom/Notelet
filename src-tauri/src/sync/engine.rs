@@ -584,10 +584,10 @@ pub async fn run_sync_cycle(
         chat_fp.push(';');
     }
     let prev_chat_fp = storage::kv_get("last_pushed_chats_fp").ok().flatten();
-    if prev_chat_fp.as_deref() != Some(chat_fp.as_str()) {
-        if provider.push_chats(&chat_push_batch).await.is_ok() {
-            let _ = storage::kv_set("last_pushed_chats_fp", &chat_fp);
-        }
+    if prev_chat_fp.as_deref() != Some(chat_fp.as_str())
+        && provider.push_chats(&chat_push_batch).await.is_ok()
+    {
+        let _ = storage::kv_set("last_pushed_chats_fp", &chat_fp);
     }
     let pulled_chats = provider.pull_chats().await.unwrap_or_default();
 
