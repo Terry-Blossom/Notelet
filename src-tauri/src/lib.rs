@@ -1102,6 +1102,58 @@ async fn start_recording(
 }
 
 #[tauri::command]
+async fn switch_recording_source(
+    state: State<'_, AppState>,
+    source_mode: AudioSourceMode,
+    device_id: Option<String>,
+) -> Result<RecordingStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        let settings = {
+            let data = lock_data(state.inner());
+            data.settings.clone()
+        };
+        if source_mode == AudioSourceMode::Mic {
+            android_audio::unregister_sink();
+            android_audio::stop_system_audio_capture(false);
+            let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+            return audio.switch_source(AudioSourceMode::Mic, device_id);
+        } else {
+            {
+                let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+                audio.prepare_android_system_audio_sink();
+            }
+            let include_mic = source_mode == AudioSourceMode::Both;
+            let initial_notif = recording_notification::build_notification_payload(
+                &[],
+                false,
+                &settings.ui_language,
+                settings.show_transcript_on_lock_screen,
+            );
+            let attempt = tokio::task::spawn_blocking(move || {
+                android_audio::start_system_audio_capture(include_mic, &initial_notif)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                audio::SystemAudioCaptureAttempt::CaptureFailed(format!("join_error: {e}"))
+            });
+            let decision = audio::resolve_android_source_fallback(source_mode, attempt);
+            if decision.effective_mode == AudioSourceMode::Mic {
+                android_audio::unregister_sink();
+                android_audio::stop_system_audio_capture(false);
+            }
+            let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+            return audio.switch_source(decision.effective_mode, device_id);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+        audio.switch_source(source_mode, device_id)
+    }
+}
+
+#[tauri::command]
 fn pause_recording(state: State<AppState>) -> RecordingStatus {
     let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).pause();
     state.recording_notification.on_paused_changed(true);
@@ -3125,6 +3177,7 @@ pub fn run() {
             list_audio_devices,
             get_audio_capture_capabilities,
             start_recording,
+            switch_recording_source,
             pause_recording,
             resume_recording,
             stop_recording,

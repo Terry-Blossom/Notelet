@@ -104,6 +104,16 @@ export async function apiStartRecording(
   });
 }
 
+export async function apiSwitchRecordingSource(
+  sourceMode: AudioSourceMode,
+  deviceId?: string | null
+): Promise<RecordingStatus> {
+  return invoke<RecordingStatus>('switch_recording_source', {
+    sourceMode,
+    deviceId: deviceId ?? null,
+  });
+}
+
 export async function apiGetDeviceIdentity(): Promise<{
   device_id: string;
   device_name: string;

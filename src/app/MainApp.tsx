@@ -71,6 +71,7 @@ import {
   apiShareToSlack,
   apiGetDeviceIdentity,
   apiStartRecording,
+  apiSwitchRecordingSource,
   apiStopRecording,
   apiSummarizeNote,
   apiSyncNow,
@@ -401,6 +402,20 @@ export const MainApp: React.FC = () => {
       settingsRef.current = nextSettings;
       setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
       if (isTauriRuntime()) {
+        if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
+          const nextDid =
+            sourceMode !== nextMode && (sourceMode === 'system' || nextMode === 'system')
+              ? null
+              : selectedDeviceId || null;
+          void apiSwitchRecordingSource(nextMode, nextDid)
+            .then((st) => {
+              if (st) {
+                setRecStatus(st);
+                maybeShowFallbackNotice(st);
+              }
+            })
+            .catch((error) => setBannerMessage(sanitizeUserErrorText(error), 'error'));
+        }
         void apiSaveSettings(nextSettings)
           .then((nextSnap) => {
             if (nextSnap?.settings) setSnapshot(nextSnap);
@@ -408,7 +423,7 @@ export const MainApp: React.FC = () => {
           .catch((error) => setBannerMessage(String(error)));
       }
     },
-    [setBannerMessage, systemAudioDisabled]
+    [maybeShowFallbackNotice, selectedDeviceId, setBannerMessage, sourceMode, systemAudioDisabled]
   );
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
@@ -443,6 +458,30 @@ export const MainApp: React.FC = () => {
       setSyncingNow(false);
     }
   }, [getBusyNoteIds, setBannerMessage]);
+
+  const realtimeSyncInFlightRef = useRef(false);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const provider = snapshot.settings.sync_provider;
+    if (!provider || provider === 'none') return;
+    const poll = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (realtimeSyncInFlightRef.current) return;
+      realtimeSyncInFlightRef.current = true;
+      try {
+        const snap = await apiSyncNow();
+        if (snap) {
+          setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getBusyNoteIds()));
+        }
+      } catch {
+        // ignore transient realtime sync errors
+      } finally {
+        realtimeSyncInFlightRef.current = false;
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 3000);
+    return () => window.clearInterval(timer);
+  }, [getBusyNoteIds, snapshot.settings.sync_provider]);
 
   const runAutoSummarize = useCallback(
     async (note: Note, settingsOverride?: AppSettings) => {
