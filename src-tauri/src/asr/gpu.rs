@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use std::path::Path;
 use std::process::Command;
 
 pub(crate) fn configure_bg_command(cmd: &mut Command) {
