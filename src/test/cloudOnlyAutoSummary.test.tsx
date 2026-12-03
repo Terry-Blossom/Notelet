@@ -471,7 +471,6 @@ describe('Cloud-only auto summarization (#133)', () => {
     fireEvent.click(screen.getByRole('button', { name: /クラウド API/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Soniox' }));
     expect(screen.getByText('Soniox Async v4')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '選択する' }));
     expect(onSaveSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         active_asr_provider: 'cloud_soniox',
@@ -479,7 +478,7 @@ describe('Cloud-only auto summarization (#133)', () => {
       })
     );
 
-    const customInput = screen.getByLabelText('クラウド ASR モデル名の上書き（任意）');
+    const customInput = screen.getByLabelText('使用モデル（接続先ごとに1つ）');
     fireEvent.change(customInput, { target: { value: 'gpt-transcribe-custom' } });
     expect(onSaveSettings).toHaveBeenCalledWith(
       expect.objectContaining({
