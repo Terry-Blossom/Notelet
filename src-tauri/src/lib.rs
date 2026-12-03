@@ -249,10 +249,9 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
     let settings_for_sync = data.settings.clone();
     if let Some(ix) = existing_ix {
         let existing = &data.notes[ix];
-        if note.segments.is_empty() && !existing.segments.is_empty() {
-            note.segments = existing.segments.clone();
-        } else if existing.segments.len() > note.segments.len()
-            && existing.updated_at > note.updated_at
+        if (note.segments.is_empty() && !existing.segments.is_empty())
+            || (existing.segments.len() > note.segments.len()
+                && existing.updated_at > note.updated_at)
         {
             note.segments = existing.segments.clone();
         }
