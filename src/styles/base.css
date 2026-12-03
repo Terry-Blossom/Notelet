@@ -77,6 +77,17 @@ input[type='reset']:focus:not(:focus-visible),
   box-shadow: none;
 }
 
+input[type='button'],
+input[type='submit'],
+input[type='reset'],
+[role='button'],
+.btn,
+.chip-filter,
+.tab-btn,
+.btn-icon-circle {
+  -webkit-tap-highlight-color: transparent;
+}
+
 button:focus-visible,
 .btn:focus-visible,
 .chip-filter:focus-visible,
@@ -84,6 +95,30 @@ button:focus-visible,
 .btn-icon-circle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  button:focus,
+  button:focus-visible,
+  input[type='button']:focus,
+  input[type='button']:focus-visible,
+  input[type='submit']:focus,
+  input[type='submit']:focus-visible,
+  input[type='reset']:focus,
+  input[type='reset']:focus-visible,
+  [role='button']:focus,
+  [role='button']:focus-visible,
+  .btn:focus,
+  .btn:focus-visible,
+  .chip-filter:focus,
+  .chip-filter:focus-visible,
+  .tab-btn:focus,
+  .tab-btn:focus-visible,
+  .btn-icon-circle:focus,
+  .btn-icon-circle:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
 }
 
 .mono-num {
