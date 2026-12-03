@@ -452,6 +452,7 @@ impl Default for AppSettings {
             #[cfg(not(target_os = "android"))]
             active_asr_provider: AsrProviderKind::LocalWhisper,
             asr_custom_model: String::new(),
+            asr_custom_endpoint: String::new(),
             language: "ja".to_string(),
             ui_language: "en".to_string(),
             #[cfg(target_os = "android")]
