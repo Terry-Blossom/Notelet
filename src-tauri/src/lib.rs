@@ -3586,6 +3586,7 @@ mod tests {
                 "pinned",
                 "summary_history",
                 "remote_recording",
+                "transcribe_pending",
                 "imported_notion_page_id",
             ],
         );
