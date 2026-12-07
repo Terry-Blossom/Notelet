@@ -542,7 +542,7 @@ pub async fn download_and_launch_update(
 
     let update_dir = storage::app_data_dir().join("updates");
     fs::create_dir_all(&update_dir).map_err(|e| format!("更新フォルダ作成失敗: {e}"))?;
-    let dest = update_dir.join(safe_asset_name);
+    let dest = update_dir.join(&safe_asset_name);
     let tmp = update_dir.join(format!("{safe_asset_name}.part"));
 
     let client = reqwest::Client::builder()
