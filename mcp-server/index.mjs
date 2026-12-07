@@ -31,7 +31,7 @@ function readAppVersion() {
   } catch {
     // fallback below
   }
-  return '0.16.3';
+  return '0.34.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -125,11 +125,18 @@ function loadSnapshotFromSqlite(dbPath, scope) {
   } catch {
     return null;
   }
-  const cacheKey = `sqlite:${dbPath}:${stat.mtimeMs}:${stat.size}:${scope}`;
+  let walKey = '0:0';
+  try {
+    const walStat = fs.statSync(`${dbPath}-wal`);
+    walKey = `${walStat.mtimeMs}:${walStat.size}`;
+  } catch {
+    // WAL file may not exist when checkpointed
+  }
+  const cacheKey = `sqlite:${dbPath}:${stat.mtimeMs}:${stat.size}:${walKey}:${scope}`;
   if (snapshotCache.key === cacheKey) {
     return snapshotCache.snapshot;
   }
-  const db = new DatabaseSync(dbPath, { open: 'readonly' });
+  const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     let notes = [];
   const noteRows = db.prepare('SELECT json FROM notes ORDER BY updated_at DESC, id ASC').all();
@@ -338,13 +345,16 @@ function handleRequest(req) {
 
   if (method === 'tools/call') {
     const toolName = params?.name;
-    const args = params?.arguments || {};
+    const args =
+      params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+        ? params.arguments
+        : {};
     const snap = loadSnapshot(dataFilePath, sqliteDbPath, scope);
 
     if (toolName === 'list_recent_notes') {
       const limit = clampLimit(args.limit, 20);
       let notes = snap.notes;
-      if (args.folder_id) {
+      if (typeof args.folder_id === 'string' && args.folder_id.length > 0 && args.folder_id.length <= 200) {
         notes = notes.filter((n) => n.folder_id === args.folder_id);
       }
       const items = notes.slice(0, limit).map((n) => ({
@@ -365,7 +375,7 @@ function handleRequest(req) {
     }
 
     if (toolName === 'search_notes') {
-      const q = String(args.query || '').trim().toLowerCase();
+      const q = (typeof args.query === 'string' ? args.query : '').trim().slice(0, 500).toLowerCase();
       const limit = clampLimit(args.limit, 10);
       const matches = snap.notes
         .filter((n) => {
@@ -399,7 +409,8 @@ function handleRequest(req) {
     }
 
     if (toolName === 'get_note') {
-      const note = snap.notes.find((n) => n.id === args.note_id);
+      const noteId = typeof args.note_id === 'string' ? args.note_id.slice(0, 200) : '';
+      const note = noteId ? snap.notes.find((n) => n.id === noteId) : undefined;
       if (!note) {
         return {
           jsonrpc: '2.0',
@@ -440,8 +451,15 @@ function handleRequest(req) {
   }
 
   if (method === 'resources/read') {
-    const uri = String(params?.uri || '');
-    const noteId = uri.replace(/^notelet:\/\/note\//, '');
+    const uri = typeof params?.uri === 'string' ? params.uri : '';
+    if (!uri.startsWith('notelet://note/')) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32002, message: `Invalid resource URI: ${uri.slice(0, 120)}` },
+      };
+    }
+    const noteId = uri.slice('notelet://note/'.length);
     const snap = loadSnapshot(dataFilePath, sqliteDbPath, scope);
     const note = snap.notes.find((n) => n.id === noteId);
     if (!note) {
@@ -467,14 +485,45 @@ function handleRequest(req) {
   };
 }
 
+const MAX_JSONRPC_LINE_BYTES = 1024 * 1024;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
+  if (Buffer.byteLength(trimmed, 'utf8') > MAX_JSONRPC_LINE_BYTES) {
+    process.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Request payload exceeds maximum allowed size.' },
+      })}\n`
+    );
+    return;
+  }
   try {
     const req = JSON.parse(trimmed);
+    if (!req || typeof req !== 'object' || Array.isArray(req)) {
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request' },
+        })}\n`
+      );
+      return;
+    }
     if (req.id === undefined || req.id === null) {
       // Notification — no response required
+      return;
+    }
+    if (req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32600, message: 'Invalid Request' },
+        })}\n`
+      );
       return;
     }
     const resp = handleRequest(req);

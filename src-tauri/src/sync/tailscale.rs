@@ -44,15 +44,24 @@ impl TailscaleServerProvider {
             .get("server_url")
             .map(|s| s.trim())
             .unwrap_or("");
-        if raw_url.is_empty()
-            || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
+        let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+            "Notelet-Server の URL を http:// または https:// から入力してください（例: http://100.x.y.z:8765）。"
+                .to_string()
+        })?;
+        if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none()
         {
             return Err(
                 "Notelet-Server の URL を http:// または https:// から入力してください（例: http://100.x.y.z:8765）。"
                     .to_string(),
             );
         }
-        let base_url = raw_url.trim_end_matches('/').to_string();
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(
+                "認証情報を含む URL はセキュリティ上許可されていません。トークン欄を使用してください。"
+                    .to_string(),
+            );
+        }
+        let base_url = parsed.as_str().trim_end_matches('/').to_string();
         let auth_token = secrets
             .get("auth_token")
             .map(|s| s.trim().to_string())
@@ -61,6 +70,7 @@ impl TailscaleServerProvider {
         let client = SHARED_CLIENT
             .get_or_init(|| {
                 reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(5))
                     .timeout(Duration::from_secs(20))
                     .tcp_keepalive(Some(Duration::from_secs(60)))
@@ -185,6 +195,9 @@ impl SyncProvider for TailscaleServerProvider {
     fn fetch_note<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<RemoteNote>, String>> {
         let note_id = id.to_string();
         Box::pin(async move {
+            if !is_safe_note_path_segment(&note_id) {
+                return Ok(None);
+            }
             let url = format!("{}/api/notes/{}", self.base_url, note_id);
             let resp = self
                 .apply_auth(self.client.get(&url))
@@ -290,5 +303,46 @@ impl SyncProvider for TailscaleServerProvider {
                 .and_then(|p| serde_json::from_value(p).ok())
                 .unwrap_or_default())
         })
+    }
+}
+
+fn is_safe_note_path_segment(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && !id.contains(['/', '\\', '?', '#'])
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_or_credentialed_server_urls() {
+        let secrets = BTreeMap::new();
+        for bad in [
+            "",
+            "ftp://100.64.0.1:8765",
+            "http://user:pass@100.64.0.1:8765",
+            "javascript:alert(1)",
+        ] {
+            let mut values = BTreeMap::new();
+            values.insert("server_url".to_string(), bad.to_string());
+            assert!(TailscaleServerProvider::from_config(&values, &secrets).is_err());
+        }
+        let mut ok_values = BTreeMap::new();
+        ok_values.insert("server_url".to_string(), "http://100.64.0.1:8765/".to_string());
+        let p = TailscaleServerProvider::from_config(&ok_values, &secrets).unwrap();
+        assert_eq!(p.base_url, "http://100.64.0.1:8765");
+    }
+
+    #[test]
+    fn blocks_path_traversal_in_note_id() {
+        assert!(is_safe_note_path_segment("note-123_abc"));
+        assert!(!is_safe_note_path_segment(""));
+        assert!(!is_safe_note_path_segment("../admin"));
+        assert!(!is_safe_note_path_segment("a/b"));
+        assert!(!is_safe_note_path_segment("a?b=1"));
+        assert!(!is_safe_note_path_segment("a#frag"));
     }
 }

@@ -32,4 +32,19 @@ describe('sanitizeMemoHtml', () => {
     expect(clean).toContain('href="https://example.com"');
     expect(clean).toContain('rel="noopener noreferrer"');
   });
+
+  it('rejects protocol-relative and relative hrefs while allowing mailto and fragments', () => {
+    const html =
+      '<a href="//evil.example/phish">proto-rel</a>' +
+      '<a href="/internal/path">rel</a>' +
+      '<a href="data:text/html,<script>alert(1)</script>">data</a>' +
+      '<a href="mailto:user@example.com">mail</a>' +
+      '<a href="#section-1">anchor</a>';
+    const clean = sanitizeMemoHtml(html);
+    expect(clean).not.toContain('//evil.example');
+    expect(clean).not.toContain('/internal/path');
+    expect(clean).not.toContain('data:text/html');
+    expect(clean).toContain('href="mailto:user@example.com"');
+    expect(clean).toContain('href="#section-1"');
+  });
 });
