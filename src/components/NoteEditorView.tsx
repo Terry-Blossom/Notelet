@@ -74,7 +74,6 @@ import {
 } from '../lib/tauri';
 
 const CHAT_SESSIONS_KEY = 'notelet_chat_sessions_v1';
-const LAST_CHAT_SESSION_KEY = 'notelet_last_chat_session_v1';
 
 function loadChatSessions(): PopupChatSession[] {
   try {
@@ -82,15 +81,6 @@ function loadChatSessions(): PopupChatSession[] {
     return raw ? (JSON.parse(raw) as PopupChatSession[]) : [];
   } catch {
     return [];
-  }
-}
-
-function loadLastSessionMap(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(LAST_CHAT_SESSION_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
-  } catch {
-    return {};
   }
 }
 
@@ -502,7 +492,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       }
     }
   }, [popupChatSessions, onSavePopupChatSessions]);
-  const [lastSessionByScope, setLastSessionByScope] = useState<Record<string, string>>(() => loadLastSessionMap());
+  const [lastSessionByScope, setLastSessionByScope] = useState<Record<string, string>>({});
   const [chatPopupOpen, setChatPopupOpen] = useState<boolean>(false);
 
   useBackNavigation(
@@ -552,13 +542,27 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
   };
 
+  // バックエンド永続化済み popup_chat_sessions から scope ごとの最新セッションを導出する（localStorage は使わない）
   useEffect(() => {
-    try {
-      localStorage.setItem(LAST_CHAT_SESSION_KEY, JSON.stringify(lastSessionByScope));
-    } catch {
-      // ignore
-    }
-  }, [lastSessionByScope]);
+    setLastSessionByScope((prev) => {
+      const selected = prev[currentScopeKey];
+      if (selected) {
+        const exists = chatSessions.some((s) => s.id === selected && s.scopeKey === currentScopeKey);
+        if (exists) return prev;
+      }
+      const latest = chatSessions
+        .filter((s) => s.scopeKey === currentScopeKey)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (!latest) {
+        if (!(currentScopeKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[currentScopeKey];
+        return next;
+      }
+      if (prev[currentScopeKey] === latest.id) return prev;
+      return { ...prev, [currentScopeKey]: latest.id };
+    });
+  }, [chatSessions, currentScopeKey]);
 
   // Close popup when switching notes/spaces (tapping the textbox reopens the last session)
   useEffect(() => {

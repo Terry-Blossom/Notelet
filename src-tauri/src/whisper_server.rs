@@ -6,7 +6,7 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -53,31 +53,19 @@ struct ServerState {
 }
 
 static WHISPER_SERVER: OnceLock<Mutex<Option<ServerState>>> = OnceLock::new();
-static SERVER_PID: AtomicU32 = AtomicU32::new(0);
-
-fn kill_pid(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
-    }
-}
+static STARTING_CHILD: OnceLock<StdMutex<Option<Child>>> = OnceLock::new();
+static STARTUP_CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn server_mutex() -> &'static Mutex<Option<ServerState>> {
     WHISPER_SERVER.get_or_init(|| Mutex::new(None))
+}
+
+fn starting_child_slot() -> &'static StdMutex<Option<Child>> {
+    STARTING_CHILD.get_or_init(|| StdMutex::new(None))
+}
+
+fn take_starting_child() -> Option<Child> {
+    starting_child_slot().lock().ok().and_then(|mut g| g.take())
 }
 
 fn configure_bg_command(cmd: &mut Command) {
@@ -284,11 +272,15 @@ async fn spawn_once(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(server_bin) {
-            let mut perms = meta.permissions();
-            if perms.mode() & 0o111 == 0 {
-                perms.set_mode(perms.mode() | 0o755);
-                let _ = fs::set_permissions(server_bin, perms);
+        let managed_bin_dir = storage::app_data_dir().join("bin");
+        let is_managed_bin = server_bin.starts_with(&managed_bin_dir);
+        if is_managed_bin {
+            if let Ok(meta) = fs::metadata(server_bin) {
+                let mut perms = meta.permissions();
+                if perms.mode() & 0o111 == 0 {
+                    perms.set_mode(perms.mode() | 0o755);
+                    let _ = fs::set_permissions(server_bin, perms);
+                }
             }
         }
     }
@@ -296,7 +288,6 @@ async fn spawn_once(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("whisper-server の起動に失敗しました: {e}"))?;
-    SERVER_PID.store(child.id(), Ordering::SeqCst);
 
     let stderr_log = Arc::new(StdMutex::new(String::new()));
     if let Some(mut stderr_pipe) = child.stderr.take() {
@@ -324,13 +315,48 @@ async fn spawn_once(
         });
     }
 
+    // Track the starting child so stop_server_sync() can terminate it safely.
+    {
+        let mut slot = starting_child_slot()
+            .lock()
+            .map_err(|_| "whisper-server 起動状態のロックに失敗しました".to_string())?;
+        if let Some(mut prev) = slot.take() {
+            let _ = prev.kill();
+            let _ = prev.wait();
+        }
+        *slot = Some(child);
+    }
+
     let client = reqwest::Client::new();
     // Vulkan shader compilation on cold start can take up to ~90s
     let timeout_secs = if use_gpu { 90 } else { 45 };
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            SERVER_PID.store(0, Ordering::SeqCst);
+    loop {
+        if STARTUP_CANCEL.load(Ordering::SeqCst) {
+            if let Some(mut c) = take_starting_child() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err("whisper-server の起動がキャンセルされました".to_string());
+        }
+
+        let exited = {
+            let mut slot = starting_child_slot()
+                .lock()
+                .map_err(|_| "whisper-server 起動状態のロックに失敗しました".to_string())?;
+            match slot.as_mut() {
+                Some(c) => c.try_wait().map_err(|e| format!("whisper-server 状態確認に失敗しました: {e}"))?,
+                None => {
+                    return Err("whisper-server の起動がキャンセルされました".to_string());
+                }
+            }
+        };
+
+        if let Some(status) = exited {
+            // Child exited; reap it from the slot.
+            if let Some(mut c) = take_starting_child() {
+                let _ = c.wait();
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
             let detail = recent_stderr(&stderr_log);
             return Err(format!(
@@ -342,7 +368,26 @@ async fn spawn_once(
                 }
             ));
         }
+
+        if Instant::now() >= deadline {
+            if let Some(mut c) = take_starting_child() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let detail = recent_stderr(&stderr_log);
+            return Err(format!(
+                "whisper-server の起動がタイムアウトしました{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            ));
+        }
+
         if check_health(&client, port).await {
+            let child = take_starting_child()
+                .ok_or_else(|| "whisper-server の起動がキャンセルされました".to_string())?;
             return Ok(ServerState {
                 child,
                 port,
@@ -355,19 +400,6 @@ async fn spawn_once(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    SERVER_PID.store(0, Ordering::SeqCst);
-    let detail = recent_stderr(&stderr_log);
-    Err(format!(
-        "whisper-server の起動がタイムアウトしました{}",
-        if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        }
-    ))
 }
 
 /// ポート確保とプロセス起動の間に他プロセスが同じポートを掴む競合に備え、
@@ -424,10 +456,10 @@ async fn ensure_running(
         }
         let _ = st.child.kill();
         let _ = st.child.wait();
-        SERVER_PID.store(0, Ordering::SeqCst);
         *guard = None;
     }
 
+    STARTUP_CANCEL.store(false, Ordering::SeqCst);
     match spawn_and_wait(server_bin, model_path, norm_lang, use_gpu, threads).await {
         Ok(st) => {
             let port = st.port;
@@ -458,27 +490,35 @@ pub async fn prewarm(server_bin: &Path, model_path: &Path, language: &str, use_g
 }
 
 pub fn stop_server_sync() {
+    STARTUP_CANCEL.store(true, Ordering::SeqCst);
+
     if let Ok(mut guard) = server_mutex().try_lock() {
         if let Some(mut st) = guard.take() {
             let _ = st.child.kill();
             let _ = st.child.wait();
-            SERVER_PID.store(0, Ordering::SeqCst);
-            return;
         }
     }
-    // 起動中などでロック取得できない場合のみ、管理下の PID が残っていれば終了を試みる
-    let pid = SERVER_PID.swap(0, Ordering::SeqCst);
-    if pid != 0 {
-        kill_pid(pid);
+
+    // 起動中で server_mutex が取れない場合も、起動中 Child を安全に停止する。
+    if let Some(mut child) = take_starting_child() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
 pub async fn stop_server_async() {
+    STARTUP_CANCEL.store(true, Ordering::SeqCst);
+
     let mut guard = server_mutex().lock().await;
     if let Some(mut st) = guard.take() {
         let _ = st.child.kill();
         let _ = st.child.wait();
-        SERVER_PID.store(0, Ordering::SeqCst);
+    }
+    drop(guard);
+
+    if let Some(mut child) = take_starting_child() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
