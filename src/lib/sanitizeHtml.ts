@@ -47,8 +47,9 @@ function isSafeHref(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (trimmed.startsWith('#')) return true;
+  if (trimmed.startsWith('//')) return false;
   try {
-    const parsed = new URL(trimmed, 'https://notelet.local');
+    const parsed = new URL(trimmed);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:';
   } catch {
     return false;
