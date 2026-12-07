@@ -170,9 +170,16 @@ function loadSnapshotFromSqlite(dbPath, scope) {
 
     if (scope.startsWith('personal_30d')) {
       const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+      const sharedFolderIds = new Set(
+        (Array.isArray(folders) ? folders : [])
+          .filter((f) => f && f.is_shared === true)
+          .map((f) => f.id)
+      );
       notes = notes.filter((n) => {
         const ts = Date.parse(n.created_at || '');
-        return !Number.isNaN(ts) && ts >= cutoff;
+        if (Number.isNaN(ts) || ts < cutoff) return false;
+        if (n.folder_id && sharedFolderIds.has(n.folder_id)) return false;
+        return true;
       });
     }
 
@@ -210,10 +217,16 @@ function loadSnapshot(dataFilePath, sqliteDbPath, scope) {
 
   if (scope.startsWith('personal_30d')) {
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    // 日時が欠損・不正なノートは公開しない（フェイルクローズ）。
+    const folders = Array.isArray(snap.folders) ? snap.folders : [];
+    const sharedFolderIds = new Set(
+      folders.filter((f) => f && f.is_shared === true).map((f) => f.id)
+    );
+    // 日時が欠損・不正なノートは公開しない（フェイルクローズ）。共有フォルダも除外する。
     notes = notes.filter((n) => {
       const ts = Date.parse(n.created_at || '');
-      return !Number.isNaN(ts) && ts >= cutoff;
+      if (Number.isNaN(ts) || ts < cutoff) return false;
+      if (n.folder_id && sharedFolderIds.has(n.folder_id)) return false;
+      return true;
     });
   }
 

@@ -4224,7 +4224,7 @@ where
         Message,
     };
 
-    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(settings, &AsrProviderKind::CloudSoniox));
+    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(&settings, &AsrProviderKind::CloudSoniox));
     let model_label = format!("Soniox Realtime ({rt_model})");
 
     let api_key = match secrets::get_secret("soniox_api_key") {

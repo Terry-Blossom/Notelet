@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check:ui": "tsc --noEmit"
+    "lint": "biome lint src mcp-server",
+    "check:ui": "tsc --noEmit && npm run lint"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
@@ -21,6 +22,7 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
     "@tauri-apps/cli": "^2.5.0",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.0",

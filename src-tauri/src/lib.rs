@@ -3664,6 +3664,8 @@ mod tests {
                 "active_asr_provider",
                 "asr_custom_model",
                 "asr_custom_endpoint",
+                "asr_models_by_provider",
+                "asr_endpoints_by_provider",
                 "language",
                 "ui_language",
                 "allow_cloud_asr",
