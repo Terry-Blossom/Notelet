@@ -3,6 +3,8 @@ name: Build Notelet
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -19,8 +21,39 @@ jobs:
       - run: npm test
       - run: npm run check:ui
 
+  rust-check:
+    needs: frontend-check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libssl-dev libsecret-1-dev
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Run Rust clippy and unit tests
+        run: |
+          cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+
   build-desktop:
     needs: frontend-check
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
