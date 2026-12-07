@@ -767,44 +767,22 @@ export const MainApp: React.FC = () => {
     };
   }, [refreshAll]);
 
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let cancelled = false;
-    let unlistenSc: (() => void) | undefined;
-    let unlistenOverlayStop: (() => void) | undefined;
-    let unlistenOverlayStart: (() => void) | undefined;
-    void import('@tauri-apps/api/event').then(async ({ listen }) => {
-      const f1 = await listen<{ role?: string }>('global-shortcut-triggered', (event) => {
-        const role = event.payload?.role === 'voice_typing' ? 'voice_typing' : 'record';
-        if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
-          if (role === 'voice_typing' && !voiceTypingRef.current) return;
-          void stopAndFinishRef.current();
-        } else {
-          void startRecordingRef.current(role === 'voice_typing');
-        }
-      });
-      const f2 = await listen('overlay-stop-recording', () => {
-        void stopAndFinishRef.current();
-      });
-      const f3 = await listen('overlay-start-recording', () => {
-        void startRecordingRef.current();
-      });
-      if (cancelled) {
-        f1();
-        f2();
-        f3();
-      } else {
-        unlistenSc = f1;
-        unlistenOverlayStop = f2;
-        unlistenOverlayStart = f3;
-      }
-    });
-    return () => {
-      cancelled = true;
-      unlistenSc?.();
-      unlistenOverlayStop?.();
-      unlistenOverlayStart?.();
-    };
+  useTauriEvent<{ role?: string }>('global-shortcut-triggered', (payload) => {
+    const role = payload?.role === 'voice_typing' ? 'voice_typing' : 'record';
+    if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
+      if (role === 'voice_typing' && !voiceTypingRef.current) return;
+      void stopAndFinishRef.current();
+    } else {
+      void startRecordingRef.current(role === 'voice_typing');
+    }
+  }, []);
+
+  useTauriEvent('overlay-stop-recording', () => {
+    void stopAndFinishRef.current();
+  }, []);
+
+  useTauriEvent('overlay-start-recording', () => {
+    void startRecordingRef.current();
   }, []);
 
   useTauriEvent<RecordingStatus>('recording-status', (status) => {
