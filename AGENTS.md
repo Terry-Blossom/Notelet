@@ -11,9 +11,9 @@ GitHub Release を作成する際は、単体バイナリ（`notelet`, `notelet.
 | macOS (Intel) | `Notelet_<VERSION>_macos_x64.dmg` |
 | Linux x86_64 (汎用) | `Notelet_<VERSION>_linux_x86_64.AppImage` |
 | Linux x86_64 (Debian / Ubuntu) | `Notelet_<VERSION>_linux_x86_64.deb` |
-| Android (universal APK) | `Notelet_<VERSION>_android.apk` |
+| Android (arm64-v8a) | `Notelet_<VERSION>_android.apk` |
 
-Android APK は署名付きリリースビルド（`npx tauri android build --apk --target aarch64 --target armv7`）。収録 ABI は arm64-v8a / armeabi-v7a のみで、x86 / x86_64 は含めない。署名鍵は GitHub Actions secret `NOTELET_KEYSTORE_BASE64` / `NOTELET_KEYSTORE_PASSWORD` / `NOTELET_KEY_ALIAS` / `NOTELET_KEY_PASSWORD` から復元する。ローカルビルド時は `src-tauri/keystore/keystore.properties`（gitignore 済み）で指定する。
+Android APK は署名付きリリースビルド（`npx tauri android build --apk --target aarch64`）。収録 ABI は arm64-v8a（aarch64）のみで、armeabi-v7a / x86 / x86_64 は含めない。署名鍵は GitHub Actions secret `NOTELET_KEYSTORE_BASE64` / `NOTELET_KEYSTORE_PASSWORD` / `NOTELET_KEY_ALIAS` / `NOTELET_KEY_PASSWORD` から復元する。ローカルビルド時は `src-tauri/keystore/keystore.properties`（gitignore 済み）で指定する。
 
 ### リリース手順
 1. `package.json`・`package-lock.json`・`src-tauri/Cargo.toml`・`src-tauri/Cargo.lock`・`src-tauri/tauri.conf.json` のバージョンを更新する。

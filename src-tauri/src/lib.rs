@@ -2505,9 +2505,10 @@ async fn send_webhook_cmd(state: State<'_, AppState>, note_id: String) -> Result
 }
 
 #[tauri::command]
-fn get_mcp_config_preview(state: State<AppState>) -> String {
+fn get_mcp_config_preview(app: tauri::AppHandle, state: State<AppState>) -> String {
     let data = lock_data(state.inner());
-    integrations::build_mcp_config_preview(&data.settings)
+    let resource_dir = app.path().resource_dir().ok();
+    integrations::build_mcp_config_preview(&data.settings, resource_dir.as_deref())
 }
 
 #[tauri::command]

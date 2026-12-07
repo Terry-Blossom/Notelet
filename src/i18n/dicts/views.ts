@@ -145,6 +145,14 @@ export const dict: Record<string, string> = {
   '「{0}」を辞書から削除しますか？': 'Remove "{0}" from the dictionary?',
   '削除した登録語は元に戻せません。': 'Removed entries cannot be restored.',
 
+  // IntegrationsView
+  '連携アダプター': 'Integration adapters',
+  '利用可能': 'Available',
+  '設定待ち': 'Setup needed',
+  '今後の予定（未実装）': 'Planned (not implemented)',
+  '以下は将来の連携候補です。現時点では有効なアダプターとしては動作しません。': 'These are planned integrations. They are not active adapters yet.',
+  '未実装': 'Not implemented',
+
   // GranolaImportCard
   'Granola からインポート': 'Import from Granola',
   'Granola のエクスポートファイル（CSV / JSON / Markdown / ZIP）またはローカルキャッシュ（':

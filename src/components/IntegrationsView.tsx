@@ -21,6 +21,7 @@ interface IntegrationsViewProps {
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   settings,
+  adapters,
   secretStatus,
   mcpPreview,
   folders = [],
@@ -29,6 +30,8 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
 }) => {
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<string | null>(null);
+  const activeAdapters = adapters.filter((a) => a.status !== 'unimplemented');
+  const plannedAdapters = adapters.filter((a) => a.status === 'unimplemented');
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -260,6 +263,55 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
             {t('保存')}
           </button>
         </div>
+      </section>
+
+      {/* Adapter status */}
+      <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <h2 className="section-title">{t('連携アダプター')}</h2>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          {activeAdapters.map((adapter) => (
+            <div
+              key={adapter.id}
+              className="surface-subtle"
+              style={{ display: 'flex', flexDirection: 'column', gap: '4px', padding: '10px 12px' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: '13px' }}>{adapter.name}</strong>
+                <span className="status-chip ok" style={{ fontSize: '11px' }}>
+                  {adapter.status === 'implemented' ? t('利用可能') : t('設定待ち')}
+                </span>
+                <span className="text-muted" style={{ fontSize: '11px' }}>{adapter.category}</span>
+              </div>
+              <p className="text-muted" style={{ margin: 0, fontSize: '12px' }}>{adapter.description}</p>
+            </div>
+          ))}
+        </div>
+
+        {plannedAdapters.length > 0 && (
+          <details className="surface-subtle" style={{ padding: '10px 12px' }}>
+            <summary style={{ cursor: 'pointer', color: 'var(--text-secondary)', fontSize: '13px', fontWeight: 600 }}>
+              {t('今後の予定（未実装）')}
+            </summary>
+            <p className="text-muted" style={{ margin: '8px 0', fontSize: '12px' }}>
+              {t('以下は将来の連携候補です。現時点では有効なアダプターとしては動作しません。')}
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {plannedAdapters.map((adapter) => (
+                <div
+                  key={adapter.id}
+                  style={{ display: 'flex', flexDirection: 'column', gap: '4px', opacity: 0.85 }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '13px' }}>{adapter.name}</strong>
+                    <span className="status-chip" style={{ fontSize: '11px' }}>{t('未実装')}</span>
+                    <span className="text-muted" style={{ fontSize: '11px' }}>{adapter.category}</span>
+                  </div>
+                  <p className="text-muted" style={{ margin: 0, fontSize: '12px' }}>{adapter.description}</p>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
       </section>
     </div>
   );
