@@ -2280,7 +2280,7 @@ fn apply_chat_action_proposals_cmd(
 
 #[tauri::command]
 fn set_secret_cmd(key: String, value: String) -> Result<(), String> {
-    secrets::set_secret(&key, &value)
+    secrets::set_user_secret(&key, &value)
 }
 
 #[tauri::command]

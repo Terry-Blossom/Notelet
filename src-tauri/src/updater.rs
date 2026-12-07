@@ -265,6 +265,38 @@ fn normalize_expected_sha256(expected: &str) -> Result<String, String> {
     }
 }
 
+pub fn validate_safe_asset_name(asset_name: &str) -> Result<String, String> {
+    let name = Path::new(asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "無効なアセットファイル名です。".to_string())?;
+    // Reject path separators / traversal components that would change the meaning.
+    if name != asset_name || name == "." || name == ".." || name.contains("..") {
+        return Err("無効なアセットファイル名です。".to_string());
+    }
+    let ok = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !ok {
+        return Err("無効なアセットファイル名です。".to_string());
+    }
+    Ok(name.to_string())
+}
+
+pub fn validate_batch_script_path(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} が空です。"));
+    }
+    if value
+        .chars()
+        .any(|c| matches!(c, '"' | '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '%' | '!'))
+    {
+        return Err(format!("{label} に使用できない文字が含まれています。"));
+    }
+    Ok(())
+}
+
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     let mut file =
         fs::File::open(path).map_err(|e| format!("検証対象ファイルを開けませんでした: {e}"))?;
@@ -506,11 +538,7 @@ pub async fn download_and_launch_update(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "更新ファイルの検証情報 (SHA-256) がありません。".to_string())?;
-    let safe_asset_name = Path::new(asset_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains(".."))
-        .ok_or_else(|| "無効なアセットファイル名です。".to_string())?;
+    let safe_asset_name = validate_safe_asset_name(asset_name)?;
 
     let update_dir = storage::app_data_dir().join("updates");
     fs::create_dir_all(&update_dir).map_err(|e| format!("更新フォルダ作成失敗: {e}"))?;
@@ -601,10 +629,13 @@ pub async fn download_and_launch_update(
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
             let dest_str = dest.to_string_lossy().to_string();
+            validate_batch_script_path(&dest_str, "更新ファイルのパス")?;
+            validate_batch_script_path(&exe_path, "アプリ実行ファイルのパス")?;
             let script = format!(
                 "@echo off\r\nping -n 3 127.0.0.1 > nul\r\n\"{dest_str}\" /S\r\nif exist \"{exe_path}\" start \"\" \"{exe_path}\"\r\n"
             );
-            let _ = fs::write(&bat_path, script);
+            fs::write(&bat_path, script)
+                .map_err(|e| format!("更新スクリプトの作成に失敗しました: {e}"))?;
             Command::new("cmd")
                 .args(["/C", "start", "/min", "", &bat_path.to_string_lossy()])
                 .spawn()
@@ -738,6 +769,65 @@ fn install_android_apk(apk_path: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn validates_safe_asset_name() {
+        assert_eq!(
+            validate_safe_asset_name("Notelet_1.2.3_windows_x64-setup.exe").unwrap(),
+            "Notelet_1.2.3_windows_x64-setup.exe"
+        );
+        assert_eq!(
+            validate_safe_asset_name("Notelet_1.2.3_linux_x86_64.AppImage").unwrap(),
+            "Notelet_1.2.3_linux_x86_64.AppImage"
+        );
+        assert_eq!(validate_safe_asset_name("notelet_1.2.3.deb").unwrap(), "notelet_1.2.3.deb");
+
+        for bad in [
+            "../evil.exe",
+            "..\\evil.exe",
+            "foo/bar.exe",
+            "foo\\bar.exe",
+            ".",
+            "..",
+            "notelet .exe",
+            "notelet&calc.exe",
+            "notelet|calc.exe",
+            "notelet%.exe",
+            "notelet^.exe",
+            "notelet\".exe",
+            "bad;name.exe",
+            "",
+        ] {
+            assert!(
+                validate_safe_asset_name(bad).is_err(),
+                "should reject: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_batch_script_paths() {
+        assert!(validate_batch_script_path(r"C:\Users\alice\AppData\Local\Notelet\update.exe", "path").is_ok());
+        assert!(validate_batch_script_path("/tmp/Notelet.AppImage", "path").is_ok());
+
+        for bad in [
+            "",
+            "C:\\bad\"quote.exe",
+            "C:\\bad\r\nline.exe",
+            "C:\\bad&whoami.exe",
+            "C:\\bad|whoami.exe",
+            "C:\\bad<in.exe",
+            "C:\\bad>out.exe",
+            "C:\\bad^caret.exe",
+            "C:\\bad%PATH%.exe",
+            "C:\\bad!bang!.exe",
+        ] {
+            assert!(
+                validate_batch_script_path(bad, "path").is_err(),
+                "should reject: {bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn trusts_only_own_release_asset_urls() {

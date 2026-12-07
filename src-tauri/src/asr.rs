@@ -2443,6 +2443,11 @@ pub async fn transcribe_wav_with_progress(
                     "Notelet-Server の URL が未設定です。設定＞同期＞Notelet-Server (Tailscale) で設定してください。"
                         .to_string()
                 })?;
+            let server_url = crate::llm::validate_http_endpoint_url(&server_url, "Notelet-Server URL")?;
+            let mut endpoint = server_url;
+            let mut path = endpoint.path().trim_end_matches('/').to_owned();
+            path.push_str("/api/asr/transcribe");
+            endpoint.set_path(&path);
             let token = secrets::get_secret("sync.tailscale.auth_token")?
                 .unwrap_or_default()
                 .trim()
@@ -2491,9 +2496,7 @@ pub async fn transcribe_wav_with_progress(
                 );
             }
             let client = cloud_http_client();
-            let mut req_builder = client
-                .post(format!("{server_url}/api/asr/transcribe"))
-                .json(&payload);
+            let mut req_builder = client.post(endpoint).json(&payload);
             if !token.is_empty() {
                 req_builder = req_builder.bearer_auth(&token);
             }
