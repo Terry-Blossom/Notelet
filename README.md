@@ -2,7 +2,7 @@
 
 # Notelet
 
-Notelet is a local-first note app for recording, transcription, AI summaries, and organizing notes. On desktop, it can record microphone and system audio. Transcription can use local models or explicitly configured cloud APIs. Notes are stored in SQLite, with optional cross-device sync through Cloudflare D1 or a self-hosted Notelet-Server over Tailscale.
+Notelet is a local-first note app for recording, transcription, AI summaries, and organizing notes. On desktop, it can record microphone and system audio. Transcription can use local models or explicitly configured cloud APIs. Notes are stored in SQLite, with optional cross-device sync through Cloudflare D1 or a self-hosted Notelet-Server (Tailscale).
 
 Notelet does not join meetings as a bot. The UI is available in English and Japanese, with English as the initial language.
 
@@ -21,12 +21,12 @@ Notelet does not join meetings as a bot. The UI is available in English and Japa
 ## Features
 
 - **Recording**: Select the microphone, system audio, or both. Recording supports pause/resume, input-level monitoring, and a global shortcut. Available audio inputs depend on the OS and device configuration.
-- **Transcription**: Local Whisper.cpp and Parakeet / Qwen3-ASR models through sherpa-onnx. Install the runtime and models from Settings. Cloud transcription supports OpenAI, Google Cloud Speech-to-Text, Google AI Studio, Groq, Deepgram, and StepFun. Enable and configure a provider to use it; supported services can also transcribe during recording.
+- **Transcription**: Local Whisper.cpp and Parakeet / Qwen3-ASR models through sherpa-onnx. Install the runtime and models from Settings. Cloud transcription supports OpenAI, Google Cloud Speech-to-Text, Google AI Studio, Groq, Deepgram, StepFun, Soniox, and Notelet-Server (local ASR server). Enable and configure a provider to use it; supported services can also transcribe during recording.
 - **Notes and AI**: Edit transcripts, handwritten notes, summaries, decisions, and action items. Use summary presets, chat about notes with source-linked answers, and play back recordings.
 - **LLM providers**: OpenAI, Anthropic, Google Gemini, OpenAI-compatible APIs (such as OpenRouter), and Ollama. Ollama uses a locally running LLM server.
 - **Import and export**: Import Granola CSV / JSON / Markdown / ZIP files. Export Obsidian-compatible Markdown ZIP files and create or restore JSON backups.
 - **Integrations**: ICS calendars, filing action items as GitHub Issues / Linear / Jira issues, Slack Incoming Webhooks, and generic webhooks.
-- **Cross-device sync**: Configure Cloudflare D1 or a Notelet-Server URL (Tailscale / self-hosted) as the sync destination. The app remains fully local when sync is not configured.
+- **Cross-device sync**: Configure Cloudflare D1 or a self-hosted Notelet-Server (Tailscale) as the sync destination. The app remains fully local when sync is not configured.
 
 ## Supported platforms and packages
 
@@ -35,9 +35,9 @@ Notelet does not join meetings as a bot. The UI is available in English and Japa
 | Windows x64 | Setup EXE | Microphone and WASAPI audio inputs |
 | macOS Apple Silicon / Intel | DMG | System-audio recording may require a virtual audio device |
 | Linux x86_64 | AppImage / Debian package | Depends on available microphone and audio-monitor inputs |
-| Android arm64-v8a / armeabi-v7a | APK | Local ASR is unavailable. Android 10+ can capture system audio after permission is granted |
+| Android arm64-v8a | APK | Local ASR is unavailable. Android 10+ can capture system audio after permission is granted |
 
-Download installers from [GitHub Releases](../../releases). The Android universal APK includes arm64-v8a and armeabi-v7a only; x86 / x86_64 are not included.
+Download installers from [GitHub Releases](../../releases). The Android APK includes arm64-v8a (aarch64) only; armeabi-v7a / x86 / x86_64 are not included.
 
 ## Getting started
 
@@ -84,13 +84,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 npx tauri build
 
 # Android APK (requires Android SDK / NDK / JDK 17+)
-npx tauri android build --apk --target aarch64 --target armv7
+npx tauri android build --apk --target aarch64
 ```
 
 ## Architecture
 
 - `src/`: React 19 / TypeScript UI, screen components, and import/export
-- `src-tauri/`: Tauri v2 / Rust audio, ASR, AI, SQLite storage, integrations, and Cloudflare D1 sync
+- `src-tauri/`: Tauri v2 / Rust audio, ASR, AI, SQLite storage, integrations, and Cloudflare D1 / Notelet-Server sync
 - `mcp-server/`: Read-only MCP server
 - `.github/workflows/`: Build/test CI and release automation
 

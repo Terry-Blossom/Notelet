@@ -2,7 +2,7 @@
 
 # Notelet
 
-Notelet は、録音・文字起こし・AI による要約とノート整理を行うローカルファーストのノートアプリです。デスクトップではマイクやシステム音声を録音でき、文字起こしにはローカルモデルまたは設定したクラウド API を選べます。ノートは SQLite に保存し、必要に応じて Cloudflare D1 を使って端末間で同期できます。
+Notelet は、録音・文字起こし・AI による要約とノート整理を行うローカルファーストのノートアプリです。デスクトップではマイクやシステム音声を録音でき、文字起こしにはローカルモデルまたは設定したクラウド API を選べます。ノートは SQLite に保存し、必要に応じて Cloudflare D1 または Notelet-Server（Tailscale / 自前ホスト）で端末間同期できます。
 
 会議に Bot として参加するアプリではありません。UI は日本語・英語に対応し、初期設定は英語です。
 
@@ -21,7 +21,7 @@ Notelet は、録音・文字起こし・AI による要約とノート整理を
 ## 主な機能
 
 - **録音**: マイク、システム音声、または両方を選択して録音。一時停止・再開、入力レベル表示、グローバルショートカットに対応します。利用できる音声入力は OS とデバイスの設定によって異なります。
-- **文字起こし**: Whisper.cpp、sherpa-onnx を使う Parakeet / Qwen3-ASR のローカルモデルに対応。実行エンジンとモデルは設定画面から導入できます。クラウド音声認識は OpenAI、Google Cloud Speech-to-Text、Google AI Studio、Groq、Deepgram、StepFun に対応し、明示的に有効化して API を設定した場合に利用できます。対応サービスでは録音中の逐次文字起こしも行います。
+- **文字起こし**: Whisper.cpp、sherpa-onnx を使う Parakeet / Qwen3-ASR のローカルモデルに対応。実行エンジンとモデルは設定画面から導入できます。クラウド音声認識は OpenAI、Google Cloud Speech-to-Text、Google AI Studio、Groq、Deepgram、StepFun、Soniox、Notelet-Server（ローカルASR）に対応し、明示的に有効化して API を設定した場合に利用できます。対応サービスでは録音中の逐次文字起こしも行います。
 - **ノートと AI**: 文字起こし、手入力メモ、要約、決定事項、アクション項目を編集・整理できます。AI 要約プリセット、ノートに関するチャット、引用元へ移動できる回答、音声の再生にも対応します。
 - **LLM 接続先**: OpenAI、Anthropic、Google Gemini、OpenAI 互換 API（OpenRouter など）、Ollama。Ollama はローカルの LLM サーバーを利用します。
 - **インポートとエクスポート**: Granola の CSV / JSON / Markdown / ZIP、Obsidian 形式の Markdown ZIP 出力、JSON バックアップの作成・復元に対応します。
@@ -35,9 +35,9 @@ Notelet は、録音・文字起こし・AI による要約とノート整理を
 | Windows x64 | セットアップ EXE | マイクと WASAPI 音声入力 |
 | macOS Apple Silicon / Intel | DMG | システム音声の録音には仮想オーディオデバイス等の設定が必要な場合があります |
 | Linux x86_64 | AppImage / Debian パッケージ | 利用可能なマイク・音声モニター入力に依存します |
-| Android arm64-v8a / armeabi-v7a | APK | ローカル ASR は利用できません。Android 10 以降では権限の許可後にシステム音声キャプチャも利用できます |
+| Android arm64-v8a | APK | ローカル ASR は利用できません。Android 10 以降では権限の許可後にシステム音声キャプチャも利用できます |
 
-インストーラーは [GitHub Releases](../../releases) からダウンロードできます。Android 版は universal APK として配布され、x86 / x86_64 は対象外です。
+インストーラーは [GitHub Releases](../../releases) からダウンロードできます。Android 版 APK は arm64-v8a（aarch64）のみを収録し、armeabi-v7a / x86 / x86_64 は対象外です。
 
 ## 初回セットアップ
 
@@ -84,13 +84,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 npx tauri build
 
 # Android APK（Android SDK / NDK / JDK 17 以降が必要）
-npx tauri android build --apk --target aarch64 --target armv7
+npx tauri android build --apk --target aarch64
 ```
 
 ## アーキテクチャ
 
 - `src/`: React 19 / TypeScript の UI、画面コンポーネント、インポート・エクスポート処理
-- `src-tauri/`: Tauri v2 / Rust の音声、ASR、AI、SQLite ストレージ、連携、Cloudflare D1 同期
+- `src-tauri/`: Tauri v2 / Rust の音声、ASR、AI、SQLite ストレージ、連携、Cloudflare D1 / Notelet-Server 同期
 - `mcp-server/`: 読み取り専用 MCP サーバー
 - `.github/workflows/`: ビルド・テスト CI とリリース作成
 

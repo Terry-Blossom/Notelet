@@ -3,6 +3,7 @@ use crate::net_security;
 use crate::secrets;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn http_client() -> reqwest::Client {
@@ -164,17 +165,28 @@ pub async fn send_generic_webhook(note: &Note, url: &str) -> Result<(), String> 
     Ok(())
 }
 
-pub fn build_mcp_config_preview(settings: &AppSettings) -> String {
+pub fn resolve_mcp_server_script_path(resource_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = resource_dir {
+        let bundled = dir.join("mcp-server").join("index.mjs");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("mcp-server").join("index.mjs")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("mcp-server/index.mjs"))
+}
+
+pub fn build_mcp_config_preview(settings: &AppSettings, resource_dir: Option<&Path>) -> String {
     let scope_val = match settings.plan_tier {
         PlanTier::Basic => "personal_30d",
         PlanTier::Business => "workspace",
         PlanTier::Enterprise => settings.mcp_scope.as_str(),
     };
-    let server_path = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.join("mcp-server").join("index.mjs")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| std::path::PathBuf::from("mcp-server/index.mjs"));
+    let server_path = resolve_mcp_server_script_path(resource_dir);
 
     serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -517,6 +529,7 @@ pub async fn create_issue_from_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn validates_github_repo_format() {
@@ -537,6 +550,39 @@ mod tests {
         assert!(validate_slack_webhook("https://evil.example/services/T/B/X").is_err());
         assert!(validate_slack_webhook("https://hooks.slack.com/other/T/B/X").is_err());
         assert!(validate_slack_webhook("https://user@hooks.slack.com/services/T/B/X").is_err());
+    }
+
+    #[test]
+    fn resolve_mcp_server_script_prefers_resource_dir() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("notelet-mcp-test-{nonce}"));
+        let script = dir.join("mcp-server").join("index.mjs");
+        fs::create_dir_all(script.parent().unwrap()).expect("mkdir");
+        fs::write(&script, "export {};\n").expect("write");
+
+        let resolved = resolve_mcp_server_script_path(Some(&dir));
+        assert_eq!(resolved, script);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_mcp_server_script_falls_back_when_resource_missing() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("notelet-mcp-test-missing-{nonce}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let resolved = resolve_mcp_server_script_path(Some(&dir));
+        let missing = dir.join("mcp-server").join("index.mjs");
+        assert_ne!(resolved, missing);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
