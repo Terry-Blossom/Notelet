@@ -4021,7 +4021,7 @@ pub async fn transcribe_soniox_realtime_wav(
         return Ok((Vec::new(), true, "Soniox Realtime".to_string()));
     }
 
-    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(settings, &AsrProviderKind::CloudSoniox));
+    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(&settings, &AsrProviderKind::CloudSoniox));
     let mut req = "wss://stt-rt.soniox.com/transcribe-websocket"
         .into_client_request()
         .map_err(|e| format!("Soniox WebSocket リクエスト構築失敗: {e}"))?;
@@ -4224,7 +4224,7 @@ where
         Message,
     };
 
-    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(settings, &AsrProviderKind::CloudSoniox));
+    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(&settings, &AsrProviderKind::CloudSoniox));
     let model_label = format!("Soniox Realtime ({rt_model})");
 
     let api_key = match secrets::get_secret("soniox_api_key") {
