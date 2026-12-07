@@ -216,9 +216,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   };
 
+  const flashTimerRef = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
+
   const flash = (msg: string) => {
     setStatusMessage(msg);
-    setTimeout(() => setStatusMessage(null), 3200);
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    flashTimerRef.current = window.setTimeout(() => {
+      setStatusMessage(null);
+      flashTimerRef.current = null;
+    }, 3200);
   };
 
   // マイクテストはバックエンドが継続的にレベルを配信する。終了イベントで自動的に停止する。
@@ -326,7 +341,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       ? settings.active_asr_provider
       : 'cloud_openai'
   );
-  const [remoteAsrModels, setRemoteAsrModels] = useState<string[]>([]);
+  const [remoteAsrModelsByProvider, setRemoteAsrModelsByProvider] = useState<Record<string, string[]>>({});
+  const [loadingModelsProvider, setLoadingModelsProvider] = useState<string | null>(null);
+
+  const providerKeyFor = (providerId: string) => providerId;
+  const getProviderModel = (providerId: string) =>
+    (settings.asr_models_by_provider || {})[providerKeyFor(providerId)] || (settings.active_asr_provider === providerId ? (settings.asr_custom_model || '') : '');
+  const getProviderEndpoint = (providerId: string) =>
+    (settings.asr_endpoints_by_provider || {})[providerKeyFor(providerId)] || (settings.active_asr_provider === providerId ? (settings.asr_custom_endpoint || '') : '');
+
+  const setProviderModel = (providerId: string, model: string) => {
+    const nextMap = { ...(settings.asr_models_by_provider || {}), [providerKeyFor(providerId)]: model };
+    const patch: Partial<AppSettings> = { asr_models_by_provider: nextMap };
+    if (settings.active_asr_provider === providerId || selectedCloudProvider === providerId) {
+      patch.asr_custom_model = model;
+    }
+    update(patch);
+  };
+
+  const setProviderEndpoint = (providerId: string, endpoint: string) => {
+    const nextMap = { ...(settings.asr_endpoints_by_provider || {}), [providerKeyFor(providerId)]: endpoint };
+    const patch: Partial<AppSettings> = { asr_endpoints_by_provider: nextMap };
+    if (settings.active_asr_provider === providerId || selectedCloudProvider === providerId) {
+      patch.asr_custom_endpoint = endpoint;
+    }
+    update(patch);
+  };
+
+  const fetchCloudModelsForProvider = async (providerId: string, opts?: { silent?: boolean; autoSelect?: boolean }) => {
+    if (!isTauriRuntime()) return [] as string[];
+    setLoadingModelsProvider(providerId);
+    try {
+      const list = await apiListCloudAsrModels(providerId);
+      setRemoteAsrModelsByProvider((prev) => ({ ...prev, [providerId]: list }));
+      if (opts?.autoSelect && list.length > 0) {
+        const current = getProviderModel(providerId);
+        if (!current || !list.includes(current)) {
+          setProviderModel(providerId, list[0]);
+        }
+      }
+      if (!opts?.silent) {
+        flash(t('{0} 件のモデルを取得しました', [list.length]));
+      }
+      return list;
+    } catch (e) {
+      if (!opts?.silent) {
+        flash(e instanceof Error ? e.message : String(e));
+      }
+      return [] as string[];
+    } finally {
+      setLoadingModelsProvider((prev) => (prev === providerId ? null : prev));
+    }
+  };
+
+  const saveAsrKeyAndRefresh = async (keyName: string, providerId: string) => {
+    const hadValue = Boolean((secretInputs[keyName] || '').trim());
+    await saveKey(keyName);
+    // After save, auto-fetch models for this provider (if key was saved/exists)
+    if (hadValue || (secretStatus && (secretStatus as any)[keyName])) {
+      void fetchCloudModelsForProvider(providerId, { silent: false, autoSelect: true });
+    }
+  };
   const [remoteLlmModels, setRemoteLlmModels] = useState<string[]>([]);
 
   const renderModelRow = (m: AsrModelInfo) => {
@@ -999,7 +1074,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         { id: 'cloud_deepgram', label: 'Deepgram' },
                         { id: 'cloud_stepfun', label: 'StepFun' },
                         { id: 'cloud_soniox', label: 'Soniox' },
-                        { id: 'notelet_server', label: 'Notelet-Server (ローカルASR)' },
+                        { id: 'notelet_server', label: 'Notelet-Server' },
                       ].map((p) => (
                         <button
                           key={p.id}
@@ -1007,13 +1082,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className={`chip-filter ${selectedCloudProvider === p.id ? 'active' : ''}`}
                           onClick={() => {
                             setSelectedCloudProvider(p.id);
-                            setRemoteAsrModels([]);
                             const primary = cloudModels.find((m) => m.provider === p.id);
                             if (primary) {
+                              const perModel =
+                                (settings.asr_models_by_provider || {})[p.id] ||
+                                (settings.active_asr_provider === p.id ? settings.asr_custom_model || '' : '');
+                              const perEndpoint =
+                                (settings.asr_endpoints_by_provider || {})[p.id] ??
+                                (settings.active_asr_provider === p.id ? settings.asr_custom_endpoint ?? '' : '');
                               update({
                                 active_asr_provider: primary.provider,
                                 active_asr_model_id: primary.id,
-                                asr_custom_model: '',
+                                asr_custom_model: perModel,
+                                asr_custom_endpoint: perEndpoint,
                               });
                             }
                           }}
@@ -1027,6 +1108,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {(() => {
                     const primaryModel = cloudModels.find((m) => m.provider === selectedCloudProvider);
                     const isProviderActive = primaryModel && settings.active_asr_provider === selectedCloudProvider;
+                    const providerNameMap: Record<string, string> = {
+                      cloud_openai: 'OpenAI',
+                      cloud_deepgram: 'Deepgram',
+                      cloud_groq: 'Groq',
+                      cloud_stepfun: 'StepFun',
+                      cloud_google: 'Google Cloud STT',
+                      cloud_google_ai_studio: 'Google AI Studio (Gemini)',
+                      cloud_soniox: 'Soniox',
+                      notelet_server: 'Notelet-Server',
+                    };
+                    const providerName = providerNameMap[selectedCloudProvider] || selectedCloudProvider;
                     const keyInfo =
                       selectedCloudProvider === 'cloud_openai'
                         ? { key: 'openai_api_key', label: 'OpenAI API Key', saved: secretStatus?.openai_api_key }
@@ -1043,10 +1135,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         : selectedCloudProvider === 'cloud_soniox'
                         ? { key: 'soniox_api_key', label: 'Soniox API Key', saved: secretStatus?.soniox_api_key }
                         : null;
+                    const selectedModel = getProviderModel(selectedCloudProvider);
+                    const providerEndpoint = getProviderEndpoint(selectedCloudProvider);
+                    const modelsForProvider = remoteAsrModelsByProvider[selectedCloudProvider] || [];
+                    const isLoadingModels = loadingModelsProvider === selectedCloudProvider;
+                    const canUseProvider = Boolean(primaryModel) && (selectedCloudProvider === 'notelet_server' ? Boolean(selectedModel) : Boolean(keyInfo?.saved || (secretInputs[keyInfo?.key || ''] || '').trim()) && Boolean(selectedModel));
                     return (
                       <div className="surface-card stack-sm">
                         <div className="row-between">
-                          <strong>{primaryModel?.name ?? selectedCloudProvider}</strong>
+                          <strong>{providerName}</strong>
                           {isProviderActive ? (
                             <span className="status-chip ok">{t('使用中')}</span>
                           ) : (
@@ -1054,22 +1151,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
-                                onClick={() =>
+                                disabled={!canUseProvider}
+                                onClick={() => {
                                   update({
                                     active_asr_provider: primaryModel.provider,
                                     active_asr_model_id: primaryModel.id,
-                                  })
-                                }
+                                    asr_custom_model: selectedModel,
+                                    asr_custom_endpoint: providerEndpoint,
+                                  });
+                                }}
                               >
                                 {t('この接続先を使用')}
                               </button>
                             )
                           )}
                         </div>
+                        <div className="text-muted" style={{ fontSize: '12px' }}>
+                          {t('① APIキー/接続先を登録 → ② モデル一覧を取得 → ③ モデルを1つ選択')}
+                        </div>
 
                         {selectedCloudProvider === 'notelet_server' ? (
-                          <div className="text-muted" style={{ fontSize: '12px' }}>
-                            {t('「設定 ＞ 同期 ＞ Notelet-Server (Tailscale)」に登録したサーバーURLとトークンを使用して Windows 側のローカル Whisper で文字起こしします。')}
+                          <div className="stack-sm">
+                            <div className="text-muted" style={{ fontSize: '12px' }}>
+                              {t('「設定 ＞ 同期 ＞ Notelet-Server (Tailscale)」に登録したサーバーURLとトークンを使用します。')}
+                            </div>
+                            <div className="stack-xs">
+                              <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
+                                {t('接続先URL（任意・上書き）')}
+                              </label>
+                              <input
+                                type="url"
+                                className="input"
+                                value={providerEndpoint}
+                                onChange={(e) => setProviderEndpoint(selectedCloudProvider, e.target.value)}
+                                placeholder="http://100.x.y.z:8787"
+                              />
+                            </div>
                           </div>
                         ) : (
                           <>
@@ -1077,7 +1194,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               <div className="stack-xs">
                                 <div className="row-between">
                                   <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
-                                    {keyInfo.label}
+                                    {t('1. {0}', [keyInfo.label])}
                                   </label>
                                   <span className={`status-chip ${keyInfo.saved ? 'ok' : 'warn'}`}>
                                     {keyInfo.saved ? t('保存済み') : t('未設定')}
@@ -1095,14 +1212,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                     }
                                     onBlur={() => {
                                       if ((secretInputs[keyInfo.key] || '').trim()) {
-                                        void saveKey(keyInfo.key);
+                                        void saveAsrKeyAndRefresh(keyInfo.key, selectedCloudProvider);
                                       }
                                     }}
                                   />
                                   <button
                                     type="button"
                                     className="btn btn-primary btn-sm"
-                                    onClick={() => saveKey(keyInfo.key)}
+                                    onClick={() => void saveAsrKeyAndRefresh(keyInfo.key, selectedCloudProvider)}
                                   >
                                     <Key size={14} strokeWidth={1.5} />
                                     {t('保存')}
@@ -1113,72 +1230,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                             <div className="stack-xs">
                               <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
-                                {t('カスタム API エンドポイント（ASR・任意）')}
+                                {t('接続先URL（任意）')}
                               </label>
                               <input
                                 type="url"
                                 className="input"
-                                value={settings.asr_custom_endpoint ?? ''}
-                                onChange={(e) => update({ asr_custom_endpoint: e.target.value })}
-                                placeholder="https://api.openai.com/v1"
-                              />
-                            </div>
-
-                            <div className="stack-xs">
-                              <div className="row-between" style={{ gap: '8px', flexWrap: 'wrap' }}>
-                                <label
-                                  htmlFor="asr-custom-model-input"
-                                  className="text-muted"
-                                  style={{ fontSize: '12px', fontWeight: 600 }}
-                                >
-                                  {t('使用モデル（接続先ごとに1つ）')}
-                                </label>
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary btn-sm"
-                                  onClick={async () => {
-                                    if (!isTauriRuntime()) return;
-                                    try {
-                                      const list = await apiListCloudAsrModels(selectedCloudProvider);
-                                      setRemoteAsrModels(list);
-                                      if (list.length > 0 && !list.includes(settings.asr_custom_model || '')) {
-                                        update({ asr_custom_model: list[0] });
-                                      }
-                                      flash(t('{0} 件の ASR モデルを取得しました', [list.length]));
-                                    } catch (e) {
-                                      flash(e instanceof Error ? e.message : String(e));
-                                    }
-                                  }}
-                                >
-                                  {t('接続先からモデル一覧を取得')}
-                                </button>
-                              </div>
-                              {remoteAsrModels.length > 0 && (
-                                <select
-                                  className="input"
-                                  aria-label={t('取得した ASR モデル')}
-                                  value={settings.asr_custom_model}
-                                  onChange={(e) => update({ asr_custom_model: e.target.value })}
-                                >
-                                  <option value="">{t('既定モデルを使用')}</option>
-                                  {remoteAsrModels.map((id) => (
-                                    <option key={id} value={id}>
-                                      {id}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                              <input
-                                id="asr-custom-model-input"
-                                type="text"
-                                className="input"
-                                value={settings.asr_custom_model ?? ''}
-                                onChange={(e) => update({ asr_custom_model: e.target.value })}
-                                placeholder={t('空欄時は既定モデルを使用（または取得一覧から選択）')}
+                                value={providerEndpoint}
+                                onChange={(e) => setProviderEndpoint(selectedCloudProvider, e.target.value)}
+                                placeholder="https://api.example.com"
                               />
                             </div>
                           </>
                         )}
+
+                        <div className="stack-xs">
+                          <div className="row-between" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                            <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
+                              {t('2. 利用可能なモデル')}
+                            </label>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={isLoadingModels}
+                              onClick={() => void fetchCloudModelsForProvider(selectedCloudProvider, { autoSelect: true })}
+                            >
+                              {isLoadingModels ? t('取得中...') : t('モデル一覧を取得')}
+                            </button>
+                          </div>
+                          {modelsForProvider.length === 0 && !isLoadingModels && (
+                            <div className="text-muted" style={{ fontSize: '12px' }}>
+                              {t('APIキー保存後に自動取得されます。必要なら手動で取得してください。')}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="stack-xs">
+                          <label className="text-muted" htmlFor="asr-model-select" style={{ fontSize: '12px', fontWeight: 600 }}>
+                            {t('3. 使用モデル（1つ選択）')}
+                          </label>
+                          <select
+                            id="asr-model-select"
+                            className="input"
+                            aria-label={t('使用モデル')}
+                            value={selectedModel}
+                            onChange={(e) => setProviderModel(selectedCloudProvider, e.target.value)}
+                          >
+                            <option value="">{t('モデルを選択してください')}</option>
+                            {modelsForProvider.map((id) => (
+                              <option key={id} value={id}>{id}</option>
+                            ))}
+                            {selectedModel && !modelsForProvider.includes(selectedModel) && (
+                              <option value={selectedModel}>{selectedModel}</option>
+                            )}
+                          </select>
+                        </div>
                       </div>
                     );
                   })()}

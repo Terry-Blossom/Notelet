@@ -1489,6 +1489,8 @@ async fn transcribe_recording(
     wav_path: String,
     note_id: String,
     append: Option<bool>,
+    live_segments: Option<Vec<models::TranscriptSegment>>,
+    realtime_used: Option<bool>,
 ) -> Result<Note, String> {
     let (settings, dictionary, existing_note) = {
         let data = lock_data(state.inner());
@@ -1565,7 +1567,8 @@ async fn transcribe_recording(
     }
     // If a 1-session Soniox real-time WebSocket stream ran for this recording and completed
     // cleanly, use its finalized segments directly without re-transcribing the WAV (zero double billing).
-    // If the WebSocket disconnected or produced no segments, seamlessly fall back to Async WAV transcription.
+    // If the WebSocket disconnected or produced no segments, fall back to client-provided live segments
+    // (when realtime was used) or to full WAV transcription as a last resort.
     let ws_result_opt = if !used_retained_copy
         && settings.active_asr_provider == models::AsrProviderKind::CloudSoniox
     {
@@ -1591,11 +1594,36 @@ async fn transcribe_recording(
             None
         }
     } else {
+        // Drain any stale Soniox WS result so it doesn't leak into the next recording.
+        let _ = state
+            .soniox_ws_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         None
     };
 
+    let live_segments = live_segments.unwrap_or_default();
+    let realtime_used = realtime_used.unwrap_or(false);
+    let has_live_segments = !live_segments.is_empty();
+
     let transcribe_res = if let Some(ws_res) = ws_result_opt {
         Ok((ws_res.segments, true, ws_res.model_label))
+    } else if realtime_used && has_live_segments {
+        let _ = app.emit(
+            "asr-transcribe-progress",
+            serde_json::json!({
+                "note_id": note.id,
+                "progress": 60,
+                "label": "リアルタイム文字起こしを確定中..."
+            }),
+        );
+        let model_name = if settings.asr_custom_model.trim().is_empty() {
+            settings.active_asr_model_id.clone()
+        } else {
+            settings.asr_custom_model.clone()
+        };
+        Ok((live_segments.clone(), false, model_name))
     } else {
         let trimmed_vad_path = if settings.silence_skip_enabled {
             asr::trim_long_silence_wav(&path)
@@ -1716,7 +1744,15 @@ async fn transcribe_recording(
             note.duration_sec = (last.end_ms / 1000).max(1);
         }
     }
-    note.segments = segments;
+    if segments.is_empty() && !note.segments.is_empty() {
+        // Fallback returned empty; keep existing segments to avoid wiping realtime-confirmed text.
+    } else if append_audio && !note.segments.is_empty() && !segments.is_empty() {
+        let mut merged = note.segments.clone();
+        merged.extend(segments);
+        note.segments = merged;
+    } else {
+        note.segments = segments;
+    }
     note.asr_model_id = settings.active_asr_model_id.clone();
     note.asr_provider_label = model_name;
     note.updated_at = chrono::Utc::now().to_rfc3339();
@@ -1801,7 +1837,7 @@ async fn transcribe_uploaded_audio(
     let temp_path = temp_dir.join(format!("upload_{}_{}", uuid::Uuid::new_v4(), safe_name));
     std::fs::write(&temp_path, &bytes).map_err(|e| format!("アップロードファイルの一時保存に失敗: {e}"))?;
     let path_str = temp_path.to_string_lossy().to_string();
-    transcribe_recording(app, state, path_str, note_id, Some(false)).await
+    transcribe_recording(app, state, path_str, note_id, Some(false), None, None).await
 }
 
 #[tauri::command]
@@ -1828,7 +1864,7 @@ async fn transcribe_uploaded_url(
         .map_err(|e| format!("一時ファイルの保存に失敗: {e}"))?;
 
     let path_str = temp_path.to_string_lossy().to_string();
-    transcribe_recording(app, state, path_str, note_id, Some(false)).await
+    transcribe_recording(app, state, path_str, note_id, Some(false), None, None).await
 }
 
 #[tauri::command]
@@ -2882,8 +2918,15 @@ async fn list_llm_models_cmd(state: State<'_, AppState>) -> Result<Vec<String>, 
 }
 
 #[tauri::command]
-async fn list_cloud_asr_models_cmd(provider: models::AsrProviderKind) -> Result<Vec<String>, String> {
-    asr::list_cloud_asr_models(&provider).await
+async fn list_cloud_asr_models_cmd(
+    state: State<'_, AppState>,
+    provider: models::AsrProviderKind,
+) -> Result<Vec<String>, String> {
+    let settings = {
+        let data = lock_data(state.inner());
+        data.settings.clone()
+    };
+    asr::list_cloud_asr_models(&provider, &settings).await
 }
 
 #[tauri::command]

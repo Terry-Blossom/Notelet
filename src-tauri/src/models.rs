@@ -282,6 +282,10 @@ pub struct AppSettings {
     pub asr_custom_model: String,
     #[serde(default)]
     pub asr_custom_endpoint: String,
+    #[serde(default)]
+    pub asr_models_by_provider: BTreeMap<String, String>,
+    #[serde(default)]
+    pub asr_endpoints_by_provider: BTreeMap<String, String>,
     pub language: String, // "auto" | "ja" | "en"
     #[serde(default = "default_ui_language")]
     pub ui_language: String, // "en" | "ja"

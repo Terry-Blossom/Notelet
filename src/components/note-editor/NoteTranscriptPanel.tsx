@@ -53,17 +53,11 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
           </button>
         )}
         {visibleSegments.map((seg) => {
-          const isInterimSeg = isRecording || seg.id.startsWith('live-');
           const isEditingSeg = editingSegId === seg.id;
           return (
             <article key={seg.id} className="note-turn">
               <div className="note-turn-meta">
                 <span className="note-turn-time">{formatNoteTimer(seg.start_ms)}</span>
-                {isInterimSeg && (
-                  <span className="status-chip status-chip-muted">
-                    {t('暫定')}
-                  </span>
-                )}
                 {!isRecording && !isEditingSeg && (
                   <div className="note-turn-actions">
                     <button
@@ -125,7 +119,7 @@ export const NoteTranscriptPanel: React.FC<NoteTranscriptPanelProps> = React.mem
                   </button>
                 </div>
               ) : (
-                <p className={`note-turn-text ${isInterimSeg ? 'interim' : ''}`}>
+                <p className="note-turn-text">
                   {highlightSearchText(seg.text)}
                 </p>
               )}

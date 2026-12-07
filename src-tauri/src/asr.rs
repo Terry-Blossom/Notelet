@@ -1913,7 +1913,8 @@ pub async fn transcribe_wav_with_progress(
             } else {
                 format!("{custom_ep}/audio/transcriptions")
             };
-            let custom_asr = settings.asr_custom_model.trim();
+            let custom_asr_owned = resolve_asr_model_for_provider(settings, &settings.active_asr_provider);
+            let custom_asr = custom_asr_owned.trim();
             let api_model = if !custom_asr.is_empty() {
                 custom_asr
             } else if is_groq {
@@ -2083,7 +2084,8 @@ pub async fn transcribe_wav_with_progress(
             } else {
                 format!("language={}", settings.language)
             };
-            let custom_asr = settings.asr_custom_model.trim();
+            let custom_asr_owned = resolve_asr_model_for_provider(settings, &settings.active_asr_provider);
+            let custom_asr = custom_asr_owned.trim();
             let dg_model = if !custom_asr.is_empty() {
                 custom_asr
             } else if model.id == "deepgram-nova-2" {
@@ -2339,7 +2341,8 @@ pub async fn transcribe_wav_with_progress(
             if wav_bytes.is_empty() {
                 return Ok((Vec::new(), false, model.name));
             }
-            let custom_asr = settings.asr_custom_model.trim();
+            let custom_asr_owned = resolve_asr_model_for_provider(settings, &settings.active_asr_provider);
+            let custom_asr = custom_asr_owned.trim();
             let gemini_model = if !custom_asr.is_empty() {
                 custom_asr
             } else {
@@ -2621,7 +2624,7 @@ pub async fn transcribe_wav_with_progress(
                 );
             }
 
-            let soniox_model = normalize_soniox_async_model(&settings.asr_custom_model);
+            let soniox_model = normalize_soniox_async_model(&resolve_asr_model_for_provider(settings, &AsrProviderKind::CloudSoniox));
             let mut create_body = serde_json::json!({
                 "model": soniox_model,
                 "file_id": file_id,
@@ -3956,6 +3959,31 @@ fn normalize_soniox_async_model(raw: &str) -> String {
     trimmed.to_string()
 }
 
+pub fn provider_settings_key(provider: &AsrProviderKind) -> &'static str {
+    match provider {
+        AsrProviderKind::LocalWhisper => "local_whisper",
+        AsrProviderKind::LocalParakeet => "local_parakeet",
+        AsrProviderKind::LocalQwen => "local_qwen",
+        AsrProviderKind::CloudOpenAi => "cloud_openai",
+        AsrProviderKind::CloudDeepgram => "cloud_deepgram",
+        AsrProviderKind::CloudGroq => "cloud_groq",
+        AsrProviderKind::CloudStepFun => "cloud_stepfun",
+        AsrProviderKind::CloudGoogleStt => "cloud_google",
+        AsrProviderKind::CloudGoogleAiStudio => "cloud_google_ai_studio",
+        AsrProviderKind::CloudSoniox => "cloud_soniox",
+        AsrProviderKind::NoteletServer => "notelet_server",
+    }
+}
+
+pub fn resolve_asr_model_for_provider(settings: &AppSettings, provider: &AsrProviderKind) -> String {
+    let key = provider_settings_key(provider);
+    if let Some(v) = settings.asr_models_by_provider.get(key) {
+        let t = v.trim();
+        if !t.is_empty() { return t.to_string(); }
+    }
+    settings.asr_custom_model.trim().to_string()
+}
+
 /// Soniox のリアルタイム文字起こしは WebSocket API (`wss://stt-rt.soniox.com/transcribe-websocket`) を使用するため、
 /// Async 用モデル（`stt-async-*`）が指定された場合は対応する `stt-rt-*` へ自動正規化する。
 pub fn normalize_soniox_rt_model(raw: &str) -> String {
@@ -3993,7 +4021,7 @@ pub async fn transcribe_soniox_realtime_wav(
         return Ok((Vec::new(), true, "Soniox Realtime".to_string()));
     }
 
-    let rt_model = normalize_soniox_rt_model(&settings.asr_custom_model);
+    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(settings, &AsrProviderKind::CloudSoniox));
     let mut req = "wss://stt-rt.soniox.com/transcribe-websocket"
         .into_client_request()
         .map_err(|e| format!("Soniox WebSocket リクエスト構築失敗: {e}"))?;
@@ -4196,7 +4224,7 @@ where
         Message,
     };
 
-    let rt_model = normalize_soniox_rt_model(&settings.asr_custom_model);
+    let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(settings, &AsrProviderKind::CloudSoniox));
     let model_label = format!("Soniox Realtime ({rt_model})");
 
     let api_key = match secrets::get_secret("soniox_api_key") {

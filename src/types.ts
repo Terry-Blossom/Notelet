@@ -193,6 +193,8 @@ export interface AppSettings {
   active_asr_model_id: string;
   active_asr_provider: AsrProviderKind;
   asr_custom_model?: string;
+  asr_models_by_provider?: Record<string, string>;
+  asr_endpoints_by_provider?: Record<string, string>;
   language: string;
   ui_language?: 'en' | 'ja';
   allow_cloud_asr: boolean;
