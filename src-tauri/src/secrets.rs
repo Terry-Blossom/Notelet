@@ -306,11 +306,7 @@ fn can_generate_new_master_key(has_encrypted_vault: bool, has_encrypted_audio: b
 /// - Windows: keep DPAPI-protected fallback behavior intact.
 /// - Linux/macOS: only persist fallback when OS keychain is unavailable/fails.
 fn should_persist_master_key_fallback(keychain_available: bool) -> bool {
-    if keychain_available {
-        cfg!(windows)
-    } else {
-        true
-    }
+    !keychain_available || cfg!(windows)
 }
 
 fn has_existing_encrypted_data() -> bool {
