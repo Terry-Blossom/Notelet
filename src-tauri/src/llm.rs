@@ -95,6 +95,7 @@ fn shared_llm_http_client() -> &'static reqwest::Client {
             .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
             .pool_max_idle_per_host(4)
             .gzip(true)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -111,8 +112,38 @@ fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
         .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
         .pool_max_idle_per_host(4)
         .gzip(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("HTTPクライアント初期化失敗: {}", sanitize_error_message(&e.to_string())))
+}
+
+pub(crate) fn validate_http_endpoint_url(raw: &str, label: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| format!("{label} が不正です。"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err(format!("{label} は http/https のみ対応です。")),
+    }
+    if parsed.host_str().is_none() || parsed.host_str() == Some("") {
+        return Err(format!("{label} のホストが不正です。"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{label} に認証情報を埋め込めません。"));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn is_local_http_host(url: &reqwest::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1")
+    )
+}
+
+fn is_local_endpoint_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|u| is_local_http_host(&u))
 }
 
 fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
@@ -327,6 +358,8 @@ async fn call_openai_compatible_endpoint(
     if base.is_empty() {
         return Err("OpenAI 互換 API のベースURLを設定してください（例: https://openrouter.ai/api/v1 または http://localhost:1234/v1）。".to_string());
     }
+    let base_url = validate_http_endpoint_url(base, "OpenAI 互換 API のベースURL")?;
+    let is_local = is_local_http_host(&base_url);
     let url = if base.ends_with("/chat/completions") {
         base.to_string()
     } else if base.ends_with("/v1") {
@@ -336,6 +369,7 @@ async fn call_openai_compatible_endpoint(
     } else {
         format!("{base}/chat/completions")
     };
+    let url = validate_http_endpoint_url(&url, "OpenAI 互換 API のURL")?;
     let model = if model_raw.trim().is_empty() {
         "openai/gpt-6.2-sol"
     } else {
@@ -355,7 +389,6 @@ async fn call_openai_compatible_endpoint(
         .unwrap_or_default(),
     };
 
-    let is_local = base.contains("localhost") || base.contains("127.0.0.1");
     if key.is_empty() && !is_local {
         return Err("OpenAI 互換 APIキーが保存されていません。設定（左下歯車）＞「AI・LLM」で「OpenAI互換 API Key」を入力して保存してください。".to_string());
     }
@@ -372,7 +405,7 @@ async fn call_openai_compatible_endpoint(
         body["max_tokens"] = json!(limit);
     }
     let mut req = client
-        .post(&url)
+        .post(url.clone())
         .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
         .header("X-Title", "Notelet")
         .json(&body);
@@ -382,7 +415,7 @@ async fn call_openai_compatible_endpoint(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("OpenAI 互換 API 通信エラー ({url}): {}", sanitize_error_message(&e.to_string())))?;
+        .map_err(|e| format!("OpenAI 互換 API 通信エラー ({}): {}", url, sanitize_error_message(&e.to_string())))?;
     if !resp.status().is_success() {
         let s = resp.status();
         let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
@@ -618,7 +651,7 @@ async fn call_llm_with_config(
                         .map(|k| !k.is_empty())
                         .unwrap_or(false)
                     });
-                if has_key || raw_ep.contains("localhost") || raw_ep.contains("127.0.0.1") {
+                if has_key || is_local_endpoint_url(raw_ep) {
                     if let Ok(ans) = call_openai_compatible_endpoint(
                         &client,
                         raw_ep,
@@ -1754,6 +1787,26 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn validates_http_endpoint_urls() {
+        let ok_local = validate_http_endpoint_url("http://localhost:11434", "URL").unwrap();
+        assert!(is_local_http_host(&ok_local));
+        let ok_local_v1 = validate_http_endpoint_url("http://127.0.0.1:8080/v1", "URL").unwrap();
+        assert!(is_local_http_host(&ok_local_v1));
+        let ok_ipv6 = validate_http_endpoint_url("http://[::1]:11434", "URL").unwrap();
+        assert!(is_local_http_host(&ok_ipv6));
+        let ok_remote = validate_http_endpoint_url("https://api.example.com/v1", "URL").unwrap();
+        assert!(!is_local_http_host(&ok_remote));
+
+        let evil = validate_http_endpoint_url("https://localhost.evil.example", "URL").unwrap();
+        assert!(!is_local_http_host(&evil));
+
+        assert!(validate_http_endpoint_url("file:///etc/passwd", "URL").is_err());
+        assert!(validate_http_endpoint_url("ftp://example.com", "URL").is_err());
+        assert!(validate_http_endpoint_url("https://user@example.com", "URL").is_err());
+        assert!(validate_http_endpoint_url("https://user:pass@example.com", "URL").is_err());
+    }
 
     struct MockLlmServer {
         addr: std::net::SocketAddr,
