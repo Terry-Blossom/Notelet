@@ -167,9 +167,17 @@ export async function apiDetectGpuCapabilities(): Promise<GpuCapabilities> {
 export async function apiTranscribeRecording(
   wavPath: string,
   noteId: string,
-  append = false
+  append = false,
+  liveSegments?: TranscriptSegment[],
+  realtimeUsed?: boolean
 ): Promise<Note> {
-  return invoke<Note>('transcribe_recording', { wavPath, noteId, append });
+  return invoke<Note>('transcribe_recording', {
+    wavPath,
+    noteId,
+    append,
+    liveSegments: liveSegments && liveSegments.length > 0 ? liveSegments : null,
+    realtimeUsed: realtimeUsed ?? null,
+  });
 }
 
 export async function apiTranscribeUploadedAudio(

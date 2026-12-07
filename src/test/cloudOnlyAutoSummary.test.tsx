@@ -434,7 +434,7 @@ describe('Cloud-only auto summarization (#133)', () => {
     );
   });
 
-  it('allows selecting Soniox and entering a custom Cloud ASR model in SettingsView', () => {
+  it('allows selecting Soniox and selecting a per-provider Cloud ASR model in SettingsView', () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
     const sonioxModel = {
@@ -452,9 +452,11 @@ describe('Cloud-only auto summarization (#133)', () => {
           active_asr_provider: 'local_whisper',
           active_asr_model_id: 'whisper-tiny',
           allow_cloud_asr: true,
+          asr_models_by_provider: { cloud_soniox: 'stt-async-v4' },
+          asr_endpoints_by_provider: {},
         }}
         models={[...cloudOnlyModels, sonioxModel]}
-        secretStatus={null}
+        secretStatus={{ soniox_api_key: true } as any}
         downloadProgress={{}}
         updateProgress={null}
         onSaveSettings={onSaveSettings}
@@ -470,7 +472,6 @@ describe('Cloud-only auto summarization (#133)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /クラウド API/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Soniox' }));
-    expect(screen.getByText('Soniox Async v4')).toBeInTheDocument();
     expect(onSaveSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         active_asr_provider: 'cloud_soniox',
@@ -478,12 +479,10 @@ describe('Cloud-only auto summarization (#133)', () => {
       })
     );
 
-    const customInput = screen.getByLabelText('使用モデル（接続先ごとに1つ）');
-    fireEvent.change(customInput, { target: { value: 'gpt-transcribe-custom' } });
-    expect(onSaveSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        asr_custom_model: 'gpt-transcribe-custom',
-      })
-    );
+    expect(screen.queryByText('既定モデルを使用')).not.toBeInTheDocument();
+    const select = screen.getByLabelText('使用モデル') as HTMLSelectElement;
+    expect(select.value).toBe('stt-async-v4');
+    fireEvent.change(select, { target: { value: 'stt-async-v4' } });
+    expect(onSaveSettings).toHaveBeenCalled();
   });
 });

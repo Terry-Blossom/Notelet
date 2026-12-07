@@ -165,6 +165,8 @@ export const MainApp: React.FC = () => {
   });
 
   const resumingPendingRef = React.useRef(false);
+  const finalizingNoteIdsRef = React.useRef<Set<string>>(new Set());
+  const realtimeWasUsedRef = React.useRef(false);
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const resumePending = async () => {
@@ -175,11 +177,14 @@ export const MainApp: React.FC = () => {
       resumingPendingRef.current = true;
       try {
         for (const n of pending) {
+          finalizingNoteIdsRef.current.add(n.id);
           try {
-            await apiTranscribeRecording(n.id, n.audio_path || '');
+            await apiTranscribeRecording(n.audio_path || '', n.id);
             await refreshAll();
           } catch {
             // Retry on next online event or app startup
+          } finally {
+            finalizingNoteIdsRef.current.delete(n.id);
           }
         }
       } finally {
@@ -443,6 +448,14 @@ export const MainApp: React.FC = () => {
     bannerForQueue
   );
   const handleUpdateNote = queueNoteUpdate;
+  const getProtectedBusyIds = useCallback(() => {
+    const ids = getBusyNoteIds();
+    for (const id of finalizingNoteIdsRef.current) ids.add(id);
+    if (transcribing && (recordingNoteId || activeNoteId)) {
+      // transcribing state is tracked separately; specific ids are added by callers
+    }
+    return ids;
+  }, [getBusyNoteIds, transcribing, recordingNoteId, activeNoteId]);
 
   const triggerSyncNow = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -450,14 +463,14 @@ export const MainApp: React.FC = () => {
     try {
       const snap = await apiSyncNow();
       if (snap) {
-        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getBusyNoteIds()));
+        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
       }
     } catch (err) {
       setBannerMessage(sanitizeUserErrorText(err), 'error');
     } finally {
       setSyncingNow(false);
     }
-  }, [getBusyNoteIds, setBannerMessage]);
+  }, [getProtectedBusyIds, setBannerMessage]);
 
   const realtimeSyncInFlightRef = useRef(false);
   useEffect(() => {
@@ -471,7 +484,7 @@ export const MainApp: React.FC = () => {
       try {
         const snap = await apiSyncNow();
         if (snap) {
-          setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getBusyNoteIds()));
+          setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
         }
       } catch {
         // ignore transient realtime sync errors
@@ -481,7 +494,7 @@ export const MainApp: React.FC = () => {
     };
     const timer = window.setInterval(() => void poll(), 3000);
     return () => window.clearInterval(timer);
-  }, [getBusyNoteIds, snapshot.settings.sync_provider]);
+  }, [getProtectedBusyIds, snapshot.settings.sync_provider]);
 
   const runAutoSummarize = useCallback(
     async (note: Note, settingsOverride?: AppSettings) => {
@@ -567,21 +580,21 @@ export const MainApp: React.FC = () => {
         .then((snap) => {
           if (snap) {
             setSnapshot((prev) =>
-              mergeSyncedSnapshot(prev, snap, getBusyNoteIds())
+              mergeSyncedSnapshot(prev, snap, getProtectedBusyIds())
             );
           }
         })
         .catch(() => {});
     }
-  }, [getBusyNoteIds]);
+  }, [getProtectedBusyIds]);
 
   useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
     if (payload && Array.isArray(payload.notes)) {
       setSnapshot((prev) =>
-        mergeSyncedSnapshot(prev, payload, getBusyNoteIds())
+        mergeSyncedSnapshot(prev, payload, getProtectedBusyIds())
       );
     }
-  }, [getBusyNoteIds]);
+  }, [getProtectedBusyIds]);
 
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -713,6 +726,7 @@ export const MainApp: React.FC = () => {
       });
       const f3 = await listen<TranscriptSegment>('live-transcript-segment', (ev) => {
         if (ev.payload && ev.payload.text) {
+          realtimeWasUsedRef.current = true;
           setLiveSegments((prev) => [...prev, ev.payload]);
         }
       });
@@ -877,6 +891,7 @@ export const MainApp: React.FC = () => {
   const handleStartRecordingInNote = async () => {
     if (!ensureRecordingAsrReady()) return;
     voiceTypingRef.current = false;
+    realtimeWasUsedRef.current = false;
     setTranscribeError(null);
     setLiveSegments([]);
     setRecordingNoteId(activeNote?.id || activeNoteId);
@@ -905,6 +920,7 @@ export const MainApp: React.FC = () => {
     const existing = snapshot.notes.find((n) => n.id === targetId);
     const nowStr = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
     const capturedLiveSegments = [...liveSegments];
+    const realtimeUsed = realtimeWasUsedRef.current || capturedLiveSegments.length > 0;
     const hasTempWav = Boolean(finalStatus.temp_wav_path);
     const targetNote: Note = existing
       ? {
@@ -932,6 +948,7 @@ export const MainApp: React.FC = () => {
         };
 
     if (isTauriRuntime()) {
+      finalizingNoteIdsRef.current.add(targetNote.id);
       const nextSnap = await apiSaveNote(targetNote);
       setSnapshot(nextSnap);
       if (!isVoiceTyping) {
@@ -948,20 +965,23 @@ export const MainApp: React.FC = () => {
           const updatedNote = await apiTranscribeRecording(
             finalStatus.temp_wav_path,
             targetNote.id,
-            Boolean(existing)
+            Boolean(existing),
+            capturedLiveSegments,
+            realtimeUsed
           );
+          const baseSegments = existing?.segments ?? [];
           const nextSegs =
-            updatedNote.segments.length > 0 ? updatedNote.segments : capturedLiveSegments;
-          const mergedSegments =
-            existing && existing.segments.length > 0
-              ? nextSegs.length > 0
-                ? [...existing.segments, ...nextSegs]
-                : existing.segments
-              : nextSegs;
-          const finalNote = { ...updatedNote, segments: mergedSegments };
+            updatedNote.segments.length > 0
+              ? updatedNote.segments
+              : capturedLiveSegments.length > 0
+                ? [...baseSegments, ...capturedLiveSegments]
+                : baseSegments;
+          const finalNote =
+            updatedNote.segments.length > 0 ? updatedNote : { ...updatedNote, segments: nextSegs };
           const savedSnap = await apiSaveNote(finalNote);
           setSnapshot(savedSnap);
           setLiveSegments([]);
+          realtimeWasUsedRef.current = false;
           if (isVoiceTyping) {
             const text = finalNote.segments
               .map((seg) => seg.text.trim())
@@ -981,15 +1001,35 @@ export const MainApp: React.FC = () => {
         } catch (err) {
           voiceTypingRef.current = false;
           setTranscribeError(String(err));
-          void refreshAll();
+          // Keep captured live segments visible; do not wipe them on error.
+          setSnapshot((prev) => ({
+            ...prev,
+            notes: prev.notes.map((n) =>
+              n.id === targetNote.id
+                ? {
+                    ...n,
+                    segments:
+                      n.segments.length > 0
+                        ? n.segments
+                        : capturedLiveSegments.length > 0
+                          ? [...(existing?.segments ?? []), ...capturedLiveSegments]
+                          : n.segments,
+                    transcribe_pending: true,
+                  }
+                : n
+            ),
+          }));
         } finally {
+          finalizingNoteIdsRef.current.delete(targetNote.id);
           setTranscribing(false);
         }
         if (noteForAutoSummary) {
           await runAutoSummarize(noteForAutoSummary, settingsForAutoSummary);
         }
       } else {
+        finalizingNoteIdsRef.current.delete(targetNote.id);
         setLiveSegments([]);
+        realtimeWasUsedRef.current = false;
         voiceTypingRef.current = false;
         if (!isVoiceTyping) {
           await runAutoSummarize(targetNote, nextSnap.settings);
@@ -1006,6 +1046,8 @@ export const MainApp: React.FC = () => {
         setActiveNoteId(targetNote.id);
         setView('editor');
       }
+      setLiveSegments([]);
+      realtimeWasUsedRef.current = false;
       voiceTypingRef.current = false;
     }
   };
@@ -1017,6 +1059,7 @@ export const MainApp: React.FC = () => {
     if (!isTauriRuntime()) return;
     setTranscribing(true);
     setTranscribeError(null);
+    finalizingNoteIdsRef.current.add(noteId);
     let completedNote: Note | null = null;
     try {
       const updatedNote = await apiTranscribeRecording('', noteId);
@@ -1028,6 +1071,7 @@ export const MainApp: React.FC = () => {
     } catch (err) {
       setTranscribeError(String(err));
     } finally {
+      finalizingNoteIdsRef.current.delete(noteId);
       setTranscribing(false);
     }
     if (completedNote) {
@@ -1356,7 +1400,7 @@ export const MainApp: React.FC = () => {
           }}
           syncStatus={syncStatus}
           onSyncSnapshot={(nextSnap) =>
-            setSnapshot((prev) => mergeSyncedSnapshot(prev, nextSnap, getBusyNoteIds()))
+            setSnapshot((prev) => mergeSyncedSnapshot(prev, nextSnap, getProtectedBusyIds()))
           }
           onRefreshAll={refreshAll}
         />
@@ -2055,7 +2099,7 @@ export const MainApp: React.FC = () => {
               if (!isTauriRuntime()) return;
               const latest = await apiGetSnapshot();
               if (latest?.popup_chat_sessions) {
-                setSnapshot((prev) => mergeSyncedSnapshot(prev, latest, getBusyNoteIds()));
+                setSnapshot((prev) => mergeSyncedSnapshot(prev, latest, getProtectedBusyIds()));
               }
             }}
             initialSearchQuery={pendingSearchQuery || undefined}
