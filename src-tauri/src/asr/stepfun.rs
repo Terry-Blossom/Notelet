@@ -33,6 +33,11 @@ pub const SSE_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// Pending live chunks (paths on disk); bounded so RAM/disk use stays predictable.
 pub const MAX_LIVE_CHUNK_QUEUE: usize = 12;
 
+/// Transient live-chunk failures (Soniox 408, network blips) are retried a few
+/// times before the chunk is given up, so a single server timeout cannot punch
+/// a hole in the transcript.
+pub const MAX_LIVE_CHUNK_RETRIES: u8 = 3;
+
 static STEPFUN_REQUEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn stepfun_request_mutex() -> &'static Mutex<()> {
@@ -120,6 +125,7 @@ pub fn is_transient_stepfun_message(msg: &str) -> bool {
         || lower.contains("502")
         || lower.contains("503")
         || lower.contains("504")
+        || lower.contains("408")
         || lower.contains("timeout")
         || lower.contains("レート")
         || lower.contains("error sending request")
@@ -527,12 +533,14 @@ pub fn parse_stepfun_sse_response(body: &str) -> Result<Vec<TranscriptSegment>, 
     }])
 }
 
-/// Metadata for a live audio chunk waiting for StepFun transcription.
+/// Metadata for a live audio chunk waiting for StepFun/Soniox transcription.
 #[derive(Clone)]
 pub struct PendingLiveChunk {
     pub chunk_path: std::path::PathBuf,
     pub elapsed_ms: u64,
     pub chunk_span_ms: u64,
+    /// How many transient failures this chunk already survived.
+    pub attempts: u8,
 }
 
 /// FIFO queue for live StepFun chunks; drops oldest when over limit (local recording keeps full audio).
@@ -559,6 +567,18 @@ impl LiveChunkQueue {
 
     pub fn requeue_front(&mut self, job: PendingLiveChunk) {
         self.inner.push_front(job);
+    }
+
+    /// Re-queues a chunk after a transient failure and counts the attempt.
+    /// Returns false once `MAX_LIVE_CHUNK_RETRIES` is spent, so the caller can
+    /// stop retrying instead of looping forever.
+    pub fn requeue_retry(&mut self, mut job: PendingLiveChunk) -> bool {
+        if job.attempts >= MAX_LIVE_CHUNK_RETRIES {
+            return false;
+        }
+        job.attempts += 1;
+        self.inner.push_front(job);
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1033,10 +1053,41 @@ mod tests {
                 chunk_path: p,
                 elapsed_ms: i as u64 * 1000,
                 chunk_span_ms: 5000,
+                attempts: 0,
             });
         }
         assert!(q.len() <= MAX_LIVE_CHUNK_QUEUE);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_retry_is_capped() {
+        let mut q = LiveChunkQueue::default();
+        let mut job = PendingLiveChunk {
+            chunk_path: std::path::PathBuf::from("chunk.wav"),
+            elapsed_ms: 3000,
+            chunk_span_ms: 3000,
+            attempts: 0,
+        };
+
+        for expected_attempt in 1..=MAX_LIVE_CHUNK_RETRIES {
+            assert!(q.requeue_retry(job));
+            let queued = q.pop_front().unwrap();
+            assert_eq!(queued.attempts, expected_attempt);
+            job = queued;
+        }
+
+        // Retry budget spent: the chunk is no longer queued.
+        assert!(!q.requeue_retry(job));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn soniox_408_is_transient() {
+        let (transient, permanent) =
+            classify_live_transcribe_error("Soniox WebSocket エラー (408): Request timeout");
+        assert!(transient);
+        assert!(!permanent);
     }
 
     #[test]

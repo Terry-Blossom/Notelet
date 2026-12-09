@@ -861,6 +861,7 @@ async fn start_recording(
             chunk_span_ms: u64,
             settings: AppSettings,
             dictionary: Vec<DictionaryEntry>,
+            attempts: u8,
         }
 
         let latest_job: std::sync::Arc<std::sync::Mutex<Option<LiveChunkJob>>> =
@@ -885,13 +886,19 @@ async fn start_recording(
                     break;
                 }
                 loop {
-                    let stepfun_mode = {
+                    // Chunked cloud providers keep a FIFO of pending chunks so a
+                    // transient failure can be retried instead of dropping audio.
+                    let queue_mode = {
                         let st = worker_app.state::<AppState>();
                         let data = lock_data(&st);
-                        data.settings.active_asr_provider == models::AsrProviderKind::CloudStepFun
+                        matches!(
+                            data.settings.active_asr_provider,
+                            models::AsrProviderKind::CloudStepFun
+                                | models::AsrProviderKind::CloudSoniox
+                        )
                     };
 
-                    let job = if stepfun_mode {
+                    let job = if queue_mode {
                         if let Some(j) = worker_job.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
                             worker_stepfun
@@ -901,6 +908,7 @@ async fn start_recording(
                                     chunk_path: j.chunk_path,
                                     elapsed_ms: j.elapsed_ms,
                                     chunk_span_ms: j.chunk_span_ms,
+                                    attempts: 0,
                                 });
                         }
                         worker_stepfun
@@ -919,6 +927,7 @@ async fn start_recording(
                                     chunk_span_ms: pending.chunk_span_ms,
                                     settings,
                                     dictionary,
+                                    attempts: pending.attempts,
                                 }
                             })
                     } else {
@@ -931,6 +940,8 @@ async fn start_recording(
 
                     let is_stepfun = job.settings.active_asr_provider
                         == models::AsrProviderKind::CloudStepFun;
+                    let is_soniox = job.settings.active_asr_provider
+                        == models::AsrProviderKind::CloudSoniox;
 
                     let res = asr::transcribe_chunk_async(
                         &job.chunk_path,
@@ -968,26 +979,34 @@ async fn start_recording(
                                 error_reported = true;
                                 let _ = worker_app.emit("live-transcript-error", err.clone());
                             }
-                            if is_stepfun && is_transient {
-                                worker_stepfun
+                            if queue_mode && (is_stepfun || is_soniox) && is_transient {
+                                let requeued = worker_stepfun
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .requeue_front(asr::PendingLiveChunk {
-                                        chunk_path: job.chunk_path,
+                                    .requeue_retry(asr::PendingLiveChunk {
+                                        chunk_path: job.chunk_path.clone(),
                                         elapsed_ms: job.elapsed_ms,
                                         chunk_span_ms: job.chunk_span_ms,
+                                        attempts: job.attempts,
                                     });
-                                backoff_secs = if backoff_secs == 0 {
-                                    2
-                                } else {
-                                    (backoff_secs * 2).min(30)
-                                };
-                                let jitter = rand::random::<u64>() % (backoff_secs / 2 + 1);
-                                tokio::time::sleep(std::time::Duration::from_secs(
-                                    backoff_secs + jitter,
-                                ))
-                                .await;
-                                continue;
+                                if requeued {
+                                    backoff_secs = if backoff_secs == 0 {
+                                        2
+                                    } else {
+                                        (backoff_secs * 2).min(30)
+                                    };
+                                    let jitter =
+                                        rand::random::<u64>() % (backoff_secs / 2 + 1);
+                                    tokio::time::sleep(std::time::Duration::from_secs(
+                                        backoff_secs + jitter,
+                                    ))
+                                    .await;
+                                    continue;
+                                }
+                                eprintln!(
+                                    "[live-asr] chunk retries exhausted; dropping one chunk after {} attempts",
+                                    job.attempts
+                                );
                             }
                             let _ = std::fs::remove_file(&job.chunk_path);
                             if is_transient {
@@ -1052,6 +1071,10 @@ async fn start_recording(
                 settings.active_asr_provider,
                 models::AsrProviderKind::CloudStepFun
             );
+            let is_soniox_chunked = matches!(
+                settings.active_asr_provider,
+                models::AsrProviderKind::CloudSoniox
+            );
             let (min_samples, chunk_span_ms) = if is_stepfun {
                 (80_000, 5000)
             } else if is_cloud_provider {
@@ -1064,7 +1087,7 @@ async fn start_recording(
                 audio.take_live_chunk(min_samples)
             };
             if let Some((chunk_path, elapsed_ms, _dominant_source)) = chunk_opt {
-                if is_stepfun {
+                if is_stepfun || is_soniox_chunked {
                     stepfun_pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1072,6 +1095,7 @@ async fn start_recording(
                             chunk_path,
                             elapsed_ms,
                             chunk_span_ms,
+                            attempts: 0,
                         });
                     notify.notify_one();
                 } else {
@@ -1083,6 +1107,7 @@ async fn start_recording(
                             chunk_span_ms,
                             settings,
                             dictionary,
+                            attempts: 0,
                         })
                     };
                     if let Some(old) = replaced {
