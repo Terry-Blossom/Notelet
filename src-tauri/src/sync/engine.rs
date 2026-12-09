@@ -115,6 +115,62 @@ pub fn strip_cloud_only_local_body(note: &mut Note) {
     note.storage_mode = "cloud_only".to_string();
 }
 
+/// True when a sync payload carries no transcript/summary/manual content.
+/// Such a payload must never be allowed to erase content that already exists.
+fn payload_body_is_empty(payload: &Value) -> bool {
+    let segments_empty = payload
+        .get("segments")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    let summary_empty = payload
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    let notes_empty = payload
+        .get("manual_notes")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    segments_empty && summary_empty && notes_empty
+}
+
+fn note_body_is_empty(note: &Note) -> bool {
+    note.segments.is_empty()
+        && note.summary.trim().is_empty()
+        && note.manual_notes.trim().is_empty()
+}
+
+/// Conflict policy for a pulled remote note (last-write-wins with a content guard):
+/// - A remote record that is not newer than the local one never replaces it, so
+///   a stale device cannot roll newer content back.
+/// - On equal timestamps the local copy wins, keeping the existing display stable.
+/// - An empty remote body never erases a non-empty local body, even when the
+///   remote timestamp is newer.
+fn should_apply_remote_note(existing: &Note, remote: &RemoteNote) -> bool {
+    let remote_ms = parse_rfc3339_millis(&remote.updated_at);
+    let local_ms = parse_rfc3339_millis(&existing.updated_at);
+    if remote_ms < local_ms {
+        return false;
+    }
+    let remote_body_empty = payload_body_is_empty(&remote.payload);
+    let local_body_empty = note_body_is_empty(existing);
+    if remote_ms == local_ms {
+        // Tie: keep the local copy unless only the remote has content.
+        return local_body_empty && !remote_body_empty;
+    }
+    // Remote is newer, but an empty body still must not erase local content.
+    !(remote_body_empty && !local_body_empty)
+}
+
+/// A note that already synced content must not be published again with an empty
+/// body: a transient empty state (e.g. segments cleared before re-transcription)
+/// would otherwise wipe the server copy for every device.
+fn should_push_note(note: &Note) -> bool {
+    !(note_body_is_empty(note) && note.sync.last_synced_at.is_some())
+}
+
 fn note_sync_payload(
     note: &Note,
     folder_name: &str,
@@ -152,6 +208,9 @@ fn apply_remote_payload(
     payload: &Value,
     merge_chats: &mut Vec<PopupChatSession>,
 ) {
+    // Defense in depth: even if a caller bypasses `should_apply_remote_note`,
+    // an empty incoming body must not clear an existing transcript/summary.
+    let protect_local_body = payload_body_is_empty(payload) && !note_body_is_empty(note);
     if let Some(v) = payload.get("title").and_then(|v| v.as_str()) {
         note.title = v.to_string();
     }
@@ -179,16 +238,18 @@ fn apply_remote_payload(
             .filter_map(|x| x.as_str().map(str::to_string))
             .collect();
     }
-    if let Some(v) = payload.get("manual_notes").and_then(|v| v.as_str()) {
-        note.manual_notes = v.to_string();
-    }
-    if let Some(v) = payload.get("segments") {
-        if let Ok(segs) = serde_json::from_value(v.clone()) {
-            note.segments = segs;
+    if !protect_local_body {
+        if let Some(v) = payload.get("manual_notes").and_then(|v| v.as_str()) {
+            note.manual_notes = v.to_string();
         }
-    }
-    if let Some(v) = payload.get("summary").and_then(|v| v.as_str()) {
-        note.summary = v.to_string();
+        if let Some(v) = payload.get("segments") {
+            if let Ok(segs) = serde_json::from_value(v.clone()) {
+                note.segments = segs;
+            }
+        }
+        if let Some(v) = payload.get("summary").and_then(|v| v.as_str()) {
+            note.summary = v.to_string();
+        }
     }
     if let Some(v) = payload.get("decisions").and_then(|v| v.as_array()) {
         note.decisions = v
@@ -509,7 +570,7 @@ pub async fn run_sync_cycle(
         let due = status == "local"
             || status == "pending"
             || (status == "failed" && sync_retry_is_due(note));
-        if !due {
+        if !due || !should_push_note(note) {
             continue;
         }
         let chats = note_chat_sessions_for(&popup_chat_sessions, &note.id);
@@ -626,14 +687,8 @@ pub async fn run_sync_cycle(
                 guard.deleted_notes.retain(|d| d.note_id != remote.id);
                 continue;
             }
-            let remote_ms = parse_rfc3339_millis(&remote.updated_at);
             if let Some(existing) = guard.notes.iter_mut().find(|n| n.id == remote.id) {
-                let local_ms = parse_rfc3339_millis(&existing.updated_at);
-                let local_pending = existing.sync.status == "pending" || existing.sync.status == "failed";
-                if local_pending && local_ms > remote_ms {
-                    continue;
-                }
-                if local_ms >= remote_ms && existing.sync.status == "synced" {
+                if !should_apply_remote_note(existing, &remote) {
                     continue;
                 }
                 let mut chats = Vec::new();
@@ -859,6 +914,136 @@ pub async fn run_sync_and_emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::TranscriptSegment;
+
+    fn test_note(updated_at: &str) -> Note {
+        Note {
+            id: "n1".to_string(),
+            title: "国際貿易論".to_string(),
+            created_at: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+            duration_sec: 0,
+            folder_id: "personal".to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: String::new(),
+            segments: Vec::new(),
+            summary: String::new(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: String::new(),
+            asr_provider_label: String::new(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            sync: Default::default(),
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+            transcribe_pending: false,
+            remote_recording: None,
+            imported_notion_page_id: None,
+        }
+    }
+
+    fn with_content(mut note: Note) -> Note {
+        note.segments.push(TranscriptSegment {
+            id: "s1".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            speaker: String::new(),
+            text: "テスト発話".to_string(),
+        });
+        note.summary = "要約".to_string();
+        note.manual_notes = "メモ".to_string();
+        note
+    }
+
+    fn remote_note(updated_at: &str, payload: Value) -> RemoteNote {
+        RemoteNote {
+            id: "n1".to_string(),
+            updated_at: updated_at.to_string(),
+            deleted: false,
+            device_id: "other-device".to_string(),
+            payload,
+        }
+    }
+
+    #[test]
+    fn newer_empty_remote_does_not_erase_local_body() {
+        let local = with_content(test_note("2026-12-09T07:00:00.000Z"));
+        let remote = remote_note(
+            "2026-12-09T07:22:29.000Z",
+            json!({ "segments": [], "summary": "", "manual_notes": "" }),
+        );
+
+        assert!(!should_apply_remote_note(&local, &remote));
+
+        // Defense in depth: applying the payload anyway must keep the body.
+        let mut note = local.clone();
+        apply_remote_payload(&mut note, &remote.payload, &mut Vec::new());
+        assert_eq!(note.segments.len(), 1);
+        assert_eq!(note.summary, "要約");
+        assert_eq!(note.manual_notes, "メモ");
+    }
+
+    #[test]
+    fn older_remote_does_not_overwrite_newer_local() {
+        let local = with_content(test_note("2026-12-09T07:22:29.000Z"));
+        let remote = remote_note(
+            "2026-12-09T07:00:00.000Z",
+            json!({ "segments": [{"id":"old","start_ms":0,"end_ms":1,"speaker":"","text":"古い"}], "summary": "古い要約", "manual_notes": "" }),
+        );
+
+        assert!(!should_apply_remote_note(&local, &remote));
+    }
+
+    #[test]
+    fn newer_remote_with_content_applies() {
+        let local = test_note("2026-12-09T07:00:00.000Z");
+        let remote = remote_note(
+            "2026-12-09T07:22:29.000Z",
+            json!({ "segments": [{"id":"s2","start_ms":0,"end_ms":1,"speaker":"","text":"新しい"}], "summary": "新要約", "manual_notes": "" }),
+        );
+
+        assert!(should_apply_remote_note(&local, &remote));
+        let mut note = local;
+        apply_remote_payload(&mut note, &remote.payload, &mut Vec::new());
+        assert_eq!(note.segments.len(), 1);
+        assert_eq!(note.segments[0].text, "新しい");
+    }
+
+    #[test]
+    fn equal_timestamp_keeps_local_content_but_accepts_missing_content() {
+        let empty = test_note("2026-12-09T07:22:29.000Z");
+        let filled_remote = remote_note(
+            "2026-12-09T07:22:29.000Z",
+            json!({ "segments": [{"id":"s2","start_ms":0,"end_ms":1,"speaker":"","text":"新しい"}], "summary": "", "manual_notes": "" }),
+        );
+        assert!(should_apply_remote_note(&empty, &filled_remote));
+
+        let local = with_content(test_note("2026-12-09T07:22:29.000Z"));
+        let other_remote = remote_note(
+            "2026-12-09T07:22:29.000Z",
+            json!({ "segments": [{"id":"s3","start_ms":0,"end_ms":1,"speaker":"","text":"別の"}], "summary": "", "manual_notes": "" }),
+        );
+        assert!(!should_apply_remote_note(&local, &other_remote));
+    }
+
+    #[test]
+    fn empty_body_is_not_pushed_after_a_successful_sync() {
+        let mut note = test_note("2026-12-09T07:22:29.000Z");
+        note.sync.last_synced_at = Some("2026-12-09T07:00:00.000Z".to_string());
+        assert!(!should_push_note(&note));
+
+        // A brand-new note that has never synced may still go up empty.
+        let fresh = test_note("2026-12-09T07:22:29.000Z");
+        assert!(should_push_note(&fresh));
+
+        assert!(should_push_note(&with_content(note)));
+    }
 
     #[test]
     fn sync_retry_backoff_is_exponential_and_capped() {
