@@ -234,15 +234,29 @@ fn sanitize_error_message(raw: &str) -> String {
     truncated
 }
 
-fn extract_openai_message_text(v: &Value) -> String {
-    let content = &v["choices"][0]["message"]["content"];
+struct ProviderText {
+    text: String,
+    truncated: bool,
+}
+
+fn text_from_llm_content(content: &Value) -> String {
     if let Some(s) = content.as_str() {
         return s.trim().to_string();
     }
     if let Some(parts) = content.as_array() {
         let joined: Vec<&str> = parts
             .iter()
-            .filter_map(|p| p["text"].as_str().or_else(|| p.as_str()))
+            .filter(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
+            .filter(|p| p.get("type").and_then(|t| t.as_str()) != Some("thinking"))
+            .filter_map(|p| {
+                p.get("text")
+                    .and_then(|t| t.as_str())
+                    .or_else(|| p.as_str())
+                    .or_else(|| p.get("summary").and_then(|t| t.as_str()))
+                    .or_else(|| p.get("content").and_then(|t| t.as_str()))
+                    .or_else(|| p.get("reasoning").and_then(|t| t.as_str()))
+                    .or_else(|| p.get("reasoning_content").and_then(|t| t.as_str()))
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
@@ -251,42 +265,144 @@ fn extract_openai_message_text(v: &Value) -> String {
     String::new()
 }
 
-fn extract_anthropic_text(v: &Value) -> String {
+fn first_alt_text(msg: &Value) -> String {
+    for key in ["reasoning_content", "reasoning", "thinking", "reasoning_details"] {
+        let text = text_from_llm_content(&msg[key]);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn visible_or_alt(primary: String, msg: &Value) -> String {
+    if primary.trim().is_empty() {
+        first_alt_text(msg)
+    } else {
+        primary
+    }
+}
+
+fn extract_openai_message_text(v: &Value) -> ProviderText {
+    let msg = &v["choices"][0]["message"];
+    let finish = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
+    ProviderText {
+        text: visible_or_alt(text_from_llm_content(&msg["content"]), msg),
+        truncated: finish == "length",
+    }
+}
+
+fn extract_anthropic_text(v: &Value) -> ProviderText {
+    let truncated = v["stop_reason"].as_str() == Some("max_tokens");
     if let Some(blocks) = v["content"].as_array() {
         let texts: Vec<&str> = blocks
             .iter()
-            .filter(|b| b["type"].as_str().map(|t| t == "text").unwrap_or(true))
+            .filter(|b| b["type"].as_str() != Some("thinking"))
             .filter_map(|b| b["text"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        return texts.join("\n").trim().to_string();
+        if !texts.is_empty() {
+            return ProviderText {
+                text: texts.join("\n"),
+                truncated,
+            };
+        }
+        let thoughts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| b["thinking"].as_str().or_else(|| b["text"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return ProviderText {
+            text: thoughts.join("\n"),
+            truncated,
+        };
     }
-    v["content"][0]["text"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    ProviderText {
+        text: v["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        truncated,
+    }
 }
 
-fn extract_gemini_text(v: &Value) -> String {
+fn extract_gemini_text(v: &Value) -> ProviderText {
+    let finish = v["candidates"][0]["finishReason"].as_str().unwrap_or("");
+    let truncated = finish == "MAX_TOKENS";
     if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
-        let texts: Vec<&str> = parts
+        let visible: Vec<&str> = parts
             .iter()
             .filter(|p| !p["thought"].as_bool().unwrap_or(false))
             .filter_map(|p| p["text"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        if !texts.is_empty() {
-            return texts.join("\n").trim().to_string();
+        if !visible.is_empty() {
+            return ProviderText {
+                text: visible.join("\n"),
+                truncated,
+            };
+        }
+        let thoughts: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !thoughts.is_empty() {
+            return ProviderText {
+                text: thoughts.join("\n"),
+                truncated,
+            };
         }
     }
-    v["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    ProviderText {
+        text: v["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        truncated,
+    }
+}
+
+fn extract_ollama_text(v: &Value) -> ProviderText {
+    let msg = &v["message"];
+    let reason = v["done_reason"].as_str().unwrap_or("");
+    ProviderText {
+        text: visible_or_alt(msg["content"].as_str().unwrap_or("").trim().to_string(), msg),
+        truncated: reason == "length",
+    }
+}
+
+fn continuation_user_prompt(original: &str, partial: &str) -> String {
+    let tail: String = partial.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
+    format!(
+        "{original}\n\n【続き】直前の応答はトークン上限で途中までです。次の断片の直後から続きだけを出力してください。断片のやり直しや前置きは書かないでください。\n{tail}"
+    )
+}
+
+fn stitch_llm_text(partial: &str, more: &str) -> String {
+    let more = more.trim_start();
+    if more.is_empty() {
+        return partial.to_string();
+    }
+    let partial_chars: Vec<char> = partial.chars().collect();
+    let more_chars: Vec<char> = more.chars().collect();
+    let max = partial_chars.len().min(more_chars.len()).min(400);
+    let mut overlap = 0usize;
+    for len in (1..=max).rev() {
+        if partial_chars[partial_chars.len() - len..] == more_chars[..len] {
+            overlap = len;
+            break;
+        }
+    }
+    let mut out = partial.to_string();
+    out.extend(more_chars[overlap..].iter().copied());
+    out
 }
 
 fn extract_json_object(raw: &str) -> Option<Value> {
@@ -322,7 +438,7 @@ async fn call_openai_compatible_endpoint(
     user_prompt: &str,
     key_override: Option<&str>,
     max_tokens: Option<u32>,
-) -> Result<String, String> {
+) -> Result<ProviderText, String> {
     let base = base_raw.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("OpenAI 互換 API のベースURLを設定してください（例: https://openrouter.ai/api/v1 または http://localhost:1234/v1）。".to_string());
@@ -398,6 +514,49 @@ async fn call_openai_compatible_endpoint(
     Ok(extract_openai_message_text(&v))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_llm_text<'a>(
+    got: ProviderText,
+    settings: &'a AppSettings,
+    system_prompt: &'a str,
+    user_prompt: &'a str,
+    endpoints: &'a LlmEndpoints,
+    key_override: Option<&'a str>,
+    max_tokens: Option<u32>,
+    depth: u8,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    Box::pin(async move {
+        if got.truncated && depth < 1 {
+            if got.text.trim().is_empty() {
+                let boosted = Some(max_tokens.unwrap_or(0).max(16384));
+                return call_llm_with_config(
+                    settings,
+                    system_prompt,
+                    user_prompt,
+                    endpoints,
+                    key_override,
+                    boosted,
+                    depth + 1,
+                )
+                .await;
+            }
+            let follow = continuation_user_prompt(user_prompt, &got.text);
+            let more = call_llm_with_config(
+                settings,
+                system_prompt,
+                &follow,
+                endpoints,
+                key_override,
+                max_tokens,
+                depth + 1,
+            )
+            .await?;
+            return Ok(stitch_llm_text(&got.text, &more));
+        }
+        Ok(got.text)
+    })
+}
+
 pub async fn call_llm(
     settings: &AppSettings,
     system_prompt: &str,
@@ -410,6 +569,7 @@ pub async fn call_llm(
         &LlmEndpoints::default(),
         None,
         None,
+        0,
     )
     .await
 }
@@ -430,21 +590,38 @@ async fn call_llm_with_config(
     endpoints: &LlmEndpoints,
     key_override: Option<&str>,
     max_tokens: Option<u32>,
+    depth: u8,
 ) -> Result<String, String> {
     let provider = normalized_llm_provider(settings);
     if provider.is_empty() || provider == "none" {
         return Err("LLMが未設定です。設定＞AI・LLMでプロバイダーとAPIキー（またはローカルOllama）を設定してください。".to_string());
     }
 
-    let effective_system = if settings.llm_custom_prompt.trim().is_empty() {
-        system_prompt.to_string()
-    } else {
+    let effective_system = if depth == 0 && !settings.llm_custom_prompt.trim().is_empty() {
         format!(
             "{system_prompt}\n\n【ユーザーの独自ルール・カスタム指示（必ず従うこと）】\n{}",
             settings.llm_custom_prompt.trim()
         )
+    } else {
+        system_prompt.to_string()
     };
     let system_prompt = effective_system.as_str();
+
+    macro_rules! done {
+        ($got:expr) => {
+            finish_llm_text(
+                $got,
+                settings,
+                system_prompt,
+                user_prompt,
+                endpoints,
+                key_override,
+                max_tokens,
+                depth,
+            )
+            .await
+        };
+    }
 
     let client = build_llm_http_client(endpoints.timeout_ms)?;
     match provider.as_str() {
@@ -498,11 +675,11 @@ async fn call_llm_with_config(
                 .json()
                 .await
                 .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
-            Ok(extract_openai_message_text(&v))
+            done!(extract_openai_message_text(&v))
         }
         "openai_compatible" => {
             let model = resolve_provider_model("openai_compatible", &settings.llm_model);
-            call_openai_compatible_endpoint(
+            let got = call_openai_compatible_endpoint(
                 &client,
                 &settings.llm_endpoint,
                 &model,
@@ -511,7 +688,8 @@ async fn call_llm_with_config(
                 key_override,
                 max_tokens,
             )
-            .await
+            .await?;
+            done!(got)
         }
         "anthropic" => {
             let key = match key_override {
@@ -530,7 +708,7 @@ async fn call_llm_with_config(
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
                     "model": model,
-                    "max_tokens": max_tokens.unwrap_or(2048),
+                    "max_tokens": max_tokens.unwrap_or(8192),
                     "system": system_prompt,
                     "messages": [{ "role": "user", "content": user_prompt }]
                 }))
@@ -546,7 +724,7 @@ async fn call_llm_with_config(
                 .json()
                 .await
                 .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
-            Ok(extract_anthropic_text(&v))
+            done!(extract_anthropic_text(&v))
         }
         "gemini" => {
             let key = match key_override {
@@ -565,7 +743,7 @@ async fn call_llm_with_config(
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
                     "contents": [{ "parts": [{ "text": user_prompt }] }],
                     "generationConfig": {
-                        "maxOutputTokens": max_tokens.unwrap_or(2048)
+                        "maxOutputTokens": max_tokens.unwrap_or(8192)
                     }
                 }))
                 .send()
@@ -580,7 +758,7 @@ async fn call_llm_with_config(
                 .json()
                 .await
                 .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
-            Ok(extract_gemini_text(&v))
+            done!(extract_gemini_text(&v))
         }
         "ollama" => {
             let raw_ep = settings.llm_endpoint.trim().trim_end_matches('/');
@@ -591,7 +769,7 @@ async fn call_llm_with_config(
                 || raw_ep.contains("openai.com");
             let looks_openai_compat = is_remote_openai_compat || raw_ep.ends_with("/v1");
             if is_remote_openai_compat {
-                return call_openai_compatible_endpoint(
+                let got = call_openai_compatible_endpoint(
                     &client,
                     raw_ep,
                     &settings.llm_model,
@@ -600,7 +778,8 @@ async fn call_llm_with_config(
                     key_override,
                     max_tokens,
                 )
-                .await;
+                .await?;
+                return done!(got);
             }
             if looks_openai_compat {
                 let has_key = key_override
@@ -630,7 +809,7 @@ async fn call_llm_with_config(
                     )
                     .await
                     {
-                        return Ok(ans);
+                        return done!(ans);
                     }
                 }
             }
@@ -680,11 +859,7 @@ async fn call_llm_with_config(
                                 .map_err(|e| format!("Ollama 再試行通信エラー: {}", sanitize_error_message(&e.to_string())))?;
                             if retry.status().is_success() {
                                 let v: Value = retry.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-                                return Ok(v["message"]["content"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string());
+                                return done!(extract_ollama_text(&v));
                             }
                         }
                     }
@@ -701,7 +876,7 @@ async fn call_llm_with_config(
                 )
                 .await
                 {
-                    return Ok(ans);
+                    return done!(ans);
                 }
             }
 
@@ -711,11 +886,7 @@ async fn call_llm_with_config(
                 return Err(format!("Ollama エラー ({s}): {b}"));
             }
             let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
-            Ok(v["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string())
+            done!(extract_ollama_text(&v))
         }
         other => Err(format!("未対応のLLMプロバイダーです: {other}")),
     }
@@ -768,7 +939,7 @@ async fn summarize_note_with_config(
         "あなたは正確な議事録・ノート要約アシスタントです。与えられた文字起こしとメモのみを根拠にし、会話にない事実を推測で補わないでください。{tpl_instruction} 必ずJSONのみで返答し、summaryフィールドは見出し(## )や箇条書き(- )、太字(**強調**)を用いた読みやすいMarkdown記事形式で記述してください: {{\"summary\": \"## 概要\\n...\\n\\n## 要点\\n- ...\", \"decisions\": [\"...\"], \"action_items\": [{{\"text\": \"...\", \"assignee\": \"...\"}}]}}"
     );
     let user = note_context_text(note);
-    let raw = call_llm_with_config(settings, &sys, &user, endpoints, key_override, None).await?;
+    let raw = call_llm_with_config(settings, &sys, &user, endpoints, key_override, None, 0).await?;
     if raw.trim().is_empty() {
         return Err("LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。".to_string());
     }
@@ -1595,7 +1766,7 @@ async fn chat_with_notes_and_actions_with_config(
         "質問・指示: {question}\n\n利用可能なカテゴリ:\n{folder_list}\n\n引用候補番号:\n{citation_list}\n\n全ノート一覧（省略禁止。一括操作では全件を確認）:\n{all_notes_index}\n\n参照ノート（本文・要約）:\n{context}"
     );
     let raw_answer =
-        call_llm_with_config(settings, sys, &user, endpoints, key_override, Some(8192)).await?;
+        call_llm_with_config(settings, sys, &user, endpoints, key_override, Some(8192), 0).await?;
     if raw_answer.trim().is_empty() {
         return Err(
             "LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。"
@@ -1773,6 +1944,48 @@ mod tests {
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
                     reqs_clone.lock().unwrap().push(raw_req);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        429 => "Too Many Requests",
+                        _ => "Internal Server Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self {
+                addr,
+                requests,
+                handle,
+            }
+        }
+
+        async fn spawn_sequence(status: u16, bodies: Vec<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let reqs_clone = Arc::clone(&requests);
+            let bodies = Arc::new(Mutex::new(bodies));
+            let handle = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 16384];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    reqs_clone.lock().unwrap().push(raw_req);
+                    let body = {
+                        let mut guard = bodies.lock().unwrap();
+                        if guard.len() > 1 {
+                            guard.remove(0)
+                        } else {
+                            guard.first().cloned().unwrap_or_default()
+                        }
+                    };
                     let reason = match status {
                         200 => "OK",
                         401 => "Unauthorized",
@@ -2268,6 +2481,120 @@ mod tests {
 
         assert!(ans.answer.contains("ローカル検索"));
         assert_eq!(ans.citations.len(), 1);
+    }
+
+    #[test]
+    fn stitch_drops_repeated_tail() {
+        let partial = "前半です。続きはこちら";
+        let more = "続きはこちら。最後まで書きました。";
+        assert_eq!(
+            stitch_llm_text(partial, more),
+            "前半です。続きはこちら。最後まで書きました。"
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_reads_reasoning_content_when_visible_content_is_empty() {
+        let payload = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "",
+                    "reasoning_content": "{\"summary\":\"## 概要\\n思考欄に本文\",\"decisions\":[],\"action_items\":[]}"
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn(200, payload).await;
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let (summary, _, _) = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect("reasoning_content should be used when content is empty");
+        mock.stop();
+        assert!(summary.contains("思考欄に本文"));
+    }
+
+    #[tokio::test]
+    async fn summarize_reads_reasoning_details_when_visible_content_is_empty() {
+        let payload = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "",
+                    "reasoning_details": [{
+                        "type": "reasoning.text",
+                        "text": "{\"summary\":\"## 概要\\n詳細欄の本文\",\"decisions\":[],\"action_items\":[]}"
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn(200, payload).await;
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let (summary, _, _) = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect("reasoning_details should be used when content is empty");
+        mock.stop();
+        assert!(summary.contains("詳細欄の本文"));
+    }
+
+    #[tokio::test]
+    async fn summarize_retries_once_when_truncated_response_is_empty() {
+        let empty = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "content": "" }
+            }]
+        })
+        .to_string();
+        let filled = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "{\"summary\":\"## 概要\\n取り直しの本文\",\"decisions\":[],\"action_items\":[]}"
+                }
+            }]
+        })
+        .to_string();
+        let mock = MockLlmServer::spawn_sequence(200, vec![empty, filled]).await;
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let (summary, _, _) = summarize_note_with_config(
+            &settings,
+            &sample_note(),
+            None,
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+        )
+        .await
+        .expect("an empty truncated reply should be retried once");
+        let request_count = mock.requests.lock().unwrap().len();
+        mock.stop();
+        assert_eq!(request_count, 2);
+        assert!(summary.contains("取り直しの本文"));
     }
 }
 
