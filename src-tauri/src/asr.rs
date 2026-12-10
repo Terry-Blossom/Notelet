@@ -3944,6 +3944,22 @@ mod tests {
         assert_eq!(normalize_soniox_rt_model("stt-async-v6"), "stt-rt-v6");
         assert_eq!(normalize_soniox_rt_model("stt-rt-v6"), "stt-rt-v6");
     }
+
+    #[test]
+    fn soniox_transient_disconnect_matches_expected_errors() {
+        assert!(is_soniox_transient_disconnect(
+            "Soniox WebSocket 受信エラー: IO error: peer closed connection without sending TLS close_notify"
+        ));
+        assert!(is_soniox_transient_disconnect("UnexpectedEof"));
+        assert!(is_soniox_transient_disconnect("unexpected eof while reading"));
+        assert!(is_soniox_transient_disconnect("Connection reset by peer"));
+        assert!(is_soniox_transient_disconnect("Broken pipe"));
+        assert!(is_soniox_transient_disconnect("CLOSE_NOTIFY missing"));
+        assert!(!is_soniox_transient_disconnect(
+            "Soniox WebSocket エラー (401): Unauthorized"
+        ));
+        assert!(!is_soniox_transient_disconnect("Soniox APIキーが未設定です。"));
+    }
 }
 
 /// Soniox のファイル文字起こしは Async API (`/v1/transcriptions`) を使用するため、
@@ -3995,6 +4011,16 @@ pub fn normalize_soniox_rt_model(raw: &str) -> String {
         return format!("stt-rt-{rest}");
     }
     trimmed.to_string()
+}
+
+/// Soniox WebSocket の一時的な切断エラー（TLS `close_notify` 欠落、`UnexpectedEof`、接続リセット等）を判定する。
+pub fn is_soniox_transient_disconnect(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("close_notify")
+        || lower.contains("unexpectedeof")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
 }
 
 /// Soniox Real-time WebSocket API (`wss://stt-rt.soniox.com/transcribe-websocket`) を使って
@@ -4076,7 +4102,18 @@ pub async fn transcribe_soniox_realtime_wav(
 
     let read_res = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while let Some(msg_res) = ws.next().await {
-            let msg = msg_res.map_err(|e| format!("Soniox WebSocket 受信エラー: {e}"))?;
+            let msg = match msg_res {
+                Ok(m) => m,
+                Err(e) => {
+                    let err_str = e.to_string();
+                    if is_soniox_transient_disconnect(&err_str)
+                        && (!final_tokens.is_empty() || !provisional_tokens.is_empty())
+                    {
+                        break;
+                    }
+                    return Err(format!("Soniox WebSocket 受信エラー: {err_str}"));
+                }
+            };
             match msg {
                 Message::Text(txt) => {
                     let v: serde_json::Value = match serde_json::from_str(&txt) {
@@ -4204,10 +4241,47 @@ pub struct SonioxRealtimeSessionResult {
     pub error: Option<String>,
 }
 
+async fn connect_soniox_ws_with_config(
+    api_key: &str,
+    config_json: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderValue, AUTHORIZATION},
+        Message,
+    };
+
+    let mut req = "wss://stt-rt.soniox.com/transcribe-websocket"
+        .into_client_request()
+        .map_err(|e| format!("Soniox WebSocket リクエスト構築失敗: {e}"))?;
+    let auth_val = HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .map_err(|_| "Soniox Authorization ヘッダ不正".to_string())?;
+    req.headers_mut().insert(AUTHORIZATION, auth_val);
+
+    let (mut ws, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "Soniox WebSocket 接続がタイムアウトしました。".to_string())?
+    .map_err(|e| format!("Soniox WebSocket 接続エラー: {e}"))?;
+
+    ws.send(Message::Text(config_json.to_string()))
+        .await
+        .map_err(|e| format!("Soniox WebSocket 設定送信エラー: {e}"))?;
+
+    Ok(ws)
+}
+
 /// 1 録音 1 セッションの Soniox Real-time WebSocket (`wss://stt-rt.soniox.com/transcribe-websocket`)。
 /// - メモリ上の `pcm_s16le` (16kHz/mono) をディスク経由せず直接送信
 /// - 軽量 VAD（無音ゲート）＋ 15秒ごとの keepalive で通信量・電池・課金を削減
 /// - `is_final: true` トークンを話者分離付きで確定セグメント化し、正常完了時は停止後の Async 再文字起こしを不要にする
+/// - 録音中の一時切断（`close_notify` 欠落・`UnexpectedEof` 等）は最大 3 回まで自動再接続する
 pub async fn run_soniox_realtime_session<F>(
     mut rx: tokio::sync::mpsc::Receiver<SonioxStreamMsg>,
     settings: AppSettings,
@@ -4218,11 +4292,7 @@ where
     F: FnMut(TranscriptSegment) + Send + 'static,
 {
     use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{
-        client::IntoClientRequest,
-        http::header::{HeaderValue, AUTHORIZATION},
-        Message,
-    };
+    use tokio_tungstenite::tungstenite::Message;
 
     let rt_model = normalize_soniox_rt_model(&resolve_asr_model_for_provider(&settings, &AsrProviderKind::CloudSoniox));
     let model_label = format!("Soniox Realtime ({rt_model})");
@@ -4238,54 +4308,6 @@ where
             };
         }
     };
-
-    let mut req = match "wss://stt-rt.soniox.com/transcribe-websocket".into_client_request() {
-        Ok(r) => r,
-        Err(e) => {
-            return SonioxRealtimeSessionResult {
-                segments: Vec::new(),
-                completed_cleanly: false,
-                model_label,
-                error: Some(format!("Soniox WebSocket リクエスト構築失敗: {e}")),
-            };
-        }
-    };
-    let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {api_key}")) else {
-        return SonioxRealtimeSessionResult {
-            segments: Vec::new(),
-            completed_cleanly: false,
-            model_label,
-            error: Some("Soniox Authorization ヘッダ不正".to_string()),
-        };
-    };
-    req.headers_mut().insert(AUTHORIZATION, auth_val);
-
-    let ws_conn = match tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        tokio_tungstenite::connect_async(req),
-    )
-    .await
-    {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(e)) => {
-            return SonioxRealtimeSessionResult {
-                segments: Vec::new(),
-                completed_cleanly: false,
-                model_label,
-                error: Some(format!("Soniox WebSocket 接続エラー: {e}")),
-            };
-        }
-        Err(_) => {
-            return SonioxRealtimeSessionResult {
-                segments: Vec::new(),
-                completed_cleanly: false,
-                model_label,
-                error: Some("Soniox WebSocket 接続がタイムアウトしました。".to_string()),
-            };
-        }
-    };
-
-    let (mut ws_sink, mut ws_stream) = ws_conn.split();
 
     let mut config = serde_json::json!({
         "model": rt_model,
@@ -4308,69 +4330,20 @@ where
     if !terms.is_empty() {
         config["context"] = serde_json::json!({ "terms": terms });
     }
+    let config_json = config.to_string();
 
-    if let Err(e) = ws_sink.send(Message::Text(config.to_string())).await {
-        return SonioxRealtimeSessionResult {
-            segments: Vec::new(),
-            completed_cleanly: false,
-            model_label,
-            error: Some(format!("Soniox WebSocket 設定送信エラー: {e}")),
-        };
-    }
-
-    // 送信タスク: メモリ PCM を軽量 VAD フィルタ＋15秒 Keepalive 付きで送信
-    let send_task = tokio::spawn(async move {
-        let mut hangover_chunks: u8 = 0;
-        let mut last_sent = std::time::Instant::now();
-        let mut keepalive_interval = tokio::time::interval(std::time::Duration::from_secs(15));
-        keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                msg_opt = rx.recv() => {
-                    match msg_opt {
-                        Some(SonioxStreamMsg::Pcm { bytes, rms }) => {
-                            let is_speech = rms >= crate::audio::SILENCE_RMS_THRESHOLD;
-                            if is_speech {
-                                hangover_chunks = 4; // 約 1 秒の余韻を送信して語尾切れを防ぐ
-                            }
-                            if is_speech || hangover_chunks > 0 {
-                                if !is_speech {
-                                    hangover_chunks = hangover_chunks.saturating_sub(1);
-                                }
-                                if !bytes.is_empty() {
-                                    if let Err(e) = ws_sink.send(Message::Binary(bytes)).await {
-                                        return Err(format!("Soniox WebSocket 音声送信エラー: {e}"));
-                                    }
-                                    last_sent = std::time::Instant::now();
-                                }
-                            } else if last_sent.elapsed() >= std::time::Duration::from_secs(15) {
-                                if let Err(e) = ws_sink.send(Message::Text("{\"type\":\"keepalive\"}".to_string())).await {
-                                    return Err(format!("Soniox WebSocket keepalive 送信エラー: {e}"));
-                                }
-                                last_sent = std::time::Instant::now();
-                            }
-                        }
-                        Some(SonioxStreamMsg::Stop) | None => {
-                            let _ = ws_sink.send(Message::Text(String::new())).await;
-                            let _ = ws_sink.flush().await;
-                            return Ok(());
-                        }
-                    }
-                }
-                _ = keepalive_interval.tick() => {
-                    if last_sent.elapsed() >= std::time::Duration::from_secs(15) {
-                        if let Err(e) = ws_sink.send(Message::Text("{\"type\":\"keepalive\"}".to_string())).await {
-                            return Err(format!("Soniox WebSocket keepalive 送信エラー: {e}"));
-                        }
-                        last_sent = std::time::Instant::now();
-                    }
-                }
-            }
+    let mut ws_conn = match connect_soniox_ws_with_config(&api_key, &config_json).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            return SonioxRealtimeSessionResult {
+                segments: Vec::new(),
+                completed_cleanly: false,
+                model_label,
+                error: Some(e),
+            };
         }
-    });
+    };
 
-    // 受信ループ: final トークンを話者単位で確定セグメント化しつつ即時配信
     let mut all_segments: Vec<TranscriptSegment> = Vec::new();
     let mut cur_speaker = String::new();
     let mut cur_text = String::new();
@@ -4379,6 +4352,14 @@ where
     let mut has_cur = false;
     let mut finished = false;
     let mut recv_err: Option<String> = None;
+    let mut stop_requested = false;
+    let mut reconnect_attempts: u32 = 0;
+    const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+
+    let mut hangover_chunks: u8 = 0;
+    let mut last_sent = std::time::Instant::now();
+    let mut keepalive_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+    keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let flush_current = |has_cur: &mut bool,
                          cur_speaker: &mut String,
@@ -4406,56 +4387,174 @@ where
         *has_cur = false;
     };
 
-    while let Some(msg_res) = ws_stream.next().await {
-        match msg_res {
-            Ok(Message::Text(txt)) => {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                    continue;
-                };
-                if let Some(err_code) = v.get("error_code").and_then(|c| c.as_u64()) {
-                    let err_msg = v
-                        .get("error_message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("Unknown error");
-                    recv_err = Some(format!("Soniox WebSocket エラー ({err_code}): {err_msg}"));
-                    break;
-                }
-                if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
-                    let mut saw_final_in_msg = false;
-                    for tok in tokens {
-                        if tok.get("is_final").and_then(|f| f.as_bool()) != Some(true) {
-                            continue;
-                        }
-                        let tok_text = tok.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                        if tok_text == "<end>" {
-                            flush_current(
-                                &mut has_cur,
-                                &mut cur_speaker,
-                                &mut cur_text,
-                                cur_start_ms,
-                                cur_end_ms,
-                                &mut all_segments,
-                                &mut on_segment,
-                            );
-                            continue;
-                        }
-                        if tok_text.is_empty() {
-                            continue;
-                        }
-                        saw_final_in_msg = true;
-                        let spk = tok
-                            .get("speaker")
-                            .and_then(|s| {
-                                s.as_str()
-                                    .map(|x| x.to_string())
-                                    .or_else(|| s.as_u64().map(|n| n.to_string()))
-                            })
-                            .map(|s| format!("Speaker {s}"))
-                            .unwrap_or_default();
-                        let start_ms = tok.get("start_ms").and_then(|v| v.as_u64()).unwrap_or(cur_end_ms);
-                        let end_ms = tok.get("end_ms").and_then(|v| v.as_u64()).unwrap_or(start_ms + 200);
+    'session: loop {
+        let (mut ws_sink, mut ws_stream) = ws_conn.split();
 
-                        if has_cur && (spk != cur_speaker || cur_text.chars().count() >= 120) {
+        let mut pending_err = loop {
+            tokio::select! {
+                msg_opt = rx.recv(), if !stop_requested => {
+                    match msg_opt {
+                        Some(SonioxStreamMsg::Pcm { bytes, rms }) => {
+                            let is_speech = rms >= crate::audio::SILENCE_RMS_THRESHOLD;
+                            if is_speech {
+                                hangover_chunks = 4; // 約 1 秒の余韻を送信して語尾切れを防ぐ
+                            }
+                            if is_speech || hangover_chunks > 0 {
+                                if !is_speech {
+                                    hangover_chunks = hangover_chunks.saturating_sub(1);
+                                }
+                                if !bytes.is_empty() {
+                                    match ws_sink.send(Message::Binary(bytes)).await {
+                                        Ok(()) => {
+                                            last_sent = std::time::Instant::now();
+                                            reconnect_attempts = 0;
+                                        }
+                                        Err(e) => {
+                                            let err_str = e.to_string();
+                                            if is_soniox_transient_disconnect(&err_str) {
+                                                break format!("Soniox WebSocket 音声送信エラー: {err_str}");
+                                            }
+                                            recv_err = Some(format!("Soniox WebSocket 音声送信エラー: {err_str}"));
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            } else if last_sent.elapsed() >= std::time::Duration::from_secs(15) {
+                                match ws_sink.send(Message::Text("{\"type\":\"keepalive\"}".to_string())).await {
+                                    Ok(()) => {
+                                        last_sent = std::time::Instant::now();
+                                    }
+                                    Err(e) => {
+                                        let err_str = e.to_string();
+                                        if is_soniox_transient_disconnect(&err_str) {
+                                            break format!("Soniox WebSocket keepalive 送信エラー: {err_str}");
+                                        }
+                                        recv_err = Some(format!("Soniox WebSocket keepalive 送信エラー: {err_str}"));
+                                        break 'session;
+                                    }
+                                }
+                            }
+                        }
+                        Some(SonioxStreamMsg::Stop) | None => {
+                            stop_requested = true;
+                            let _ = ws_sink.send(Message::Text(String::new())).await;
+                            let _ = ws_sink.flush().await;
+                        }
+                    }
+                }
+                _ = keepalive_interval.tick(), if !stop_requested => {
+                    if last_sent.elapsed() >= std::time::Duration::from_secs(15) {
+                        match ws_sink.send(Message::Text("{\"type\":\"keepalive\"}".to_string())).await {
+                            Ok(()) => {
+                                last_sent = std::time::Instant::now();
+                            }
+                            Err(e) => {
+                                let err_str = e.to_string();
+                                if is_soniox_transient_disconnect(&err_str) {
+                                    break format!("Soniox WebSocket keepalive 送信エラー: {err_str}");
+                                }
+                                recv_err = Some(format!("Soniox WebSocket keepalive 送信エラー: {err_str}"));
+                                break 'session;
+                            }
+                        }
+                    }
+                }
+                ws_msg = ws_stream.next() => {
+                    match ws_msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            reconnect_attempts = 0;
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                                continue;
+                            };
+                            if let Some(err_code) = v.get("error_code").and_then(|c| c.as_u64()) {
+                                let err_msg = v
+                                    .get("error_message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("Unknown error");
+                                recv_err = Some(format!("Soniox WebSocket エラー ({err_code}): {err_msg}"));
+                                break 'session;
+                            }
+                            if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
+                                let mut saw_final_in_msg = false;
+                                for tok in tokens {
+                                    if tok.get("is_final").and_then(|f| f.as_bool()) != Some(true) {
+                                        continue;
+                                    }
+                                    let tok_text = tok.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                                    if tok_text == "<end>" {
+                                        flush_current(
+                                            &mut has_cur,
+                                            &mut cur_speaker,
+                                            &mut cur_text,
+                                            cur_start_ms,
+                                            cur_end_ms,
+                                            &mut all_segments,
+                                            &mut on_segment,
+                                        );
+                                        continue;
+                                    }
+                                    if tok_text.is_empty() {
+                                        continue;
+                                    }
+                                    saw_final_in_msg = true;
+                                    let spk = tok
+                                        .get("speaker")
+                                        .and_then(|s| {
+                                            s.as_str()
+                                                .map(|x| x.to_string())
+                                                .or_else(|| s.as_u64().map(|n| n.to_string()))
+                                        })
+                                        .map(|s| format!("Speaker {s}"))
+                                        .unwrap_or_default();
+                                    let start_ms = tok.get("start_ms").and_then(|v| v.as_u64()).unwrap_or(cur_end_ms);
+                                    let end_ms = tok.get("end_ms").and_then(|v| v.as_u64()).unwrap_or(start_ms + 200);
+
+                                    if has_cur && (spk != cur_speaker || cur_text.chars().count() >= 120) {
+                                        flush_current(
+                                            &mut has_cur,
+                                            &mut cur_speaker,
+                                            &mut cur_text,
+                                            cur_start_ms,
+                                            cur_end_ms,
+                                            &mut all_segments,
+                                            &mut on_segment,
+                                        );
+                                    }
+                                    if !has_cur {
+                                        cur_speaker = spk;
+                                        cur_start_ms = start_ms;
+                                        cur_end_ms = end_ms;
+                                        has_cur = true;
+                                    } else {
+                                        cur_end_ms = cur_end_ms.max(end_ms);
+                                    }
+                                    cur_text.push_str(tok_text);
+                                }
+                                if saw_final_in_msg
+                                    && (cur_text.ends_with('。')
+                                        || cur_text.ends_with('.')
+                                        || cur_text.ends_with('？')
+                                        || cur_text.ends_with('?')
+                                        || cur_text.ends_with('！')
+                                        || cur_text.ends_with('!'))
+                                {
+                                    flush_current(
+                                        &mut has_cur,
+                                        &mut cur_speaker,
+                                        &mut cur_text,
+                                        cur_start_ms,
+                                        cur_end_ms,
+                                        &mut all_segments,
+                                        &mut on_segment,
+                                    );
+                                }
+                            }
+                            if v.get("finished").and_then(|f| f.as_bool()) == Some(true) {
+                                finished = true;
+                                break 'session;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => {
                             flush_current(
                                 &mut has_cur,
                                 &mut cur_speaker,
@@ -4465,47 +4564,96 @@ where
                                 &mut all_segments,
                                 &mut on_segment,
                             );
+                            if stop_requested {
+                                if !all_segments.is_empty() || finished {
+                                    finished = true;
+                                    recv_err = None;
+                                }
+                                break 'session;
+                            }
+                            break "Soniox WebSocket が予期せず切断されました。".to_string();
                         }
-                        if !has_cur {
-                            cur_speaker = spk;
-                            cur_start_ms = start_ms;
-                            cur_end_ms = end_ms;
-                            has_cur = true;
-                        } else {
-                            cur_end_ms = cur_end_ms.max(end_ms);
+                        Some(Err(e)) => {
+                            let err_str = e.to_string();
+                            flush_current(
+                                &mut has_cur,
+                                &mut cur_speaker,
+                                &mut cur_text,
+                                cur_start_ms,
+                                cur_end_ms,
+                                &mut all_segments,
+                                &mut on_segment,
+                            );
+                            if is_soniox_transient_disconnect(&err_str) {
+                                if stop_requested {
+                                    if !all_segments.is_empty() || finished {
+                                        finished = true;
+                                        recv_err = None;
+                                    } else {
+                                        recv_err = Some(format!("Soniox WebSocket 受信エラー: {err_str}"));
+                                    }
+                                    break 'session;
+                                }
+                                break format!("Soniox WebSocket 受信エラー: {err_str}");
+                            }
+                            recv_err = Some(format!("Soniox WebSocket 受信エラー: {err_str}"));
+                            break 'session;
                         }
-                        cur_text.push_str(tok_text);
-                    }
-                    if saw_final_in_msg
-                        && (cur_text.ends_with('。')
-                            || cur_text.ends_with('.')
-                            || cur_text.ends_with('？')
-                            || cur_text.ends_with('?')
-                            || cur_text.ends_with('！')
-                            || cur_text.ends_with('!'))
-                    {
-                        flush_current(
-                            &mut has_cur,
-                            &mut cur_speaker,
-                            &mut cur_text,
-                            cur_start_ms,
-                            cur_end_ms,
-                            &mut all_segments,
-                            &mut on_segment,
-                        );
+                        Some(Ok(_)) => {}
                     }
                 }
-                if v.get("finished").and_then(|f| f.as_bool()) == Some(true) {
-                    finished = true;
-                    break;
+            }
+        };
+
+        flush_current(
+            &mut has_cur,
+            &mut cur_speaker,
+            &mut cur_text,
+            cur_start_ms,
+            cur_end_ms,
+            &mut all_segments,
+            &mut on_segment,
+        );
+
+        loop {
+            if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
+                recv_err = Some(pending_err);
+                break 'session;
+            }
+            let backoff_ms = 500u64 << reconnect_attempts;
+            reconnect_attempts += 1;
+            let sleep = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms));
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    msg_opt = rx.recv() => {
+                        match msg_opt {
+                            Some(SonioxStreamMsg::Stop) | None => {
+                                if !all_segments.is_empty() || finished {
+                                    finished = true;
+                                    recv_err = None;
+                                } else {
+                                    recv_err = Some(pending_err);
+                                }
+                                break 'session;
+                            }
+                            Some(SonioxStreamMsg::Pcm { .. }) => {}
+                        }
+                    }
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Err(e) => {
-                recv_err = Some(format!("Soniox WebSocket 受信エラー: {e}"));
-                break;
+            match connect_soniox_ws_with_config(&api_key, &config_json).await {
+                Ok(new_ws) => {
+                    ws_conn = new_ws;
+                    last_sent = std::time::Instant::now();
+                    hangover_chunks = 0;
+                    continue 'session;
+                }
+                Err(e) => {
+                    pending_err = e;
+                }
             }
-            _ => {}
         }
     }
 
@@ -4519,19 +4667,8 @@ where
         &mut on_segment,
     );
 
-    let send_ok = match send_task.await {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => {
-            if recv_err.is_none() {
-                recv_err = Some(e);
-            }
-            false
-        }
-        Err(_) => false,
-    };
-
     SonioxRealtimeSessionResult {
-        completed_cleanly: finished && send_ok && recv_err.is_none(),
+        completed_cleanly: finished && recv_err.is_none(),
         segments: all_segments,
         model_label,
         error: recv_err,

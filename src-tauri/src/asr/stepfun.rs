@@ -140,6 +140,7 @@ pub fn is_transient_stepfun_message(msg: &str) -> bool {
         || lower.contains("切断")
         || lower.contains("[connect")
         || lower.contains("[timeout")
+        || super::is_soniox_transient_disconnect(msg)
 }
 
 pub fn should_retry_stepfun(err_msg: &str, status: Option<StatusCode>, attempt: u32) -> bool {
@@ -1096,5 +1097,19 @@ mod tests {
             classify_live_transcribe_error("StepFun ASR 通信エラー [connect]: error sending request");
         assert!(transient);
         assert!(!permanent);
+    }
+
+    #[test]
+    fn soniox_tls_close_notify_and_unexpected_eof_are_transient() {
+        for err in [
+            "Soniox WebSocket 受信エラー: IO error: peer closed connection without sending TLS close_notify",
+            "Soniox WebSocket 受信エラー: UnexpectedEof",
+            "Soniox WebSocket 受信エラー: connection reset by peer",
+            "Soniox WebSocket 送信エラー: broken pipe",
+        ] {
+            let (transient, permanent) = classify_live_transcribe_error(err);
+            assert!(transient, "expected transient for: {err}");
+            assert!(!permanent, "expected non-permanent for: {err}");
+        }
     }
 }
