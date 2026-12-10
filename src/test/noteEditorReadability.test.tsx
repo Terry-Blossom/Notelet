@@ -161,7 +161,7 @@ describe('#108: NoteEditor readability, progressive disclosure & zero layout shi
     expect(screen.queryByRole('button', { name: 'Pin note' })).not.toBeInTheDocument();
   });
 
-  it('consolidates transcript exports into a dropdown and allows collapsing/dismissing dictionary suggestions', () => {
+  it('consolidates transcript exports into a dropdown and does not render dictionary suggestions', () => {
     renderEditor({}, 'ja');
 
     // Individual export format buttons are hidden until dropdown is opened
@@ -173,15 +173,9 @@ describe('#108: NoteEditor readability, progressive disclosure & zero layout shi
     expect(screen.getByRole('menuitem', { name: /\.txt/ })).toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: /\.md/ })).toBeInTheDocument();
 
-    // Dictionary candidates start collapsed and can be expanded or dismissed
-    const dictToggle = screen.getByRole('button', { name: /辞書候補 \(/ });
-    expect(dictToggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByText('+ NoteletArchitecture')).not.toBeInTheDocument();
-    fireEvent.click(dictToggle);
-    expect(screen.getByText('+ NoteletArchitecture')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '辞書候補を閉じる' }));
-    expect(screen.queryByRole('button', { name: /辞書候補 \(/ })).not.toBeInTheDocument();
+    // Dictionary candidates UI has been removed
+    expect(screen.queryByRole('button', { name: /辞書候補/ })).not.toBeInTheDocument();
+    expect(document.querySelector('.note-dict-candidates-panel')).toBeNull();
   });
 
   it('renders toast notification as a fixed floating overlay when sharing/copying', async () => {

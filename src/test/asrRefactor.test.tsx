@@ -74,12 +74,6 @@ describe('ASR refactor', () => {
         ]}
         isRecording={true}
         isCompleted={false}
-        editingSegId={null}
-        editingSegText=""
-        onStartEdit={vi.fn()}
-        onChangeEditText={vi.fn()}
-        onCommitEdit={vi.fn()}
-        onCancelEdit={vi.fn()}
         onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
         onNotify={vi.fn()}
         highlightSearchText={(t) => t}

@@ -2152,7 +2152,12 @@ export const MainApp: React.FC = () => {
             onSummarize={async (noteId, templateId) => {
               setSummaryErrorByNote((prev) => ({ ...prev, [noteId]: null }));
               try {
-                const updated = await apiSummarizeNote(noteId, templateId);
+                const { active, noteId: recNoteId, segments } = liveChatContextRef.current;
+                const activeLiveSegments =
+                  active && (!recNoteId || recNoteId === noteId) && segments.length > 0
+                    ? segments
+                    : undefined;
+                const updated = await apiSummarizeNote(noteId, templateId, activeLiveSegments);
                 if (updated && updated.id) {
                   setSnapshot((prev) => ({
                     ...prev,

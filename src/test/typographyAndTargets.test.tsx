@@ -135,22 +135,15 @@ describe('#109: Type scale, spacing, control target sizes & inline style migrati
         segments={[{ id: 's1', start_ms: 0, end_ms: 3000, text: 'テスト発話です', speaker: '' }]}
         isRecording={false}
         isCompleted
-        editingSegId={null}
-        editingSegText=""
-        onStartEdit={vi.fn()}
-        onChangeEditText={vi.fn()}
-        onCommitEdit={vi.fn()}
-        onCancelEdit={vi.fn()}
         onAddDictionaryTerm={vi.fn()}
         onNotify={vi.fn()}
         highlightSearchText={(text) => text}
       />
     );
-    const editBtn = txContainer.querySelector('button[title="この発言を編集"]') as HTMLButtonElement;
+    const editBtn = txContainer.querySelector('button[title="この発言を編集"]');
     const dictBtn = txContainer.querySelector('button[title="選択テキストまたは単語を辞書に追加"]') as HTMLButtonElement;
-    expect(editBtn.className).toContain('btn-icon');
+    expect(editBtn).toBeNull();
     expect(dictBtn.className).toContain('btn-icon');
-    expect(editBtn.style.height).toBe('');
 
     const note: Note = {
       ...createEmptyNote('personal'),

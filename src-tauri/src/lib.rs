@@ -1892,11 +1892,33 @@ async fn transcribe_uploaded_url(
     transcribe_recording(app, state, path_str, note_id, Some(false), None, None).await
 }
 
+/// Merge live transcript segments into `target`, preserving order and
+/// skipping segments whose non-empty `id` is already present in `target`.
+fn merge_live_segments(
+    target: &mut Vec<models::TranscriptSegment>,
+    live: &[models::TranscriptSegment],
+) {
+    if live.is_empty() {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = target
+        .iter()
+        .filter(|s| !s.id.is_empty())
+        .map(|s| s.id.clone())
+        .collect();
+    for seg in live {
+        if seg.id.is_empty() || seen.insert(seg.id.clone()) {
+            target.push(seg.clone());
+        }
+    }
+}
+
 #[tauri::command]
 async fn summarize_note_cmd(
     state: State<'_, AppState>,
     note_id: String,
     template_id: Option<String>,
+    live_segments: Option<Vec<models::TranscriptSegment>>,
 ) -> Result<Note, String> {
     let (settings, mut note) = {
         let data = lock_data(state.inner());
@@ -1912,6 +1934,9 @@ async fn summarize_note_cmd(
         hydrate_cloud_only_if_needed(&state, &mut note)
             .await
             .map_err(|e| format!("クラウドからノート本文を読み込めませんでした: {e}"))?;
+    }
+    if let Some(ref segs) = live_segments {
+        merge_live_segments(&mut note.segments, segs);
     }
     let (summary, decisions, action_items) =
         llm::summarize_note(&settings, &note, template_id.as_deref()).await?;
@@ -2192,20 +2217,6 @@ async fn chat_notes_cmd(
         };
         (data.settings.clone(), filtered, data.folders.clone())
     };
-    if let (Some(ref target_id), Some(ref segs)) = (&live_note_id, &live_segments) {
-        if !segs.is_empty() {
-            for note in &mut notes {
-                if &note.id == target_id {
-                    let existing_len = note.segments.len();
-                    if segs.len() > existing_len {
-                        note.segments.extend_from_slice(&segs[existing_len..]);
-                    } else if note.segments.is_empty() {
-                        note.segments.extend_from_slice(segs);
-                    }
-                }
-            }
-        }
-    }
     if notes.len() == 1 {
         if notes[0].storage_mode == "cloud_only" {
             hydrate_cloud_only_if_needed(&state, &mut notes[0])
@@ -2215,6 +2226,13 @@ async fn chat_notes_cmd(
     } else if sync_configured(&settings) {
         let bulk = llm::is_bulk_instruction(&question);
         hydrate_cloud_notes_for_chat(&mut notes, &settings, if bulk { 80 } else { 5 }).await;
+    }
+    if let (Some(ref target_id), Some(ref segs)) = (&live_note_id, &live_segments) {
+        for note in &mut notes {
+            if &note.id == target_id {
+                merge_live_segments(&mut note.segments, segs);
+            }
+        }
     }
     let my_gen = state
         .chat_gen
@@ -3822,5 +3840,66 @@ mod tests {
         );
         assert_eq!(settings.sync_provider, "none");
         assert!(!settings.cloud_only_mode);
+    }
+
+    fn make_segment(id: &str, text: &str) -> models::TranscriptSegment {
+        models::TranscriptSegment {
+            id: id.to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            speaker: "S1".to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn merge_live_segments_appends_all_for_new_recording() {
+        let mut target = Vec::new();
+        let live = vec![make_segment("live-1", "one"), make_segment("live-2", "two")];
+        merge_live_segments(&mut target, &live);
+        assert_eq!(target, live);
+    }
+
+    #[test]
+    fn merge_live_segments_appends_shorter_live_to_existing_recording() {
+        let mut target = vec![
+            make_segment("seg-1", "first"),
+            make_segment("seg-2", "second"),
+            make_segment("seg-3", "third"),
+        ];
+        let live = vec![make_segment("live-4", "fourth")];
+        merge_live_segments(&mut target, &live);
+        assert_eq!(target.len(), 4);
+        assert_eq!(target[3].id, "live-4");
+    }
+
+    #[test]
+    fn merge_live_segments_deduplicates_non_empty_ids_and_keeps_empty_ids() {
+        let mut target = vec![
+            make_segment("seg-1", "existing-1"),
+            make_segment("seg-2", "existing-2"),
+        ];
+        let live = vec![
+            make_segment("seg-2", "duplicate-of-existing"),
+            make_segment("live-1", "new-1"),
+            make_segment("live-1", "duplicate-in-live"),
+            make_segment("", "empty-id-1"),
+            make_segment("", "empty-id-2"),
+        ];
+        merge_live_segments(&mut target, &live);
+        let ids_and_texts: Vec<(&str, &str)> = target
+            .iter()
+            .map(|s| (s.id.as_str(), s.text.as_str()))
+            .collect();
+        assert_eq!(
+            ids_and_texts,
+            vec![
+                ("seg-1", "existing-1"),
+                ("seg-2", "existing-2"),
+                ("live-1", "new-1"),
+                ("", "empty-id-1"),
+                ("", "empty-id-2"),
+            ]
+        );
     }
 }
