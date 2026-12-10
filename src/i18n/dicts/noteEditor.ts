@@ -135,8 +135,6 @@ export const dict: Record<string, string> = {
   '設定を開く': 'Open settings',
   '暫定ライブ文字起こし（録音停止後に確定・整形）':
     'Live interim transcript (finalized after you stop recording)',
-  '辞書候補:': 'Dictionary suggestions:',
-  '「{0}」を辞書に追加': 'Add "{0}" to the dictionary',
   '「{0}」を辞書に追加しました': 'Added "{0}" to the dictionary',
   'まだ文字起こしがありません': 'No transcript yet',
   '録音音声から文字起こしを実行': 'Transcribe the recording',
@@ -156,8 +154,6 @@ export const dict: Record<string, string> = {
   '参加者: {0}': 'Participants: {0}',
   'エクスポート': 'Export',
   '文字起こしをエクスポート': 'Export transcript',
-  '辞書候補 ({0})': 'Dictionary suggestions ({0})',
-  '辞書候補を閉じる': 'Dismiss dictionary suggestions',
   'SRT 字幕 (.srt)': 'SRT subtitles (.srt)',
   'WebVTT 字幕 (.vtt)': 'WebVTT subtitles (.vtt)',
   'テキスト (.txt)': 'Plain text (.txt)',

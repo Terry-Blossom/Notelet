@@ -224,8 +224,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [mergeTargetId, setMergeTargetId] = useState('');
   const [noteContextMenu, setNoteContextMenu] = useState<{ noteId: string; x: number; y: number } | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
-  const [dictSuggestionsOpen, setDictSuggestionsOpen] = useState(false);
-  const [dictSuggestionsDismissed, setDictSuggestionsDismissed] = useState(false);
 
   useEffect(() => {
     if (!noteContextMenu) return;
@@ -265,8 +263,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   useEffect(() => {
     setViewingFolderId(null);
     setExportMenuOpen(false);
-    setDictSuggestionsOpen(false);
-    setDictSuggestionsDismissed(false);
   }, [note.id, openNoteSeq]);
 
   // Tabs: 3 stages (文字起こし / 要約 / メモ)
@@ -291,12 +287,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [localElapsedMs, setLocalElapsedMs] = useState(0);
   const [localRms, setLocalRms] = useState(0);
   const [localFallbackSegments, setLocalFallbackSegments] = useState<TranscriptSegment[]>([]);
-  const [editingSegId, setEditingSegId] = useState<string | null>(null);
-  const [editingSegText, setEditingSegText] = useState('');
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [compareRevisionId, setCompareRevisionId] = useState<string | null>(null);
-  const [dismissedCandidates, setDismissedCandidates] = useState<Record<string, boolean>>({});
   const summaryPresets = useMemo(
     () =>
       settings.summary_presets && settings.summary_presets.length > 0
@@ -781,21 +774,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       );
     }
   };
-
-  const dictionaryCandidates = useMemo(() => {
-    const text = displayedSegments.map((s) => s.text).join(' ');
-    if (!text.trim()) return [];
-    const counts = new Map<string, number>();
-    const matches = text.match(/[A-Za-z][A-Za-z0-9._-]{2,}|[ァ-ヶー]{3,}/g) || [];
-    for (const token of matches) {
-      if (dismissedCandidates[token]) continue;
-      counts.set(token, (counts.get(token) || 0) + 1);
-    }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6)
-      .map(([term]) => term);
-  }, [displayedSegments, dismissedCandidates]);
 
   const suggestedPresetId = useMemo(() => {
     const hay = `${note.title} ${displayedSegments.slice(0, 8).map((s) => s.text).join(' ')}`.toLowerCase();
@@ -2803,46 +2781,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           >
             {activeTab === 'transcript' && (
               <div aria-live="polite" aria-relevant="additions" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {(isRecording || displayedSegments.length > 0) && (
-                  <>
-                    <div className="note-transcript-toolbar">
-                      <div className="row-center row-wrap">
-                        {dictionaryCandidates.length > 0 && !dictSuggestionsDismissed && (
-                          <div className="row-center">
-                            <button
-                              type="button"
-                              className={`chip-filter btn-sm ${dictSuggestionsOpen ? 'active' : ''}`}
-                              aria-expanded={dictSuggestionsOpen}
-                              onClick={() => setDictSuggestionsOpen((open) => !open)}
-                            >
-                              <span>{t('辞書候補 ({0})', [dictionaryCandidates.length])}</span>
-                              <ChevronDown
-                                size={12}
-                                strokeWidth={1.75}
-                                style={{
-                                  transform: dictSuggestionsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                                  transition: 'transform 150ms ease',
-                                }}
-                                aria-hidden="true"
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-icon"
-                              aria-label={t('辞書候補を閉じる')}
-                              title={t('辞書候補を閉じる')}
-                              onClick={() => {
-                                setDictSuggestionsDismissed(true);
-                                setDictSuggestionsOpen(false);
-                              }}
-                            >
-                              <X size={13} strokeWidth={1.75} />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      {displayedSegments.length > 0 && (
-                        <div ref={exportWrapRef} className="note-export-wrap">
+                {displayedSegments.length > 0 && (
+                  <div className="note-transcript-toolbar">
+                    <div ref={exportWrapRef} className="note-export-wrap">
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -2901,29 +2842,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                             </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                    {dictSuggestionsOpen && dictionaryCandidates.length > 0 && !dictSuggestionsDismissed && (
-                      <div className="note-dict-candidates-panel" role="region" aria-label={t('辞書候補:')}>
-                        <span className="text-muted">{t('辞書候補:')}</span>
-                        {dictionaryCandidates.map((term) => (
-                          <button
-                            key={term}
-                            type="button"
-                            className="chip-filter btn-sm"
-                            title={t('「{0}」を辞書に追加', [term])}
-                            onClick={async () => {
-                              await onAddDictionaryTerm(term);
-                              setDismissedCandidates((prev) => ({ ...prev, [term]: true }));
-                              notify(t('「{0}」を辞書に追加しました', [term]));
-                            }}
-                          >
-                            + {term}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </>
+                  </div>
                 )}
 
                 {displayedSegments.length === 0 ? (
@@ -2945,25 +2864,6 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     segments={displayedSegments}
                     isRecording={isRecording}
                     isCompleted={phase === 'completed'}
-                    editingSegId={editingSegId}
-                    editingSegText={editingSegText}
-                    onStartEdit={(segId, text) => {
-                      setEditingSegId(segId);
-                      setEditingSegText(text);
-                    }}
-                    onChangeEditText={setEditingSegText}
-                    onCommitEdit={(segId) => {
-                      const nextSegs = note.segments.map((s) =>
-                        s.id === segId ? { ...s, text: editingSegText } : s
-                      );
-                      onUpdateNote({
-                        ...note,
-                        segments: nextSegs,
-                        updated_at: new Date().toISOString(),
-                      });
-                      setEditingSegId(null);
-                    }}
-                    onCancelEdit={() => setEditingSegId(null)}
                     onAddDictionaryTerm={onAddDictionaryTerm}
                     onNotify={notify}
                     highlightSearchText={highlightSearchText}

@@ -741,18 +741,6 @@
   max-width: var(--reading-max-width);
 }
 
-.note-dict-candidates-panel {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--radius-sm);
-  background-color: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  max-width: var(--reading-max-width);
-}
-
 .note-export-wrap {
   position: relative;
   margin-left: auto;
@@ -857,13 +845,6 @@
     opacity: 0.72;
     pointer-events: auto;
   }
-}
-
-.note-turn-edit-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  margin-top: var(--sp-1);
 }
 
 .note-turn-speaker {

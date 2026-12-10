@@ -36,7 +36,6 @@ export const dict: Record<string, string> = {
   '一時停止': 'Pause',
   '{0} から再生': 'Play from {0}',
   '暫定': 'Interim',
-  'この発言を編集': 'Edit this segment',
   '選択テキストまたは単語を辞書に追加': 'Add the selected text or a word to the dictionary',
   'このノート': 'This note',
   'スペース全体': 'Whole space',

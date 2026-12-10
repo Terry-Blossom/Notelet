@@ -181,12 +181,6 @@ describe('Realtime / Non-realtime toggle and UI performance optimizations', () =
         segments={segments}
         isRecording={false}
         isCompleted={true}
-        editingSegId={null}
-        editingSegText=""
-        onStartEdit={vi.fn()}
-        onChangeEditText={vi.fn()}
-        onCommitEdit={vi.fn()}
-        onCancelEdit={vi.fn()}
         onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
         onNotify={vi.fn()}
         highlightSearchText={(text) => text}

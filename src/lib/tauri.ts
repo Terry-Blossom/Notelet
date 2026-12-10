@@ -192,8 +192,16 @@ export async function apiTranscribeUploadedUrl(url: string, noteId: string): Pro
   return invoke<Note>('transcribe_uploaded_url', { url, noteId });
 }
 
-export async function apiSummarizeNote(noteId: string, templateId?: string): Promise<Note> {
-  return invoke<Note>('summarize_note_cmd', { noteId, templateId: templateId ?? null });
+export async function apiSummarizeNote(
+  noteId: string,
+  templateId?: string,
+  liveSegments?: TranscriptSegment[]
+): Promise<Note> {
+  return invoke<Note>('summarize_note_cmd', {
+    noteId,
+    templateId: templateId ?? null,
+    liveSegments: liveSegments && liveSegments.length > 0 ? liveSegments : null,
+  });
 }
 
 export async function apiLiveAssist(
