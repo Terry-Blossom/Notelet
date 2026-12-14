@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ArrowDown, Check, Copy, FileText, History, Plus, X } from 'lucide-react';
 import { ChatActionProposal, ChatActionResult, ChatCitation, ChatHistoryItem, Note, PopupChatSession } from '../../types';
 import { formatDateTime } from '../../lib/format';
@@ -55,6 +55,50 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [proposalBatches, setProposalBatches] = useState<Record<string, ProposalBatchState>>({});
 
+  const allSortedSessions = useMemo(() => {
+    if (!open) return [];
+    const sessionEntries = chatSessions.map((s) => ({
+      session: s,
+      firstUserText: s.messages[0]?.text,
+      ts: Date.parse(s.updatedAt),
+    }));
+    const sharedSessions: PopupChatSession[] = chatHistory
+      .filter((h) => {
+        const historyTs = Date.parse(h.timestamp);
+        return !sessionEntries.some(
+          (s) => s.firstUserText === h.question && Math.abs(s.ts - historyTs) < 60_000
+        );
+      })
+      .map((h) => ({
+        id: `shared:${h.id}`,
+        scopeKey: h.space_id ? `space:${h.space_id}` : 'all',
+        title: h.question.slice(0, 32),
+        updatedAt: h.timestamp,
+        messages: [
+          { role: 'user', text: h.question, createdAt: h.timestamp },
+          {
+            role: 'assistant',
+            text: h.answer,
+            citations: h.citations,
+            actions: h.actions,
+            thinking: h.thinking,
+            createdAt: h.timestamp,
+          },
+        ],
+      }));
+    const combined = [
+      ...sessionEntries.map((e) => ({ session: e.session, ts: e.ts })),
+      ...sharedSessions.map((s) => ({ session: s, ts: Date.parse(s.updatedAt) })),
+    ];
+    combined.sort((a, b) => {
+      if (Number.isFinite(a.ts) && Number.isFinite(b.ts) && b.ts !== a.ts) {
+        return b.ts - a.ts;
+      }
+      return b.session.updatedAt.localeCompare(a.session.updatedAt);
+    });
+    return combined.map((c) => c.session);
+  }, [open, chatSessions, chatHistory]);
+
   if (!open) return null;
 
   const copyText = async (key: string, text: string) => {
@@ -67,36 +111,6 @@ export const NoteChatPopup: React.FC<NoteChatPopupProps> = ({
     }
   };
 
-  const sharedSessions: PopupChatSession[] = chatHistory
-    .filter(
-      (h) =>
-        !chatSessions.some(
-          (s) =>
-            s.messages[0]?.text === h.question &&
-            Math.abs(Date.parse(s.updatedAt) - Date.parse(h.timestamp)) < 60_000
-        )
-    )
-    .map((h) => ({
-      id: `shared:${h.id}`,
-      scopeKey: h.space_id ? `space:${h.space_id}` : 'all',
-      title: h.question.slice(0, 32),
-      updatedAt: h.timestamp,
-      messages: [
-        { role: 'user', text: h.question, createdAt: h.timestamp },
-        {
-          role: 'assistant',
-          text: h.answer,
-          citations: h.citations,
-          actions: h.actions,
-          thinking: h.thinking,
-          createdAt: h.timestamp,
-        },
-      ],
-    }));
-
-  const allSortedSessions = [...chatSessions, ...sharedSessions].sort((a, b) =>
-    b.updatedAt.localeCompare(a.updatedAt)
-  );
   const session = allSortedSessions.find((s) => s.id === lastSessionByScope[scopeKey]) ?? null;
 
   return (

@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { AppSettings, DEFAULT_SUMMARY_PRESETS, Note } from '../types';
+import { AppDataSnapshot, AppSettings, DEFAULT_SUMMARY_PRESETS, Folder, Note } from '../types';
 import { NoteEditorView } from '../components/NoteEditorView';
 import { NoteTranscriptPanel } from '../components/note-editor/NoteTranscriptPanel';
 import { SettingsView } from '../components/SettingsView';
+import { WaveformMeter } from '../components/WaveformMeter';
+import { mergeSyncedSnapshot } from '../lib/syncMerge';
 
 const baseSettings: AppSettings = {
   plan_tier: 'enterprise',
@@ -191,5 +193,92 @@ describe('Realtime / Non-realtime toggle and UI performance optimizations', () =
     const moreBtn = screen.getByRole('button', { name: /以前の文字起こしを表示（残り 50 件）/ });
     fireEvent.click(moreBtn);
     expect(container.querySelectorAll('.note-turn').length).toBe(150);
+  });
+
+  it('renders WaveformMeter bars with GPU transform scaleY and transform-origin bottom', () => {
+    const { container } = render(
+      <WaveformMeter waveform={[0, 0.1, 0.25]} levelRms={0.2} paused={false} />
+    );
+    const wrapper = container.firstElementChild as HTMLElement;
+    const bars = Array.from(wrapper.children) as HTMLElement[];
+    expect(bars).toHaveLength(3);
+    expect(bars[0].style.transform).toBe('scaleY(0.06)');
+    expect(bars[1].style.transform).toBe('scaleY(0.45)');
+    expect(bars[2].style.transform).toBe('scaleY(1)');
+    bars.forEach((bar) => {
+      expect(bar.style.height).toBe('100%');
+      expect(bar.style.transformOrigin).toBe('bottom');
+      expect(bar.style.transition).toBe('transform 80ms linear');
+    });
+  });
+
+  it('uses structural equality for remote_recording and folders in mergeSyncedSnapshot', () => {
+    const makeSnapshot = (
+      noteOverrides: Partial<Note> = {},
+      folders: Folder[] = [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }]
+    ): AppDataSnapshot => ({
+      notes: [{ ...baseNote, ...noteOverrides }],
+      folders,
+      dictionary: [],
+      recipes: [],
+      settings: baseSettings,
+      audit_logs: [],
+      chat_history: [],
+    });
+
+    // undefined vs null remote_recording treated as equal -> returns exact prev reference
+    const prevUndef = makeSnapshot({ remote_recording: undefined });
+    const incomingNull = makeSnapshot({ remote_recording: null });
+    expect(mergeSyncedSnapshot(prevUndef, incomingNull)).toBe(prevUndef);
+
+    // identical remote_recording object (different ref) -> returns exact prev reference
+    const prevRemote = makeSnapshot({
+      remote_recording: {
+        device_id: 'd1',
+        device_name: 'Pixel',
+        note_id: 'note-rt-1',
+        heartbeat_at: '2026-12-14T00:00:00Z',
+      },
+    });
+    const sameRemote = makeSnapshot({
+      remote_recording: {
+        device_id: 'd1',
+        device_name: 'Pixel',
+        note_id: 'note-rt-1',
+        heartbeat_at: '2026-12-14T00:00:00Z',
+      },
+    });
+    expect(mergeSyncedSnapshot(prevRemote, sameRemote)).toBe(prevRemote);
+
+    // changed heartbeat_at -> returns updated snapshot
+    const changedRemote = makeSnapshot({
+      remote_recording: {
+        device_id: 'd1',
+        device_name: 'Pixel',
+        note_id: 'note-rt-1',
+        heartbeat_at: '2026-12-14T00:00:10Z',
+      },
+    });
+    const mergedRemote = mergeSyncedSnapshot(prevRemote, changedRemote);
+    expect(mergedRemote).not.toBe(prevRemote);
+    expect(mergedRemote.notes[0].remote_recording?.heartbeat_at).toBe('2026-12-14T00:00:10Z');
+
+    // identical folders in same order -> exact prev reference
+    const twoFolders: Folder[] = [
+      { id: 'personal', name: '一般', is_shared: false, permission: 'owner' },
+      { id: 'work', name: '仕事', is_shared: true, permission: 'editor' },
+    ];
+    const prevFolders = makeSnapshot({}, twoFolders);
+    const sameFolders = makeSnapshot(
+      {},
+      twoFolders.map((f) => ({ ...f }))
+    );
+    expect(mergeSyncedSnapshot(prevFolders, sameFolders)).toBe(prevFolders);
+
+    // reordered folders -> updates snapshot
+    const reorderedFolders = makeSnapshot({}, [twoFolders[1], twoFolders[0]]);
+    const mergedFolders = mergeSyncedSnapshot(prevFolders, reorderedFolders);
+    expect(mergedFolders).not.toBe(prevFolders);
+    expect(mergedFolders.folders.map((f) => f.id)).toEqual(['work', 'personal']);
   });
 });

@@ -1,6 +1,7 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   AudioLines,
@@ -62,6 +63,7 @@ import { useTauriEvent } from '../lib/tauriEvents';
 import { NoteChatPopup } from './note-editor/NoteChatPopup';
 import { NoteMemoPanel } from './note-editor/NoteMemoPanel';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
+import { formatSourceFallbackMessage } from '../lib/audioSourceFallback';
 import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
 import { NoteTitleInput, NoteTitleEditState } from './note-editor/NoteTitleInput';
@@ -644,10 +646,21 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
 
-  const notify = (msg: string) => {
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const notify = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 2600);
-  };
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2600);
+  }, []);
 
   // Determine effective recording state (external Tauri or local fallback)
   const isExternalRecording =
@@ -833,7 +846,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [displayedSegments.length, activeTab, phase, isAtBottom]);
 
   const highlightSearchText = React.useCallback((text: string) => {
-    const q = inNoteSearchQuery.trim();
+    const q = deferredInNoteSearchQuery.trim();
     if (!q) return text;
     const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(`(${escaped})`, 'gi');
@@ -848,7 +861,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         part
       )
     );
-  }, [inNoteSearchQuery]);
+  }, [deferredInNoteSearchQuery]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -1268,6 +1281,69 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
   };
 
+  const notesByFolder = useMemo(() => {
+    const map = new Map<string, Note[]>();
+    for (const n of notesList) {
+      const list = map.get(n.folder_id);
+      if (list) {
+        list.push(n);
+      } else {
+        map.set(n.folder_id, [n]);
+      }
+    }
+    return map;
+  }, [notesList]);
+
+  const targetSpaceFolder = useMemo(
+    () => (viewingFolderId ? folders.find((f) => f.id === viewingFolderId) || activeFolder : null),
+    [viewingFolderId, folders, activeFolder]
+  );
+
+  const targetFolderNotesRaw = useMemo(
+    () => (targetSpaceFolder ? notesByFolder.get(targetSpaceFolder.id) ?? [] : []),
+    [targetSpaceFolder, notesByFolder]
+  );
+
+  const untitledNoteLabel = t('無題のノート');
+  const filteredSpaceNotes = useMemo(() => {
+    if (!viewingFolderId) return [];
+    const q = deferredSpaceSearchQuery.trim().toLowerCase();
+    return targetFolderNotesRaw
+      .filter((fn) => {
+        if (!q) return true;
+        const hay = [
+          fn.title,
+          fn.summary,
+          fn.manual_notes,
+          ...fn.segments.map((s) => s.text),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      })
+      .sort((a, b) => {
+        if (spaceSortOrder === 'oldest') {
+          return a.created_at.localeCompare(b.created_at);
+        }
+        if (spaceSortOrder === 'title') {
+          return (a.title.trim() || untitledNoteLabel).localeCompare(
+            b.title.trim() || untitledNoteLabel,
+            'ja'
+          );
+        }
+        return b.created_at.localeCompare(a.created_at);
+      });
+  }, [viewingFolderId, targetFolderNotesRaw, deferredSpaceSearchQuery, spaceSortOrder, untitledNoteLabel]);
+
+  const spaceSearchMatchesById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof findNoteSearchMatches>>();
+    if (!viewingFolderId || !deferredSpaceSearchQuery.trim()) return map;
+    for (const fn of filteredSpaceNotes) {
+      map.set(fn.id, findNoteSearchMatches(fn, deferredSpaceSearchQuery));
+    }
+    return map;
+  }, [viewingFolderId, filteredSpaceNotes, deferredSpaceSearchQuery]);
+
   const normalizedLlmProvider = (settings.llm_provider ?? '').trim();
   const llmConfigured = normalizedLlmProvider !== '' && normalizedLlmProvider !== 'none';
   const timerMs = isExternalRecording
@@ -1300,7 +1376,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
         <nav className="note-sidebar-list" aria-label={t('スペース一覧')}>
           {folders.map((f) => {
-            const childNotes = notesList.filter((n) => n.folder_id === f.id);
+            const childNotes = notesByFolder.get(f.id) ?? [];
             const isExpanded = expandedFolders[f.id] ?? true;
             const isFolderActive = viewingFolderId === f.id;
             return (
@@ -1477,35 +1553,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
         {viewingFolderId ? (
           (() => {
-            const targetFolder =
-              folders.find((f) => f.id === viewingFolderId) || activeFolder;
-            const folderNotesRaw = notesList.filter((n) => n.folder_id === targetFolder.id);
-            const q = deferredSpaceSearchQuery.trim().toLowerCase();
-            const folderNotes = folderNotesRaw
-              .filter((fn) => {
-                if (!q) return true;
-                const hay = [
-                  fn.title,
-                  fn.summary,
-                  fn.manual_notes,
-                  ...fn.segments.map((s) => s.text),
-                ]
-                  .join(' ')
-                  .toLowerCase();
-                return hay.includes(q);
-              })
-              .sort((a, b) => {
-                if (spaceSortOrder === 'oldest') {
-                  return a.created_at.localeCompare(b.created_at);
-                }
-                if (spaceSortOrder === 'title') {
-                  return (a.title.trim() || t('無題のノート')).localeCompare(
-                    b.title.trim() || t('無題のノート'),
-                    'ja'
-                  );
-                }
-                return b.created_at.localeCompare(a.created_at);
-              });
+            const targetFolder = targetSpaceFolder || activeFolder;
+            const folderNotesRaw = targetFolderNotesRaw;
+            const folderNotes = filteredSpaceNotes;
             const otherFolders = folders.filter((f) => f.id !== targetFolder.id);
             const effectiveMoveTargetId =
               bulkMoveTargetId && otherFolders.some((f) => f.id === bulkMoveTargetId)
@@ -1985,8 +2035,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                               <span className="text-muted mono-num">
                                 {formatDateTime(fn.created_at)} ・ {t('{0} セグメント', [fn.segments.length])}
                               </span>
-                              {spaceSearchQuery.trim() && (() => {
-                                const matches = findNoteSearchMatches(fn, spaceSearchQuery);
+                              {deferredSpaceSearchQuery.trim() && (() => {
+                                const matches = spaceSearchMatchesById.get(fn.id) ?? [];
                                 if (matches.length === 0) return null;
                                 return (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }}>
@@ -2636,7 +2686,35 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           </div>
         </div>
 
-        {/* Status Toast / Errors / Silent Mic Warning */}
+        {/* Status Toast / Errors / Fallback / Silent Mic Warning */}
+        {isRecording && recordingStatus?.state !== 'error' && recordingStatus?.fallback_reason && (
+          <div
+            role="status"
+            style={{
+              marginTop: '8px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '4px 12px',
+              borderRadius: '999px',
+              backgroundColor: 'var(--warning-bg)',
+              color: 'var(--warning)',
+              border: '1px solid var(--warning-border)',
+              fontSize: '12px',
+              fontWeight: 500,
+              alignSelf: 'flex-start',
+            }}
+          >
+            <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              {formatSourceFallbackMessage(
+                recordingStatus.fallback_reason,
+                recordingStatus.fallback_detail
+              )}
+            </span>
+          </div>
+        )}
+
         {isRecording && recordingStatus?.is_silent_warning && (
           <div
             role="status"

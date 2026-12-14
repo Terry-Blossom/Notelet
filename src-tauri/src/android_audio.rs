@@ -113,14 +113,19 @@ mod jni_bridge {
     }
 
     pub fn get_api_level() -> u32 {
-        with_bridge_class(|env, _context_obj, bridge_class| {
+        match with_bridge_class(|env, _context_obj, bridge_class| {
             let level = env
                 .call_static_method(bridge_class, "getApiLevel", "()I", &[])
                 .and_then(|v| v.i())
                 .map_err(|e| format!("getApiLevel failed: {e}"))?;
             Ok(level.max(0) as u32)
-        })
-        .unwrap_or(0)
+        }) {
+            Ok(level) => level,
+            Err(err) => {
+                eprintln!("[android_audio] get_api_level failed: {err}");
+                0
+            }
+        }
     }
 
     pub fn start_system_audio_capture(

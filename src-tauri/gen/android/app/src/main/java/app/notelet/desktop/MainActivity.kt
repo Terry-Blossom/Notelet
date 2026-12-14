@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -181,7 +182,13 @@ class MainActivity : TauriActivity() {
           return@runOnUiThread
         }
         try {
-          val captureIntent = projectionManager.createScreenCaptureIntent()
+          val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            projectionManager.createScreenCaptureIntent(
+              MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+          } else {
+            projectionManager.createScreenCaptureIntent()
+          }
           activity.mediaProjectionLauncher.launch(captureIntent)
         } catch (e: Exception) {
           Log.w(TAG, "Failed to launch MediaProjection consent intent", e)

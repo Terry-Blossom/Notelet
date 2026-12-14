@@ -143,10 +143,30 @@ export const HomeView: React.FC<HomeViewProps> = ({
     setCalMonth(d.getMonth());
   };
 
+  const folderNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of folders) map.set(f.id, f.name);
+    return map;
+  }, [folders]);
+
+  const noteCountByFolder = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const n of notes) {
+      map.set(n.folder_id, (map.get(n.folder_id) ?? 0) + 1);
+    }
+    return map;
+  }, [notes]);
+
+  const notePreviewById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of notes) map.set(n.id, getNotePreviewText(n));
+    return map;
+  }, [notes]);
+
   const activeSpaceName =
     selectedSpaceId === 'all'
       ? t('すべてのスペース')
-      : t(folders.find((f) => f.id === selectedSpaceId)?.name ?? 'スペース');
+      : t(folderNameById.get(selectedSpaceId) ?? 'スペース');
 
   const groupedNotes = useMemo(() => {
     const order: NoteDateGroupKey[] = ['today', 'yesterday', 'this_week', 'earlier'];
@@ -185,11 +205,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
   };
 
   const renderNoteRow = (note: Note) => {
-    const spaceName = t(folders.find((f) => f.id === note.folder_id)?.name ?? '個人');
+    const spaceName = t(folderNameById.get(note.folder_id) ?? '個人');
     const otherRecording = resolveOtherDeviceRecording(note, localDeviceId);
     const isLocalRecording = recordingNoteId === note.id;
     const matches = deferredSearchQuery.trim() ? findNoteSearchMatches(note, deferredSearchQuery) : [];
-    const previewText = matches.length === 0 ? getNotePreviewText(note) : '';
+    const previewText = matches.length === 0 ? (notePreviewById.get(note.id) ?? '') : '';
     return (
       <div
         key={note.id}
@@ -325,7 +345,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 {t('すべて ({0})', [notes.length])}
               </button>
               {folders.map((f) => {
-                const count = notes.filter((n) => n.folder_id === f.id).length;
+                const count = noteCountByFolder.get(f.id) ?? 0;
                 return (
                   <button
                     key={f.id}

@@ -206,4 +206,19 @@ describe('Task B-1: live transcript and manual notes incremental persistence', (
     const finalSaved = savedNotes[savedNotes.length - 1];
     expect(finalSaved.segments.filter((s) => s.id === 'seg-live-1')).toHaveLength(1);
   });
+
+  it('uses apiSaveNoteFast in flushLiveManualNotes instead of full snapshot apiSaveNote', () => {
+    type NodeFs = { readFileSync: (path: string, encoding: 'utf8') => string };
+    const nodeProc = (
+      globalThis as unknown as {
+        process: { cwd: () => string; getBuiltinModule: (id: string) => NodeFs };
+      }
+    ).process;
+    const nodeFs = nodeProc.getBuiltinModule('node:fs');
+    const mainAppSrc = nodeFs.readFileSync(`${nodeProc.cwd()}/src/app/MainApp.tsx`, 'utf8');
+    const match = mainAppSrc.match(/const flushLiveManualNotes = useCallback\(\(\) => \{([\s\S]*?)\}, \[\]\);/);
+    expect(match).not.toBeNull();
+    expect(match![1]).toContain('apiSaveNoteFast(updated)');
+    expect(match![1]).not.toContain('apiSaveNote(');
+  });
 });

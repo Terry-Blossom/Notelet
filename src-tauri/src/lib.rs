@@ -62,7 +62,7 @@ fn local_device_name() -> String {
         .unwrap_or_else(|_| "Notelet".to_string())
 }
 
-fn ensure_settings_device_id(settings: &mut models::AppSettings) -> String {
+fn ensure_settings_device_id_with_flag(settings: &mut models::AppSettings) -> (String, bool) {
     if settings
         .device_id
         .as_ref()
@@ -70,8 +70,13 @@ fn ensure_settings_device_id(settings: &mut models::AppSettings) -> String {
         .unwrap_or(true)
     {
         settings.device_id = Some(uuid::Uuid::new_v4().to_string());
+        return (settings.device_id.clone().unwrap_or_default(), true);
     }
-    settings.device_id.clone().unwrap_or_default()
+    (settings.device_id.clone().unwrap_or_default(), false)
+}
+
+fn ensure_settings_device_id(settings: &mut models::AppSettings) -> String {
+    ensure_settings_device_id_with_flag(settings).0
 }
 
 async fn write_recording_heartbeat_for_note(
@@ -165,8 +170,10 @@ struct DeviceIdentity {
 #[tauri::command]
 fn get_device_identity(state: State<AppState>) -> Result<DeviceIdentity, String> {
     let mut data = lock_data(state.inner());
-    let device_id = ensure_settings_device_id(&mut data.settings);
-    storage::save_snapshot(&data)?;
+    let (device_id, created) = ensure_settings_device_id_with_flag(&mut data.settings);
+    if created {
+        storage::save_snapshot(&data)?;
+    }
     Ok(DeviceIdentity {
         device_id,
         device_name: local_device_name(),
@@ -1192,7 +1199,7 @@ async fn switch_recording_source(
                 android_audio::stop_system_audio_capture(false);
             }
             let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
-            return audio.switch_source(decision.effective_mode, device_id);
+            return audio.switch_source_with_decision(decision, device_id);
         }
     }
     #[cfg(not(target_os = "android"))]
@@ -2365,8 +2372,8 @@ fn set_secret_cmd(key: String, value: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_secret_status_cmd() -> serde_json::Value {
-    let settings = storage::load_snapshot().settings;
+fn get_secret_status_cmd(state: State<AppState>) -> serde_json::Value {
+    let settings = lock_data(state.inner()).settings.clone();
     serde_json::json!({
         "openai_api_key": secrets::has_secret("openai_api_key") || secrets::has_secret("llm_openai_api_key"),
         "deepgram_api_key": secrets::has_secret("deepgram_api_key"),
@@ -2451,8 +2458,9 @@ fn sync_set_config(
         }
     }
     storage::save_snapshot(&data)?;
-    // 接続先やプロバイダ変更時に古いカーソルが残っていると過去ノートを取りこぼすためリセットする。
+    // 接続先やプロバイダ変更時に古いカーソル・スキーマ初期化キャッシュをリセットする。
     let _ = storage::kv_delete("sync_cursor");
+    crate::sync::engine::invalidate_schema_cache();
     Ok(())
 }
 
@@ -3946,5 +3954,17 @@ mod tests {
                 ("", "empty-id-2"),
             ]
         );
+    }
+
+    #[test]
+    fn ensure_settings_device_id_with_flag_reports_creation_only_once() {
+        let mut settings = AppSettings::default();
+        assert!(settings.device_id.is_none());
+        let (id1, created1) = ensure_settings_device_id_with_flag(&mut settings);
+        assert!(created1);
+        assert!(!id1.is_empty());
+        let (id2, created2) = ensure_settings_device_id_with_flag(&mut settings);
+        assert!(!created2);
+        assert_eq!(id1, id2);
     }
 }

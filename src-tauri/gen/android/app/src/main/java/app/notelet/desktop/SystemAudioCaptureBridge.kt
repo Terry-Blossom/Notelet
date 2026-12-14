@@ -21,14 +21,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object SystemAudioCaptureBridge {
   private const val TAG = "NoteletSysAudio"
+  private const val ZERO_READ_BACKOFF_MS = 10L
+  private const val ZERO_READ_WARN_INITIAL = 300
+  private const val ZERO_READ_WARN_INTERVAL = 3_000
 
   private val captureLock = Any()
+  private val teardownLock = Any()
   private val capturing = AtomicBoolean(false)
 
   private var mediaProjection: MediaProjection? = null
   private var projectionCallback: MediaProjection.Callback? = null
   private var audioRecord: AudioRecord? = null
   private var captureThread: Thread? = null
+  @Volatile
+  private var lastTeardownThread: Thread? = null
 
   @JvmStatic
   external fun nativeOnPcmData(samples: ShortArray, count: Int, sampleRate: Int, channels: Int)
@@ -129,7 +135,7 @@ object SystemAudioCaptureBridge {
     val callback = object : MediaProjection.Callback() {
       override fun onStop() {
         Log.i(TAG, "MediaProjection stopped externally")
-        val wasCapturing = capturing.get()
+        val wasCapturing = capturing.compareAndSet(true, false)
         stopCaptureInternal(keepServiceAlive = RecordingNotificationService.isActive())
         RecordingNotificationService.downgradeToMicrophoneIfActive(appContext)
         if (wasCapturing) {
@@ -183,10 +189,12 @@ object SystemAudioCaptureBridge {
           Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
           val buffer = ShortArray(chunkSamples)
           var abnormalReason: String? = null
+          var consecutiveZeros = 0
           try {
             while (capturing.get()) {
               val read = record.read(buffer, 0, buffer.size)
               if (read > 0) {
+                consecutiveZeros = 0
                 try {
                   nativeOnPcmData(buffer, read, sampleRate, channels)
                 } catch (e: UnsatisfiedLinkError) {
@@ -194,9 +202,21 @@ object SystemAudioCaptureBridge {
                   abnormalReason = "jni_unavailable"
                   break
                 }
-              } else if (read == AudioRecord.ERROR_DEAD_OBJECT ||
-                  read == AudioRecord.ERROR_INVALID_OPERATION
-              ) {
+              } else if (read == 0) {
+                consecutiveZeros += 1
+                if (consecutiveZeros == ZERO_READ_WARN_INITIAL ||
+                    (consecutiveZeros > ZERO_READ_WARN_INITIAL &&
+                        (consecutiveZeros - ZERO_READ_WARN_INITIAL) % ZERO_READ_WARN_INTERVAL == 0)
+                ) {
+                  Log.w(TAG, "AudioRecord read returned 0 continuously ($consecutiveZeros times); backing off")
+                }
+                try {
+                  Thread.sleep(ZERO_READ_BACKOFF_MS)
+                } catch (_: InterruptedException) {
+                  Thread.currentThread().interrupt()
+                  break
+                }
+              } else {
                 Log.w(TAG, "AudioRecord read terminated with error=$read")
                 abnormalReason = "audio_record_error_$read"
                 break
@@ -316,38 +336,78 @@ object SystemAudioCaptureBridge {
       captureThread = null
     }
 
-    if (recordToRelease != null) {
-      try {
-        if (recordToRelease.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-          recordToRelease.stop()
+    if (!keepServiceAlive) {
+      RecordingNotificationService.clearMediaProjectionFlag()
+    }
+
+    if (recordToRelease == null && projectionToStop == null && threadToJoin == null) {
+      if (Looper.myLooper() != Looper.getMainLooper()) {
+        val prevTeardown = lastTeardownThread
+        if (prevTeardown != null && prevTeardown !== Thread.currentThread()) {
+          try {
+            prevTeardown.join(500L)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+          }
         }
-      } catch (e: Exception) {
-        Log.w(TAG, "AudioRecord stop failed", e)
       }
+      return
     }
 
     if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
-      try {
-        threadToJoin.join(500L)
-      } catch (_: InterruptedException) {
-        Thread.currentThread().interrupt()
+      threadToJoin.interrupt()
+    }
+
+    val releaseResources = {
+      synchronized(teardownLock) {
+        if (recordToRelease != null) {
+          try {
+            if (recordToRelease.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+              recordToRelease.stop()
+            }
+          } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord stop failed", e)
+          }
+        }
+
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+          try {
+            threadToJoin.join(500L)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+          }
+        }
+
+        if (recordToRelease != null) {
+          try {
+            recordToRelease.release()
+          } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord release failed", e)
+          }
+        }
+
+        if (projectionToStop != null) {
+          releaseProjectionSafely(projectionToStop, callbackToUnregister)
+        }
       }
     }
 
-    if (recordToRelease != null) {
-      try {
-        recordToRelease.release()
-      } catch (e: Exception) {
-        Log.w(TAG, "AudioRecord release failed", e)
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      val teardownThread = Thread(releaseResources, "NoteletAudioTeardown").apply {
+        isDaemon = true
       }
-    }
-
-    if (projectionToStop != null) {
-      releaseProjectionSafely(projectionToStop, callbackToUnregister)
-    }
-
-    if (!keepServiceAlive) {
-      RecordingNotificationService.clearMediaProjectionFlag()
+      lastTeardownThread = teardownThread
+      teardownThread.start()
+    } else {
+      val prevTeardown = lastTeardownThread
+      if (prevTeardown != null && prevTeardown !== Thread.currentThread()) {
+        try {
+          prevTeardown.join(500L)
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+        }
+      }
+      releaseResources()
     }
   }
 
