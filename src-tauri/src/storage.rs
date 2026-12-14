@@ -10,6 +10,7 @@ use chrono::Utc;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -930,12 +931,47 @@ fn get_or_create_audio_key() -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-pub fn retain_audio_file(temp_wav: &Path, note_id: &str, encrypt: bool) -> Result<(String, bool), String> {
-    if validate_managed_audio_path(&temp_wav.to_string_lossy()).is_none() {
-        return Err("管理外の音声ファイルは取り込めません。".to_string());
+pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "保存先ディレクトリが不正です".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("保存先ディレクトリの作成に失敗: {e}"))?;
+    let tmp_name = format!(".tmp_{}", Uuid::new_v4());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("一時ファイルの作成に失敗: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("一時ファイルの書き込みに失敗: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("一時ファイルの同期に失敗: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
+
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("ファイルの置換に失敗: {e}"));
+    }
+    Ok(())
+}
+
+pub fn retain_audio_file_to_dir(
+    temp_wav: &Path,
+    dest_dir: &Path,
+    note_id: &str,
+    encrypt: bool,
+) -> Result<(String, bool), String> {
     let ext = if encrypt { "wav.enc" } else { "wav" };
-    let dest = audio_dir().join(format!("{note_id}.{ext}"));
+    let dest = dest_dir.join(format!("{note_id}.{ext}"));
     let data = fs::read(temp_wav).map_err(|e| format!("録音ファイルの読み込みに失敗: {e}"))?;
     if encrypt {
         let key = get_or_create_audio_key()?;
@@ -950,12 +986,263 @@ pub fn retain_audio_file(temp_wav: &Path, note_id: &str, encrypt: bool) -> Resul
         let mut out = Vec::with_capacity(12 + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
-        fs::write(&dest, out).map_err(|e| format!("暗号化音声の保存に失敗: {e}"))?;
+        atomic_write_file(&dest, &out).map_err(|e| format!("暗号化音声の保存に失敗: {e}"))?;
         Ok((dest.to_string_lossy().to_string(), true))
     } else {
-        fs::write(&dest, data).map_err(|e| format!("音声ファイルの保存に失敗: {e}"))?;
+        atomic_write_file(&dest, &data).map_err(|e| format!("音声ファイルの保存に失敗: {e}"))?;
         Ok((dest.to_string_lossy().to_string(), false))
     }
+}
+
+pub fn retain_audio_file(temp_wav: &Path, note_id: &str, encrypt: bool) -> Result<(String, bool), String> {
+    if validate_managed_audio_path(&temp_wav.to_string_lossy()).is_none() {
+        return Err("管理外の音声ファイルは取り込めません。".to_string());
+    }
+    retain_audio_file_to_dir(temp_wav, &audio_dir(), note_id, encrypt)
+}
+
+/// 未 finalize の WAV ファイル（RIFF / data チャンクサイズが 0 または実サイズと不整合）を
+/// 実ファイルサイズから修復し、hound::WavReader 等で読み込める状態にする。
+pub fn repair_unfinalized_wav(path: &Path) -> Result<bool, String> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("WAV ファイルを開けません: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("WAV メタデータの取得に失敗: {e}"))?
+        .len();
+    if file_len < 44 {
+        return Err("WAV ファイルが小さすぎます".to_string());
+    }
+
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("WAV ヘッダの読み込みに失敗: {e}"))?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err("RIFF/WAVE ヘッダではありません".to_string());
+    }
+    let riff_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+
+    let mut pos: u64 = 12;
+    let mut block_align: u64 = 2;
+    let mut data_chunk: Option<(u64, u32)> = None;
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("WAV シークに失敗: {e}"))?;
+        let mut chunk_hdr = [0u8; 8];
+        if file.read_exact(&mut chunk_hdr).is_err() {
+            break;
+        }
+        let chunk_id = &chunk_hdr[0..4];
+        let chunk_size =
+            u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]);
+
+        if chunk_id == b"fmt " && chunk_size >= 14 && pos + 8 + 14 <= file_len {
+            let mut fmt_buf = [0u8; 14];
+            if file.read_exact(&mut fmt_buf).is_ok() {
+                let align = u16::from_le_bytes([fmt_buf[12], fmt_buf[13]]) as u64;
+                if align > 0 {
+                    block_align = align;
+                }
+            }
+        } else if chunk_id == b"data" {
+            data_chunk = Some((pos, chunk_size));
+            break;
+        }
+
+        let padded = (chunk_size as u64) + ((chunk_size as u64) % 2);
+        let Some(next_pos) = pos.checked_add(8).and_then(|p| p.checked_add(padded)) else {
+            break;
+        };
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    let Some((data_pos, recorded_data_size)) = data_chunk else {
+        return Err("WAV に data チャンクが見つかりません".to_string());
+    };
+    let data_start = data_pos + 8;
+    let raw_data_bytes = file_len.saturating_sub(data_start);
+    let aligned_data_bytes = if block_align > 1 {
+        (raw_data_bytes / block_align) * block_align
+    } else {
+        raw_data_bytes
+    }
+    .min(u32::MAX as u64);
+
+    let expected_riff_size = (data_start + aligned_data_bytes)
+        .saturating_sub(8)
+        .min(u32::MAX as u64) as u32;
+    let expected_data_size = aligned_data_bytes as u32;
+
+    if riff_size == expected_riff_size && recorded_data_size == expected_data_size {
+        return Ok(false);
+    }
+
+    if raw_data_bytes > aligned_data_bytes {
+        file.set_len(data_start + aligned_data_bytes)
+            .map_err(|e| format!("WAV 末尾の切り詰めに失敗: {e}"))?;
+    }
+
+    file.seek(SeekFrom::Start(4))
+        .map_err(|e| format!("RIFF サイズ位置へのシークに失敗: {e}"))?;
+    file.write_all(&expected_riff_size.to_le_bytes())
+        .map_err(|e| format!("RIFF サイズの更新に失敗: {e}"))?;
+
+    file.seek(SeekFrom::Start(data_pos + 4))
+        .map_err(|e| format!("data サイズ位置へのシークに失敗: {e}"))?;
+    file.write_all(&expected_data_size.to_le_bytes())
+        .map_err(|e| format!("data サイズの更新に失敗: {e}"))?;
+
+    file.sync_all()
+        .map_err(|e| format!("WAV 修復結果の同期に失敗: {e}"))?;
+    Ok(true)
+}
+
+pub fn extract_note_id_from_temp_filename(fname: &str) -> Option<String> {
+    let lower = fname.to_ascii_lowercase();
+    if !lower.starts_with("rec_") || !lower.ends_with(".wav") {
+        return None;
+    }
+    let stem = &fname[4..fname.len() - 4];
+    let (note_part, uuid_part) = stem.rsplit_once('_')?;
+    if note_part.is_empty() || Uuid::parse_str(uuid_part).is_err() {
+        return None;
+    }
+    Some(note_part.to_string())
+}
+
+pub fn recover_startup_temp_recordings_in(
+    temp_dir: &Path,
+    dest_audio_dir: &Path,
+    snapshot: &mut AppDataSnapshot,
+) -> usize {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let encrypt = snapshot.settings.encrypt_retained_audio;
+    let mut recovered = 0usize;
+
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            fname.starts_with("rec_")
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("wav"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+
+    for path in files {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() <= 44 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if repair_unfinalized_wav(&path).is_err() {
+            continue;
+        }
+        let has_samples = hound::WavReader::open(&path)
+            .map(|r| r.len() > 0)
+            .unwrap_or(false);
+        if !has_samples {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let matched_note_id = extract_note_id_from_temp_filename(fname);
+        let existing_idx = matched_note_id
+            .as_ref()
+            .and_then(|nid| snapshot.notes.iter().position(|n| n.id == *nid));
+
+        if let Some(idx) = existing_idx {
+            let note_id = snapshot.notes[idx].id.clone();
+            let already_has_audio = snapshot.notes[idx]
+                .audio_path
+                .as_ref()
+                .map(|p| Path::new(p).exists())
+                .unwrap_or(false);
+            if already_has_audio {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if let Ok((retained_path, enc)) =
+                retain_audio_file_to_dir(&path, dest_audio_dir, &note_id, encrypt)
+            {
+                let note = &mut snapshot.notes[idx];
+                note.audio_path = Some(retained_path);
+                note.audio_encrypted = enc;
+                note.transcribe_pending = true;
+                note.updated_at = Utc::now().to_rfc3339();
+                let _ = fs::remove_file(&path);
+                recovered += 1;
+            }
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            if let Ok((retained_path, enc)) =
+                retain_audio_file_to_dir(&path, dest_audio_dir, &new_id, encrypt)
+            {
+                let now = Utc::now().to_rfc3339();
+                let folder_id = snapshot
+                    .folders
+                    .first()
+                    .map(|f| f.id.clone())
+                    .unwrap_or_else(|| "personal".to_string());
+                let new_note = Note {
+                    id: new_id,
+                    title: "復旧された録音ノート".to_string(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                    duration_sec: 0,
+                    folder_id,
+                    tags: Vec::new(),
+                    participants: Vec::new(),
+                    manual_notes: String::new(),
+                    segments: Vec::new(),
+                    summary: String::new(),
+                    decisions: Vec::new(),
+                    action_items: Vec::new(),
+                    follow_up_draft: String::new(),
+                    asr_model_id: String::new(),
+                    asr_provider_label: String::new(),
+                    language: snapshot.settings.language.clone(),
+                    diarization_supported: false,
+                    sync: Default::default(),
+                    audio_path: Some(retained_path),
+                    audio_encrypted: enc,
+                    storage_mode: "local".to_string(),
+                    pinned: false,
+                    summary_history: Vec::new(),
+                    transcribe_pending: true,
+                    remote_recording: None,
+                    imported_notion_page_id: None,
+                };
+                upsert_note(snapshot, new_note);
+                let _ = fs::remove_file(&path);
+                recovered += 1;
+            }
+        }
+    }
+
+    recovered
+}
+
+pub fn recover_startup_temp_recordings(snapshot: &mut AppDataSnapshot) -> usize {
+    let temp_dir = app_data_dir().join("temp_recordings");
+    let dest_dir = audio_dir();
+    recover_startup_temp_recordings_in(&temp_dir, &dest_dir, snapshot)
 }
 
 pub fn read_retained_audio_bytes(path: &str, encrypted: bool) -> Result<Vec<u8>, String> {
@@ -1170,7 +1457,8 @@ pub fn write_export_file_to_dir(dir: &Path, file_name: &str, bytes: &[u8]) -> Re
     if dest.parent() != Some(dir) {
         return Err("不正なエクスポートファイル名です".to_string());
     }
-    fs::write(&dest, bytes).map_err(|e| format!("エクスポートファイルの書き込みに失敗: {e}"))?;
+    atomic_write_file(&dest, bytes)
+        .map_err(|e| format!("エクスポートファイルの書き込みに失敗: {e}"))?;
     Ok(dest)
 }
 
@@ -1832,6 +2120,174 @@ mod migration_tests {
         assert_eq!(fs::read(&first).unwrap(), b"{\"v\":1}");
         assert_eq!(fs::read(&second).unwrap(), b"{\"v\":2}");
         assert_eq!(fs::read(&traversal).unwrap(), b"PK\x05\x06");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_unfinalized_wav_fixes_zero_sizes_and_opens_in_wav_reader() {
+        let root = std::env::temp_dir().join(format!("notelet-wav-repair-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let wav_path = root.join("broken.wav");
+
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+            for i in 0..1600i16 {
+                writer.write_sample(i).unwrap();
+            }
+            writer.flush().unwrap();
+            // Simulate crash without calling finalize(): forget writer and zero out RIFF/data sizes
+            std::mem::forget(writer);
+        }
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&wav_path).unwrap();
+            f.seek(SeekFrom::Start(4)).unwrap();
+            f.write_all(&[0u8; 4]).unwrap();
+            f.seek(SeekFrom::Start(40)).unwrap();
+            f.write_all(&[0u8; 4]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Verify raw header has 0 data size before repair
+        let raw_before = fs::read(&wav_path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes([raw_before[40], raw_before[41], raw_before[42], raw_before[43]]),
+            0
+        );
+
+        let repaired = repair_unfinalized_wav(&wav_path).unwrap();
+        assert!(repaired);
+
+        let reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 16_000);
+        assert_eq!(reader.len(), 1600);
+
+        // Second repair is a no-op
+        assert!(!repair_unfinalized_wav(&wav_path).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retain_audio_file_to_dir_writes_and_reads_atomically() {
+        let root = std::env::temp_dir().join(format!("notelet-retain-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let src_wav = temp_dir.join("rec_n1_1234.wav");
+        let payload = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+        fs::write(&src_wav, payload).unwrap();
+
+        let (dest_path, encrypted) =
+            retain_audio_file_to_dir(&src_wav, &audio_dest, "n1", false).unwrap();
+        assert!(!encrypted);
+        assert_eq!(Path::new(&dest_path), audio_dest.join("n1.wav"));
+        assert_eq!(fs::read(&dest_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_startup_temp_recordings_attaches_matching_note_and_creates_orphan_note() {
+        let root = std::env::temp_dir().join(format!("notelet-recover-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let make_unfinalized_wav = |path: &Path| {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(path, spec).unwrap();
+            for s in 0..800i16 {
+                writer.write_sample(s).unwrap();
+            }
+            writer.flush().unwrap();
+            std::mem::forget(writer);
+        };
+
+        let matching_uuid = Uuid::new_v4();
+        let matching_wav = temp_dir.join(format!("rec_note-existing_{matching_uuid}.wav"));
+        make_unfinalized_wav(&matching_wav);
+
+        let orphan_wav = temp_dir.join(format!("rec_note-missing_{}.wav", Uuid::new_v4()));
+        make_unfinalized_wav(&orphan_wav);
+
+        let mut snap = AppDataSnapshot {
+            notes: vec![Note {
+                id: "note-existing".to_string(),
+                title: "既存ノート".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+                duration_sec: 0,
+                folder_id: "personal".to_string(),
+                tags: Vec::new(),
+                participants: Vec::new(),
+                manual_notes: String::new(),
+                segments: Vec::new(),
+                summary: String::new(),
+                decisions: Vec::new(),
+                action_items: Vec::new(),
+                follow_up_draft: String::new(),
+                asr_model_id: String::new(),
+                asr_provider_label: String::new(),
+                language: "ja".to_string(),
+                diarization_supported: false,
+                sync: Default::default(),
+                audio_path: None,
+                audio_encrypted: false,
+                storage_mode: "local".to_string(),
+                pinned: false,
+                summary_history: Vec::new(),
+                transcribe_pending: false,
+                remote_recording: None,
+                imported_notion_page_id: None,
+            }],
+            folders: vec![Folder {
+                id: "personal".to_string(),
+                name: "一般".to_string(),
+                is_shared: false,
+                permission: "owner".to_string(),
+            }],
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: AppSettings {
+                encrypt_retained_audio: false,
+                ..AppSettings::default()
+            },
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+
+        let count = recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap);
+        assert_eq!(count, 2);
+        assert!(!matching_wav.exists());
+        assert!(!orphan_wav.exists());
+
+        let existing = snap.notes.iter().find(|n| n.id == "note-existing").unwrap();
+        assert!(existing.transcribe_pending);
+        assert!(existing.audio_path.as_ref().is_some_and(|p| Path::new(p).exists()));
+        let reader = hound::WavReader::open(existing.audio_path.as_ref().unwrap()).unwrap();
+        assert_eq!(reader.len(), 800);
+
+        assert_eq!(snap.notes.len(), 2);
+        let orphan_note = snap.notes.iter().find(|n| n.id != "note-existing").unwrap();
+        assert!(orphan_note.transcribe_pending);
+        assert_eq!(orphan_note.title, "復旧された録音ノート");
+        assert!(orphan_note.audio_path.as_ref().is_some_and(|p| Path::new(p).exists()));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -53,11 +53,31 @@ fn is_safe_identifier(value: &str) -> bool {
 }
 
 fn build_http_client(base_url: &str) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    static SHARED_DEFAULT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static SHARED_LOCAL_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
     if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
-        builder = builder.no_proxy();
+        SHARED_LOCAL_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(30))
+                    .no_proxy()
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone()
+    } else {
+        SHARED_DEFAULT_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone()
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub struct HttpD1Transport {

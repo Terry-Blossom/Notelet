@@ -341,7 +341,7 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
       expect(screen.queryByRole('button', { name: '同期待ち' })).not.toBeInTheDocument();
     });
 
-    // Emit sync-status event with a newly pulled note
+    // Emit snapshot-updated event with a newly pulled note (sync-status alone no longer triggers redundant get_snapshot)
     const remoteNote: Note = {
       ...createEmptyNote('personal'),
       id: 'note-pulled-2',
@@ -350,13 +350,104 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
     };
     currentSnap = { ...currentSnap, notes: [remoteNote, syncedNote] };
 
+    const getSnapshotCallsBeforeStatus = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === 'get_snapshot'
+    ).length;
+
     await act(async () => {
       for (const h of listenHandlers.get('sync-status') ?? []) {
         h({ payload: { last_sync_at: '2026-11-30T02:00:00.000Z', last_error: null } });
       }
     });
 
+    const getSnapshotCallsAfterStatus = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === 'get_snapshot'
+    ).length;
+    expect(getSnapshotCallsAfterStatus).toBe(getSnapshotCallsBeforeStatus);
+
+    await waitFor(() => {
+      const keys = Array.from(listenHandlers.keys());
+      if (!keys.includes('snapshot-updated')) {
+        throw new Error(`keys=${JSON.stringify(keys)}`);
+      }
+    });
+
+    await act(async () => {
+      for (const h of listenHandlers.get('snapshot-updated') ?? []) {
+        h({ payload: currentSnap });
+      }
+    });
+
     expect(await screen.findByText('別端末から同期されたノート')).toBeInTheDocument();
+  });
+
+  it('prevents concurrent sync_now calls between 3s polling and visibilitychange resume', async () => {
+    vi.useFakeTimers();
+    let resolveSync: ((snap: AppDataSnapshot) => void) | null = null;
+    const snap: AppDataSnapshot = {
+      notes: [],
+      folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }],
+      dictionary: [],
+      recipes: [],
+      settings: makeSettings({ sync_provider: 'd1' }),
+      audit_logs: [],
+      chat_history: [],
+    };
+    let syncNowCount = 0;
+
+    invokeMock.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'get_snapshot':
+          return Promise.resolve(snap);
+        case 'get_secret_status_cmd':
+          return Promise.resolve(makeSecrets({ sync_configured: true }));
+        case 'list_asr_models':
+        case 'list_audio_devices':
+        case 'list_integration_adapters':
+          return Promise.resolve([]);
+        case 'get_mcp_config_preview':
+          return Promise.resolve('');
+        case 'sync_now':
+          syncNowCount += 1;
+          return new Promise<AppDataSnapshot>((resolve) => {
+            resolveSync = resolve;
+          });
+        default:
+          return Promise.resolve(null);
+      }
+    });
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Advance 3s to trigger polling sync_now (stays in-flight)
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+      await Promise.resolve();
+    });
+    expect(syncNowCount).toBe(1);
+
+    // Simulate background -> foreground resume while poll sync_now is still in-flight
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+    });
+
+    // Must not start a concurrent sync_now while one is already in flight
+    expect(syncNowCount).toBe(1);
+
+    await act(async () => {
+      resolveSync?.(snap);
+      await Promise.resolve();
+    });
+    vi.useRealTimers();
   });
 
   it('merges synced snapshots without regressing sync state and ignores metadata-only edits', () => {

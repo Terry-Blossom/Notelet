@@ -352,6 +352,13 @@ export const MainApp: React.FC = () => {
   const [openNoteSeq, setOpenNoteSeq] = useState(0);
   const [pendingSearchQuery, setPendingSearchQuery] = useState<string>('');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
+  const recordingNoteIdRef = useRef<string | null>(null);
+  recordingNoteIdRef.current = recordingNoteId;
+  const recordingBaseManualNotesRef = useRef<string>('');
+  const liveManualNotesRef = useRef(liveManualNotes);
+  liveManualNotesRef.current = liveManualNotes;
+  const liveManualNotesDirtyRef = useRef(false);
+  const liveManualNotesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
   const voiceTypingRef = useRef(false);
   const recStateRef = useRef(recStatus.state);
@@ -456,6 +463,8 @@ export const MainApp: React.FC = () => {
     }
     return ids;
   }, [getBusyNoteIds, transcribing, recordingNoteId, activeNoteId]);
+  const getProtectedBusyIdsRef = useRef(getProtectedBusyIds);
+  getProtectedBusyIdsRef.current = getProtectedBusyIds;
 
   const triggerSyncNow = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -473,28 +482,30 @@ export const MainApp: React.FC = () => {
   }, [getProtectedBusyIds, setBannerMessage]);
 
   const realtimeSyncInFlightRef = useRef(false);
+  const runRealtimeSync = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (realtimeSyncInFlightRef.current) return;
+    realtimeSyncInFlightRef.current = true;
+    try {
+      const snap = await apiSyncNow();
+      if (snap) {
+        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
+      }
+    } catch {
+      // ignore transient realtime sync errors
+    } finally {
+      realtimeSyncInFlightRef.current = false;
+    }
+  }, [getProtectedBusyIds]);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const provider = snapshot.settings.sync_provider;
     if (!provider || provider === 'none') return;
-    const poll = async () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (realtimeSyncInFlightRef.current) return;
-      realtimeSyncInFlightRef.current = true;
-      try {
-        const snap = await apiSyncNow();
-        if (snap) {
-          setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
-        }
-      } catch {
-        // ignore transient realtime sync errors
-      } finally {
-        realtimeSyncInFlightRef.current = false;
-      }
-    };
-    const timer = window.setInterval(() => void poll(), 3000);
+    const timer = window.setInterval(() => void runRealtimeSync(), 3000);
     return () => window.clearInterval(timer);
-  }, [getProtectedBusyIds, snapshot.settings.sync_provider]);
+  }, [runRealtimeSync, snapshot.settings.sync_provider]);
 
   const runAutoSummarize = useCallback(
     async (note: Note, settingsOverride?: AppSettings) => {
@@ -575,26 +586,15 @@ export const MainApp: React.FC = () => {
         last_error: payload.last_error ?? null,
       });
     }
-    if (isTauriRuntime()) {
-      void apiGetSnapshot()
-        .then((snap) => {
-          if (snap) {
-            setSnapshot((prev) =>
-              mergeSyncedSnapshot(prev, snap, getProtectedBusyIds())
-            );
-          }
-        })
-        .catch(() => {});
-    }
-  }, [getProtectedBusyIds]);
+  }, []);
 
   useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
     if (payload && Array.isArray(payload.notes)) {
       setSnapshot((prev) =>
-        mergeSyncedSnapshot(prev, payload, getProtectedBusyIds())
+        mergeSyncedSnapshot(prev, payload, getProtectedBusyIdsRef.current())
       );
     }
-  }, [getProtectedBusyIds]);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -727,7 +727,20 @@ export const MainApp: React.FC = () => {
       const f3 = await listen<TranscriptSegment>('live-transcript-segment', (ev) => {
         if (ev.payload && ev.payload.text) {
           realtimeWasUsedRef.current = true;
-          setLiveSegments((prev) => [...prev, ev.payload]);
+          setLiveSegments((prev) =>
+            prev.some((s) => s.id === ev.payload.id) ? prev : [...prev, ev.payload]
+          );
+          const targetId = recordingNoteIdRef.current;
+          if (targetId) {
+            setSnapshot((prev) => ({
+              ...prev,
+              notes: prev.notes.map((n) =>
+                n.id === targetId && !n.segments.some((s) => s.id === ev.payload.id)
+                  ? { ...n, segments: [...n.segments, ev.payload] }
+                  : n
+              ),
+            }));
+          }
         }
       });
       const f4 = await listen<string>('live-transcript-error', (ev) => {
@@ -837,6 +850,7 @@ export const MainApp: React.FC = () => {
     setTranscribeError(null);
     setLiveManualNotes('');
     setLiveSegments([]);
+    recordingBaseManualNotesRef.current = '';
     if (!isTauriRuntime()) {
       const note = createEmptyNote(recordingSpaceId);
       note.title = '';
@@ -872,6 +886,7 @@ export const MainApp: React.FC = () => {
     realtimeWasUsedRef.current = false;
     setTranscribeError(null);
     setLiveSegments([]);
+    recordingBaseManualNotesRef.current = activeNote?.manual_notes ?? '';
     setRecordingNoteId(activeNote?.id || activeNoteId);
     if (!isTauriRuntime()) return;
     try {
@@ -888,7 +903,41 @@ export const MainApp: React.FC = () => {
     }
   };
 
+  const flushLiveManualNotes = useCallback(() => {
+    if (liveManualNotesTimerRef.current) {
+      clearTimeout(liveManualNotesTimerRef.current);
+      liveManualNotesTimerRef.current = null;
+    }
+    if (!liveManualNotesDirtyRef.current) return;
+    liveManualNotesDirtyRef.current = false;
+    const targetId = recordingNoteIdRef.current;
+    if (!targetId) return;
+    const target = snapshotRef.current.notes.find((n) => n.id === targetId);
+    if (!target) return;
+    const nextManual = [recordingBaseManualNotesRef.current, liveManualNotesRef.current]
+      .filter(Boolean)
+      .join('\n');
+    if (nextManual === target.manual_notes) return;
+    const updated: Note = {
+      ...target,
+      manual_notes: nextManual,
+      updated_at: new Date().toISOString(),
+    };
+    setSnapshot((prev) => ({
+      ...prev,
+      notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
+    }));
+    if (isTauriRuntime()) {
+      void apiSaveNote(updated).catch(() => {});
+    }
+  }, []);
+
   const handleStopAndFinish = async () => {
+    if (liveManualNotesTimerRef.current) {
+      clearTimeout(liveManualNotesTimerRef.current);
+      liveManualNotesTimerRef.current = null;
+    }
+    liveManualNotesDirtyRef.current = false;
     lastFallbackNoticeRef.current = null;
     const isVoiceTyping = voiceTypingRef.current;
     const finalStatus = isTauriRuntime() ? await apiStopRecording() : recStatus;
@@ -900,18 +949,26 @@ export const MainApp: React.FC = () => {
     const capturedLiveSegments = [...liveSegments];
     const realtimeUsed = realtimeWasUsedRef.current || capturedLiveSegments.length > 0;
     const hasTempWav = Boolean(finalStatus.temp_wav_path);
+    const mergedSegments = existing
+      ? (() => {
+          if (capturedLiveSegments.length === 0) return existing.segments;
+          const existingIds = new Set(existing.segments.map((s) => s.id));
+          const additions = capturedLiveSegments.filter((s) => !existingIds.has(s.id));
+          return additions.length > 0 ? [...existing.segments, ...additions] : existing.segments;
+        })()
+      : capturedLiveSegments;
+    const mergedManualNotes = existing
+      ? liveManualNotes
+        ? [recordingBaseManualNotesRef.current, liveManualNotes].filter(Boolean).join('\n')
+        : existing.manual_notes
+      : liveManualNotes;
     const targetNote: Note = existing
       ? {
           ...existing,
           title: existing.title.trim() ? existing.title : t('録音ノート {0}', [nowStr]),
           duration_sec: existing.duration_sec + Math.round(finalStatus.elapsed_ms / 1000),
-          manual_notes: liveManualNotes
-            ? [existing.manual_notes, liveManualNotes].filter(Boolean).join('\n')
-            : existing.manual_notes,
-          segments:
-            capturedLiveSegments.length > 0
-              ? [...existing.segments, ...capturedLiveSegments]
-              : existing.segments,
+          manual_notes: mergedManualNotes,
+          segments: mergedSegments,
           // Keep temp_wav_path untouched until apiTranscribeRecording completes & retains it
           audio_path: hasTempWav ? existing.audio_path || null : existing.audio_path || null,
           updated_at: new Date().toISOString(),
@@ -1148,7 +1205,10 @@ export const MainApp: React.FC = () => {
   };
 
   useEffect(() => {
-    const flush = () => void flushPendingNote();
+    const flush = () => {
+      flushLiveManualNotes();
+      void flushPendingNote();
+    };
     const syncVisibilityClass = () => {
       if (typeof document !== 'undefined') {
         document.documentElement.classList.toggle('app-hidden', document.visibilityState === 'hidden');
@@ -1160,8 +1220,8 @@ export const MainApp: React.FC = () => {
       if (document.visibilityState === 'hidden') {
         flush();
       } else if (isTauriRuntime()) {
-        // 60秒定期ポーリング廃止に伴い、アプリ復帰時に差分同期を実行
-        void apiSyncNow().catch(() => {});
+        // 60秒定期ポーリング廃止に伴い、アプリ復帰時に差分同期を実行（3秒pollと排他共有）
+        void runRealtimeSync();
       }
     };
     window.addEventListener('beforeunload', flush);
@@ -1174,9 +1234,9 @@ export const MainApp: React.FC = () => {
       if (typeof document !== 'undefined') {
         document.documentElement.classList.remove('app-hidden');
       }
-      void flushPendingNote();
+      flush();
     };
-  }, [flushPendingNote]);
+  }, [flushLiveManualNotes, flushPendingNote, runRealtimeSync]);
 
   const handleCreateManualNote = async (folderId?: string) => {
     const note = createEmptyNote(folderId || recordingSpaceId || 'personal');
@@ -1993,7 +2053,15 @@ export const MainApp: React.FC = () => {
             realtimeSupported={Boolean(
               models.find((m) => m.id === snapshot.settings.active_asr_model_id)?.supports_realtime
             )}
-            onChangeManualNotes={setLiveManualNotes}
+            onChangeManualNotes={(val) => {
+              setLiveManualNotes(val);
+              liveManualNotesRef.current = val;
+              liveManualNotesDirtyRef.current = true;
+              if (liveManualNotesTimerRef.current) clearTimeout(liveManualNotesTimerRef.current);
+              liveManualNotesTimerRef.current = setTimeout(() => {
+                flushLiveManualNotes();
+              }, 600);
+            }}
             onPause={async () => {
               if (isTauriRuntime()) setRecStatus(await apiPauseRecording());
             }}
