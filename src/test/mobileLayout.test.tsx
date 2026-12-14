@@ -957,3 +957,50 @@ describe('mobile portrait minimal recording pill with volume bars and resume but
     }
   });
 });
+
+describe('portrait topbar search button stays compact icon-sized', () => {
+  const expectCompactIconRule = (block: string) => {
+    expect(block).toMatch(/flex:\s*0 0 var\(--control-icon\)/);
+    expect(block).toMatch(/width:\s*var\(--control-icon\)/);
+    expect(block).toMatch(/min-width:\s*var\(--control-icon\)/);
+    expect(block).toMatch(/max-width:\s*var\(--control-icon\)/);
+    expect(block).toMatch(/height:\s*var\(--control-icon\)/);
+    expect(block).toMatch(/min-height:\s*var\(--control-icon\)/);
+  };
+
+  it('resets flex-grow, flex-basis, min-width, max-width, and min-height on .topbar-search in mobile and <=639px rules', () => {
+    const mobileSearchBlock =
+      mobileCss.match(/\.app-shell\.mobile\s+\.topbar-search\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expectCompactIconRule(mobileSearchBlock);
+
+    const media639Block =
+      baseCss.match(/@media\s*\(max-width:\s*639px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    const narrowSearchBlock =
+      media639Block.match(/\.topbar-search\s*\{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
+    expectCompactIconRule(narrowSearchBlock);
+
+    expect(mobileCss).toMatch(/\.app-shell\.mobile\s+\.topbar-search\s+span\s*\{[\s\S]*display:\s*none/);
+    expect(media639Block).toMatch(/\.topbar-search\s+span\s*\{[\s\S]*display:\s*none/);
+  });
+
+  it('keeps desktop and narrow-landscape search bar sizing intact', () => {
+    const baseSearchBlock = baseCss.match(/\n\.topbar-search\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(baseSearchBlock).toMatch(/flex:\s*0 1 340px/);
+    expect(baseSearchBlock).toMatch(/max-width:\s*340px/);
+
+    const media900Block =
+      baseCss.match(/@media\s*\(max-width:\s*900px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    const narrowLandscapeSearch =
+      media900Block.match(/\.topbar-search\s*\{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
+    expect(narrowLandscapeSearch).toMatch(/flex:\s*1 1 180px/);
+    expect(narrowLandscapeSearch).toMatch(/min-width:\s*96px/);
+  });
+
+  it('renders the topbar search button inside .app-shell.mobile .topbar', () => {
+    setMobileViewport(true);
+    const { container } = render(<App />);
+    const searchBtn = screen.getByRole('button', { name: 'ノートや会話を検索' });
+    expect(container.querySelector('.app-shell.mobile .topbar')?.contains(searchBtn)).toBe(true);
+    expect(searchBtn).toHaveClass('topbar-search');
+  });
+});

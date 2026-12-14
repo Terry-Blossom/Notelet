@@ -102,9 +102,12 @@ html.android-runtime .main-area {
 }
 
 .app-shell.mobile .topbar-search {
+  flex: 0 0 var(--control-icon);
   width: var(--control-icon);
+  min-width: var(--control-icon);
+  max-width: var(--control-icon);
   height: var(--control-icon);
-  flex-shrink: 0;
+  min-height: var(--control-icon);
   padding: 0;
   justify-content: center;
   border-radius: var(--radius-sm);
