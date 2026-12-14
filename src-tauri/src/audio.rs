@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(crate) const SILENCE_RMS_THRESHOLD: f64 = 0.002;
+pub(crate) const SILENT_WARNING_DURATION: Duration = Duration::from_secs(6);
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const ANDROID_MIN_PLAYBACK_CAPTURE_API: u32 = 29;
 /// Both モードでマイクと本体音声のタイムラインを揃える際に許容する最大スキュー（100ms @ 16kHz）。
@@ -23,6 +24,81 @@ pub const DUAL_MIX_MAX_SKEW_SAMPLES: usize = 1_600;
 
 pub(crate) fn is_silent_rms(rms: f64) -> bool {
     rms < SILENCE_RMS_THRESHOLD
+}
+
+fn update_silent_warning(rt: &mut RecordingRuntime, rms: f32, now: Instant) {
+    if is_silent_rms(rms as f64) {
+        if let Some(since) = rt.silent_since {
+            if now.saturating_duration_since(since) >= SILENT_WARNING_DURATION {
+                rt.is_silent_warning = true;
+            }
+        } else {
+            rt.silent_since = Some(now);
+        }
+    } else {
+        rt.silent_since = None;
+        rt.is_silent_warning = false;
+    }
+}
+
+fn apply_both_system_fallback(
+    rt: &mut RecordingRuntime,
+    mic_name: Option<&str>,
+    detail: String,
+) {
+    rt.source_mode = AudioSourceMode::Mic;
+    rt.fallback_reason = Some("capture_failed".to_string());
+    rt.fallback_detail = Some(detail);
+    if let Some(name) = mic_name {
+        if !name.is_empty() {
+            rt.device_name = name.to_string();
+        }
+    }
+}
+
+/// Linux の入力デバイス名一覧からシステム音声モニターのインデックスを選択する。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_linux_monitor_index(
+    input_names: &[String],
+    source_mode: &AudioSourceMode,
+    device_id: Option<&str>,
+    default_output_name: Option<&str>,
+) -> Option<usize> {
+    if *source_mode == AudioSourceMode::System {
+        if let Some(id) = device_id {
+            if id.starts_with("in:") {
+                let target_name = id.splitn(3, ':').nth(2).unwrap_or("");
+                if target_name.to_ascii_lowercase().contains("monitor") {
+                    if let Some(idx) = input_names.iter().position(|n| n == target_name) {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+    }
+    let default_out_lower = default_output_name.map(|n| n.to_ascii_lowercase());
+    if let Some(ref out_lower) = default_out_lower {
+        if let Some(idx) = input_names.iter().position(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("monitor") && lower.contains(out_lower)
+        }) {
+            return Some(idx);
+        }
+    }
+    input_names
+        .iter()
+        .position(|n| n.to_ascii_lowercase().contains("monitor"))
+}
+
+/// ソース切替時の `mic_stream_open` / `sys_stream_open` 状態を一貫更新する。
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_stream_open_after_switch(
+    want_mic: bool,
+    mic_opened: bool,
+    want_sys: bool,
+    sys_opened: bool,
+) -> (bool, bool) {
+    (want_mic && mic_opened, want_sys && sys_opened)
 }
 
 /// Android の API レベルから本体音声キャプチャ（AudioPlaybackCapture）の対応可否を判定する純粋関数。
@@ -724,51 +800,25 @@ impl AudioManager {
         let sys_device = if matches!(source_mode, AudioSourceMode::System | AudioSourceMode::Both) {
             let default_output_name = host
                 .default_output_device()
-                .and_then(|device| device.name().ok())
-                .map(|name| name.to_ascii_lowercase());
-            let selected_monitor = if source_mode == AudioSourceMode::System {
-                device_id.as_ref().and_then(|id| {
-                    if id.starts_with("in:") {
-                        let target_name = id.splitn(3, ':').nth(2).unwrap_or("");
-                        host.input_devices().ok().and_then(|mut it| {
-                            it.find(|d| {
-                                d.name().ok().as_deref() == Some(target_name)
-                                    && target_name.to_ascii_lowercase().contains("monitor")
-                            })
-                        })
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
+                .and_then(|device| device.name().ok());
+            let inputs: Vec<Device> = host
+                .input_devices()
+                .ok()
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            let input_names: Vec<String> = inputs
+                .iter()
+                .map(|d| d.name().unwrap_or_default())
+                .collect();
+            let picked_idx = select_linux_monitor_index(
+                &input_names,
+                &source_mode,
+                device_id.as_deref(),
+                default_output_name.as_deref(),
+            );
             Some(
-                selected_monitor
-                    .or_else(|| {
-                        host.input_devices().ok().and_then(|mut devices| {
-                            devices.find(|device| {
-                                let Ok(name) = device.name() else {
-                                    return false;
-                                };
-                                let name = name.to_ascii_lowercase();
-                                name.contains("monitor")
-                                    && default_output_name
-                                        .as_ref()
-                                        .is_some_and(|output| name.contains(output))
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        host.input_devices().ok().and_then(|mut devices| {
-                            devices.find(|device| {
-                                device
-                                    .name()
-                                    .map(|name| name.to_ascii_lowercase().contains("monitor"))
-                                    .unwrap_or(false)
-                            })
-                        })
-                    })
+                picked_idx
+                    .and_then(|idx| inputs.into_iter().nth(idx))
                     .ok_or_else(|| {
                         "システム音声のモニターデバイスが見つかりません。PipeWire/PulseAudio のモニター入力を有効にしてください。".to_string()
                     })?,
@@ -901,10 +951,10 @@ impl AudioManager {
             #[cfg(not(target_os = "android"))]
             let sys_queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
             let mut streams: Vec<Stream> = Vec::new();
-            #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
             let mut active_mode = initial_mode;
-            #[cfg(target_os = "android")]
             let mut mic_stream_open = false;
+            let mut sys_stream_open = false;
+            let mut current_mic_name: Option<String> = None;
 
             if let Some(ref mdev) = mic_device {
                 match build_resampled_stream(mdev, false, Arc::clone(&mic_queue), Arc::clone(&paused_flag), Arc::clone(&runtime)) {
@@ -921,10 +971,8 @@ impl AudioManager {
                             return;
                         }
                         streams.push(s);
-                        #[cfg(target_os = "android")]
-                        {
-                            mic_stream_open = true;
-                        }
+                        mic_stream_open = true;
+                        current_mic_name = Some(mdev.name().unwrap_or_else(|_| "マイク".to_string()));
                     }
                     Err(e) => {
                         let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -950,31 +998,52 @@ impl AudioManager {
                 ) {
                     Ok(s) => {
                         if let Err(e) = s.play() {
+                            eprintln!("[audio] system audio stream play failed (mode={active_mode:?}): {e}");
                             if active_mode == AudioSourceMode::System {
                                 let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 rt.state = "error".to_string();
                                 rt.error_message = Some(format!("本体音声ストリーム開始に失敗: {e}"));
                                 return;
+                            } else {
+                                active_mode = AudioSourceMode::Mic;
+                                let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                apply_both_system_fallback(
+                                    &mut rt,
+                                    current_mic_name.as_deref(),
+                                    format!("system_stream_play_failed: {e}"),
+                                );
                             }
                         } else {
                             streams.push(s);
+                            sys_stream_open = true;
                         }
                     }
                     Err(e) => {
+                        eprintln!("[audio] system audio stream open failed (mode={active_mode:?}): {e}");
                         if active_mode == AudioSourceMode::System {
                             let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
                             rt.state = "error".to_string();
                             rt.error_message = Some(e);
                             return;
+                        } else {
+                            active_mode = AudioSourceMode::Mic;
+                            let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            apply_both_system_fallback(
+                                &mut rt,
+                                current_mic_name.as_deref(),
+                                format!("system_stream_open_failed: {e}"),
+                            );
                         }
                     }
                 }
             }
 
             let mut last_tick = Instant::now();
-            let stream_started = Instant::now();
+            let mut active_stream_started = Instant::now();
             let mut mic_sample_count = 0usize;
             let mut sys_sample_count = 0usize;
+            let mut segment_mic_samples = 0usize;
+            let mut segment_sys_samples = 0usize;
             let mut mic_no_samples_reported = false;
             let mut sys_no_samples_reported = false;
             let mut last_flush = Instant::now();
@@ -990,6 +1059,7 @@ impl AudioManager {
                     .take()
                 {
                     streams.clear();
+                    current_mic_name = None;
                     if let Ok(mut mq) = mic_queue.lock() {
                         mq.clear();
                     }
@@ -1000,6 +1070,9 @@ impl AudioManager {
                     let want_mic = matches!(next_mode, AudioSourceMode::Mic | AudioSourceMode::Both);
                     let want_sys = matches!(next_mode, AudioSourceMode::System | AudioSourceMode::Both);
                     let mut new_dev_name = String::new();
+                    let mut mic_opened = false;
+                    let mut sys_opened = false;
+                    let mut sys_fallback_detail: Option<String> = None;
 
                     if want_mic {
                         let mdev = if let Some(ref d_str) = next_did {
@@ -1017,18 +1090,31 @@ impl AudioManager {
                             switch_host.default_input_device()
                         };
                         if let Some(mdev) = mdev {
-                            new_dev_name = mdev.name().unwrap_or_else(|_| "Microphone".to_string());
-                            if let Ok(s) = build_resampled_stream(
+                            let mname = mdev.name().unwrap_or_else(|_| "Microphone".to_string());
+                            new_dev_name = mname.clone();
+                            match build_resampled_stream(
                                 &mdev,
                                 false,
                                 Arc::clone(&mic_queue),
                                 Arc::clone(&paused_flag),
                                 Arc::clone(&runtime),
                             ) {
-                                if s.play().is_ok() {
-                                    streams.push(s);
+                                Ok(s) => match s.play() {
+                                    Ok(()) => {
+                                        streams.push(s);
+                                        mic_opened = true;
+                                        current_mic_name = Some(mname);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[audio] switch_source mic play failed: {e}");
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!("[audio] switch_source mic open failed: {e}");
                                 }
                             }
+                        } else {
+                            eprintln!("[audio] switch_source found no microphone device");
                         }
                     }
 
@@ -1038,22 +1124,23 @@ impl AudioManager {
                         let sdev = {
                             let default_output_name = switch_host
                                 .default_output_device()
-                                .and_then(|d| d.name().ok())
-                                .map(|n| n.to_ascii_lowercase());
-                            switch_host
+                                .and_then(|d| d.name().ok());
+                            let inputs: Vec<Device> = switch_host
                                 .input_devices()
                                 .ok()
-                                .and_then(|it| {
-                                    let list: Vec<Device> = it.collect();
-                                    list.into_iter().find(|d| {
-                                        let lower = d.name().unwrap_or_default().to_ascii_lowercase();
-                                        lower.contains(".monitor")
-                                            && default_output_name
-                                                .as_ref()
-                                                .map(|dn| lower.contains(dn))
-                                                .unwrap_or(true)
-                                    })
-                                })
+                                .map(|it| it.collect())
+                                .unwrap_or_default();
+                            let input_names: Vec<String> = inputs
+                                .iter()
+                                .map(|d| d.name().unwrap_or_default())
+                                .collect();
+                            select_linux_monitor_index(
+                                &input_names,
+                                &next_mode,
+                                next_did.as_deref(),
+                                default_output_name.as_deref(),
+                            )
+                            .and_then(|idx| inputs.into_iter().nth(idx))
                         };
                         #[cfg(not(target_os = "linux"))]
                         let sdev = {
@@ -1083,25 +1170,67 @@ impl AudioManager {
                             } else {
                                 new_dev_name = format!("{new_dev_name} + {sname}");
                             }
-                            if let Ok(s) = build_resampled_stream(
+                            match build_resampled_stream(
                                 &sdev,
                                 !cfg!(target_os = "linux"),
                                 Arc::clone(&sys_queue),
                                 Arc::clone(&paused_flag),
                                 Arc::clone(&runtime),
                             ) {
-                                if s.play().is_ok() {
-                                    streams.push(s);
+                                Ok(s) => match s.play() {
+                                    Ok(()) => {
+                                        streams.push(s);
+                                        sys_opened = true;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[audio] switch_source system play failed: {e}");
+                                        sys_fallback_detail =
+                                            Some(format!("system_stream_play_failed: {e}"));
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!("[audio] switch_source system open failed: {e}");
+                                    sys_fallback_detail =
+                                        Some(format!("system_stream_open_failed: {e}"));
                                 }
                             }
+                        } else {
+                            eprintln!("[audio] switch_source found no system audio device");
+                            sys_fallback_detail = Some("system_device_not_found".to_string());
                         }
                     }
 
-                    active_mode = next_mode.clone();
+                    (mic_stream_open, sys_stream_open) =
+                        compute_stream_open_after_switch(want_mic, mic_opened, want_sys, sys_opened);
+                    active_stream_started = Instant::now();
+                    segment_mic_samples = 0;
+                    segment_sys_samples = 0;
+                    mic_no_samples_reported = false;
+                    sys_no_samples_reported = false;
+
                     let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
-                    rt.source_mode = next_mode;
-                    if !new_dev_name.is_empty() {
-                        rt.device_name = new_dev_name;
+                    rt.silent_since = Some(now);
+                    rt.is_silent_warning = false;
+                    if let Some(detail) = sys_fallback_detail {
+                        if next_mode == AudioSourceMode::Both {
+                            active_mode = AudioSourceMode::Mic;
+                            apply_both_system_fallback(
+                                &mut rt,
+                                current_mic_name.as_deref(),
+                                detail,
+                            );
+                        } else {
+                            active_mode = next_mode.clone();
+                            rt.source_mode = next_mode;
+                            rt.state = "error".to_string();
+                            rt.error_message = Some(format!("本体音声ストリーム開始に失敗: {detail}"));
+                        }
+                    } else {
+                        active_mode = next_mode.clone();
+                        rt.source_mode = next_mode;
+                        if !new_dev_name.is_empty() {
+                            rt.device_name = new_dev_name;
+                        }
                     }
                 }
 
@@ -1152,6 +1281,7 @@ impl AudioManager {
                                 Ok((s, mname)) => {
                                     streams.push(s);
                                     mic_stream_open = true;
+                                    current_mic_name = Some(mname.clone());
                                     let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
                                     rt.device_name = mname;
                                 }
@@ -1164,7 +1294,9 @@ impl AudioManager {
                             }
                         } else {
                             let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(m) = mic_device.as_ref() {
+                            if let Some(ref mname) = current_mic_name {
+                                rt.device_name = mname.clone();
+                            } else if let Some(m) = mic_device.as_ref() {
                                 rt.device_name = m.name().unwrap_or_else(|_| "マイク".to_string());
                             }
                         }
@@ -1200,18 +1332,21 @@ impl AudioManager {
                 };
                 mic_sample_count += drained_mic;
                 sys_sample_count += drained_sys;
+                segment_mic_samples += drained_mic;
+                segment_sys_samples += drained_sys;
 
-                let has_sys_source = sys_device.is_some()
+                let has_mic_source = mic_stream_open;
+                let has_sys_source = sys_stream_open
                     || (cfg!(target_os = "android")
                         && matches!(active_mode, AudioSourceMode::System | AudioSourceMode::Both));
-                if stream_started.elapsed() >= Duration::from_secs(2) {
-                    if mic_device.is_some() && mic_sample_count == 0 && !mic_no_samples_reported {
+                if active_stream_started.elapsed() >= Duration::from_secs(2) {
+                    if has_mic_source && segment_mic_samples == 0 && !mic_no_samples_reported {
                         eprintln!(
                             "[audio] no microphone samples received after 2s; total_samples={mic_sample_count}"
                         );
                         mic_no_samples_reported = true;
                     }
-                    if has_sys_source && sys_sample_count == 0 && !sys_no_samples_reported {
+                    if has_sys_source && segment_sys_samples == 0 && !sys_no_samples_reported {
                         eprintln!(
                             "[audio] no system-audio samples received after 2s; total_samples={sys_sample_count}"
                         );
@@ -1227,13 +1362,15 @@ impl AudioManager {
                 }
 
                 if mixed.samples.is_empty() {
-                    // In System mode when nothing is playing, loopback may produce no packets
+                    // In System mode when nothing is playing, loopback may produce no packets;
+                    // still advance silent_since so the user sees a warning on sustained silence.
+                    let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
                     if active_mode == AudioSourceMode::System {
-                        let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
                         rt.level_rms = 0.0;
                         rt.waveform.remove(0);
                         rt.waveform.push(0.0);
                     }
+                    update_silent_warning(&mut rt, 0.0, now);
                     continue;
                 }
 
@@ -1289,6 +1426,21 @@ impl AudioManager {
         source_mode: AudioSourceMode,
         device_id: Option<String>,
     ) -> Result<RecordingStatus, String> {
+        self.switch_source_with_decision(
+            FallbackDecision {
+                effective_mode: source_mode,
+                fallback_reason_code: None,
+                fallback_detail: None,
+            },
+            device_id,
+        )
+    }
+
+    pub fn switch_source_with_decision(
+        &mut self,
+        decision: FallbackDecision,
+        device_id: Option<String>,
+    ) -> Result<RecordingStatus, String> {
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if rt.state != "recording" && rt.state != "paused" {
             return Err("録音中ではありません。".to_string());
@@ -1296,10 +1448,10 @@ impl AudioManager {
         *self
             .pending_source_switch
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((source_mode.clone(), device_id));
-        rt.source_mode = source_mode;
-        rt.fallback_reason = None;
-        rt.fallback_detail = None;
+            .unwrap_or_else(|e| e.into_inner()) = Some((decision.effective_mode.clone(), device_id));
+        rt.source_mode = decision.effective_mode;
+        rt.fallback_reason = decision.fallback_reason_code.map(str::to_string);
+        rt.fallback_detail = decision.fallback_detail;
         Ok(rt.to_status())
     }
 
@@ -1559,18 +1711,7 @@ fn process_16k_samples(
         rt.level_rms = rms;
         rt.waveform.remove(0);
         rt.waveform.push(visual);
-        if is_silent_rms(rms as f64) {
-            if let Some(since) = rt.silent_since {
-                if since.elapsed() >= Duration::from_secs(6) {
-                    rt.is_silent_warning = true;
-                }
-            } else {
-                rt.silent_since = Some(Instant::now());
-            }
-        } else {
-            rt.silent_since = None;
-            rt.is_silent_warning = false;
-        }
+        update_silent_warning(&mut rt, rms, Instant::now());
     }
 }
 
@@ -2020,5 +2161,152 @@ mod tests {
         let without_id = super::build_temp_recording_filename(None);
         assert!(without_id.starts_with("rec_"));
         assert!(without_id.ends_with(".wav"));
+    }
+
+    #[test]
+    fn silent_warning_triggers_on_sustained_zero_packets_and_resets_on_audio() {
+        let mut rt = super::RecordingRuntime::default();
+        let t0 = std::time::Instant::now();
+        rt.silent_since = Some(t0);
+
+        super::update_silent_warning(&mut rt, 0.0, t0 + std::time::Duration::from_secs(5));
+        assert!(!rt.is_silent_warning);
+
+        super::update_silent_warning(&mut rt, 0.0, t0 + super::SILENT_WARNING_DURATION);
+        assert!(rt.is_silent_warning);
+
+        super::update_silent_warning(&mut rt, 0.05, t0 + std::time::Duration::from_secs(7));
+        assert!(!rt.is_silent_warning);
+        assert!(rt.silent_since.is_none());
+
+        // Subsequent zero packet starts a fresh silence timer instead of warning immediately.
+        let t1 = t0 + std::time::Duration::from_secs(8);
+        super::update_silent_warning(&mut rt, 0.0, t1);
+        assert!(!rt.is_silent_warning);
+        assert_eq!(rt.silent_since, Some(t1));
+        super::update_silent_warning(&mut rt, 0.0, t1 + super::SILENT_WARNING_DURATION);
+        assert!(rt.is_silent_warning);
+    }
+
+    #[test]
+    fn both_system_fallback_populates_reason_detail_and_mic_device() {
+        let mut rt = super::RecordingRuntime {
+            state: "recording".to_string(),
+            source_mode: AudioSourceMode::Both,
+            device_name: "Mic + Speaker".to_string(),
+            ..super::RecordingRuntime::default()
+        };
+        super::apply_both_system_fallback(
+            &mut rt,
+            Some("Built-in Mic"),
+            "system_stream_play_failed: busy".to_string(),
+        );
+        assert_eq!(rt.source_mode, AudioSourceMode::Mic);
+        assert_eq!(rt.fallback_reason.as_deref(), Some("capture_failed"));
+        assert_eq!(
+            rt.fallback_detail.as_deref(),
+            Some("system_stream_play_failed: busy")
+        );
+        assert_eq!(rt.device_name, "Built-in Mic");
+    }
+
+    #[test]
+    fn switch_source_with_decision_preserves_fallback_contract() {
+        let mut mgr = super::AudioManager::new();
+        {
+            let mut rt = mgr.runtime.lock().unwrap();
+            rt.state = "recording".to_string();
+            rt.source_mode = AudioSourceMode::Both;
+        }
+        let status = mgr
+            .switch_source_with_decision(
+                FallbackDecision {
+                    effective_mode: AudioSourceMode::Mic,
+                    fallback_reason_code: Some("permission_denied"),
+                    fallback_detail: Some("user_cancelled".to_string()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(status.source_mode, AudioSourceMode::Mic);
+        assert_eq!(status.fallback_reason.as_deref(), Some("permission_denied"));
+        assert_eq!(status.fallback_detail.as_deref(), Some("user_cancelled"));
+
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["source_mode"], "mic");
+        assert_eq!(json["fallback_reason"], "permission_denied");
+        assert_eq!(json["fallback_detail"], "user_cancelled");
+
+        // Explicit switch without fallback clears previous fallback reason/detail.
+        let cleared = mgr.switch_source(AudioSourceMode::Mic, None).unwrap();
+        assert_eq!(cleared.fallback_reason, None);
+        assert_eq!(cleared.fallback_detail, None);
+    }
+
+    #[test]
+    fn stream_open_flags_track_source_switches_accurately() {
+        // Mic/Both -> System: mic_stream_open must become false so revocation reopens mic.
+        assert_eq!(
+            super::compute_stream_open_after_switch(false, false, true, false),
+            (false, false)
+        );
+        // System -> Both: mic_stream_open becomes true when mic succeeds (no double open).
+        assert_eq!(
+            super::compute_stream_open_after_switch(true, true, true, false),
+            (true, false)
+        );
+        // System -> Both when mic open fails: stays false.
+        assert_eq!(
+            super::compute_stream_open_after_switch(true, false, true, true),
+            (false, true)
+        );
+        // Mic -> Both when both succeed.
+        assert_eq!(
+            super::compute_stream_open_after_switch(true, true, true, true),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn linux_monitor_selection_matches_start_inner_parity() {
+        let inputs = vec![
+            "alsa_input.usb-mic".to_string(),
+            "alsa_output.headphones.monitor".to_string(),
+            "bluez_output.speaker_monitor".to_string(),
+        ];
+        // Explicit System device_id containing "monitor" (even without ".monitor").
+        assert_eq!(
+            super::select_linux_monitor_index(
+                &inputs,
+                &AudioSourceMode::System,
+                Some("in:2:bluez_output.speaker_monitor"),
+                Some("headphones"),
+            ),
+            Some(2)
+        );
+        // Both mode ignores explicit input device_id and prefers default output monitor.
+        assert_eq!(
+            super::select_linux_monitor_index(
+                &inputs,
+                &AudioSourceMode::Both,
+                Some("in:2:bluez_output.speaker_monitor"),
+                Some("headphones"),
+            ),
+            Some(1)
+        );
+        // Fallback picks any device containing "monitor" even when default output does not match.
+        let fallback_inputs = vec![
+            "alsa_input.usb-mic".to_string(),
+            "virtual_loopback_monitor".to_string(),
+        ];
+        assert_eq!(
+            super::select_linux_monitor_index(
+                &fallback_inputs,
+                &AudioSourceMode::System,
+                None,
+                Some("missing_sink"),
+            ),
+            Some(1)
+        );
     }
 }

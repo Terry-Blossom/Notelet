@@ -8,11 +8,11 @@ use crate::models::{
 use crate::storage;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
 pub const REMOTE_RECORDING_STALE_SECS: i64 = 180;
@@ -504,12 +504,323 @@ pub struct SyncCycleResult {
     pub snapshot: AppDataSnapshot,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
+    pub changed: bool,
+}
+
+fn initialized_schemas() -> &'static Mutex<HashSet<String>> {
+    static SCHEMAS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SCHEMAS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn invalidate_schema_cache() {
+    initialized_schemas()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// ハッシュ化された非機密設定からスキーマ初期化キャッシュキーを生成する（トークン類は含めない）。
+fn schema_cache_key(settings: &AppSettings) -> String {
+    use sha2::{Digest, Sha256};
+    let provider_id = normalize_provider_id(&settings.sync_provider);
+    let mut hasher = Sha256::new();
+    hasher.update(provider_id.as_bytes());
+    hasher.update([0u8]);
+    for (k, v) in &settings.sync_values {
+        hasher.update(k.as_bytes());
+        hasher.update(*b"=");
+        hasher.update(v.as_bytes());
+        hasher.update([0u8]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn is_no_such_table_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("no such table")
+}
+
+async fn ensure_schema_cached(
+    cache: &Mutex<HashSet<String>>,
+    schema_key: &str,
+    provider: &dyn SyncProvider,
+) -> Result<(), String> {
+    let already = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(schema_key);
+    if already {
+        return Ok(());
+    }
+    provider.ensure_schema().await?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(schema_key.to_string());
+    Ok(())
+}
+
+async fn run_with_schema_retry<T, F, Fut>(
+    cache: &Mutex<HashSet<String>>,
+    schema_key: &str,
+    provider: &dyn SyncProvider,
+    mut op: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    match op().await {
+        Ok(val) => Ok(val),
+        Err(err) if is_no_such_table_error(&err) => {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(schema_key);
+            provider.ensure_schema().await?;
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(schema_key.to_string());
+            op().await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn compute_chats_fingerprint(
+    chat_history: &[ChatHistoryItem],
+    popup_chat_sessions: &[PopupChatSession],
+) -> String {
+    let mut chat_fp =
+        String::with_capacity((chat_history.len() + popup_chat_sessions.len()) * 40);
+    for item in chat_history {
+        chat_fp.push_str("history:");
+        chat_fp.push_str(&item.id);
+        chat_fp.push('|');
+        chat_fp.push_str(&item.timestamp);
+        chat_fp.push(';');
+    }
+    for session in popup_chat_sessions {
+        chat_fp.push_str("popup:");
+        chat_fp.push_str(&session.id);
+        chat_fp.push('|');
+        chat_fp.push_str(&session.updated_at);
+        chat_fp.push(';');
+    }
+    chat_fp
 }
 
 pub fn sync_cycle_mutex() -> &'static tokio::sync::Mutex<()> {
-    static SYNC_CYCLE_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-        std::sync::OnceLock::new();
+    static SYNC_CYCLE_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     SYNC_CYCLE_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn apply_sync_changes(
+    guard: &mut AppDataSnapshot,
+    settings: &AppSettings,
+    local_device_id: &str,
+    push_batch: &[RemoteNote],
+    pulled: Vec<RemoteNote>,
+    pulled_chats: Vec<RemoteChatRecord>,
+    presences: Option<Vec<PresenceInfo>>,
+) -> bool {
+    let mut merged_chats: HashMap<String, Vec<PopupChatSession>> = HashMap::new();
+    let mut did_change = false;
+    let now_synced = utc_now_rfc3339();
+
+    for note in &mut guard.notes {
+        if (note.sync.status == "local"
+            || note.sync.status == "pending"
+            || note.sync.status == "failed")
+            && push_batch.iter().any(|r| r.id == note.id && !r.deleted)
+        {
+            note.sync.status = "synced".to_string();
+            note.sync.error = None;
+            note.sync.last_synced_at = Some(now_synced.clone());
+            clear_sync_retry(note);
+            if settings.cloud_only_mode && sync_configured(settings) {
+                strip_cloud_only_local_body(note);
+            }
+            did_change = true;
+        }
+    }
+
+    for remote in pulled {
+        if remote.deleted {
+            let notes_before = guard.notes.len();
+            let deleted_before = guard.deleted_notes.len();
+            guard.notes.retain(|n| n.id != remote.id);
+            guard.deleted_notes.retain(|d| d.note_id != remote.id);
+            if guard.notes.len() != notes_before || guard.deleted_notes.len() != deleted_before {
+                did_change = true;
+            }
+            continue;
+        }
+        if let Some(existing) = guard.notes.iter_mut().find(|n| n.id == remote.id) {
+            if !should_apply_remote_note(existing, &remote) {
+                continue;
+            }
+            let mut chats = Vec::new();
+            apply_remote_payload(existing, &remote.payload, &mut chats);
+            if !chats.is_empty() {
+                merged_chats.insert(existing.id.clone(), chats);
+            }
+            existing.sync.status = "synced".to_string();
+            existing.sync.error = None;
+            existing.sync.last_synced_at = Some(remote.updated_at.clone());
+            clear_sync_retry(existing);
+            if settings.cloud_only_mode {
+                strip_cloud_only_local_body(existing);
+            }
+            did_change = true;
+        } else {
+            let mut note = Note {
+                id: remote.id.clone(),
+                title: String::new(),
+                created_at: remote.updated_at.clone(),
+                updated_at: remote.updated_at.clone(),
+                duration_sec: 0,
+                folder_id: "personal".to_string(),
+                tags: Vec::new(),
+                participants: Vec::new(),
+                manual_notes: String::new(),
+                segments: Vec::new(),
+                summary: String::new(),
+                decisions: Vec::new(),
+                action_items: Vec::new(),
+                follow_up_draft: String::new(),
+                asr_model_id: settings.active_asr_model_id.clone(),
+                asr_provider_label: String::new(),
+                language: settings.language.clone(),
+                diarization_supported: false,
+                sync: Default::default(),
+                audio_path: None,
+                audio_encrypted: false,
+                storage_mode: if settings.cloud_only_mode {
+                    "cloud_only".to_string()
+                } else {
+                    "local".to_string()
+                },
+                pinned: false,
+                summary_history: Vec::new(),
+                transcribe_pending: false,
+                remote_recording: None,
+                imported_notion_page_id: None,
+            };
+            let mut chats = Vec::new();
+            apply_remote_payload(&mut note, &remote.payload, &mut chats);
+            if settings.cloud_only_mode {
+                strip_cloud_only_local_body(&mut note);
+            }
+            note.sync.status = "synced".to_string();
+            note.sync.last_synced_at = Some(remote.updated_at.clone());
+            if !chats.is_empty() {
+                merged_chats.insert(note.id.clone(), chats);
+            }
+            guard.notes.push(note);
+            did_change = true;
+        }
+    }
+
+    for (note_id, chats) in merged_chats {
+        if merge_note_chat_sessions(&mut guard.popup_chat_sessions, &note_id, chats) {
+            did_change = true;
+        }
+    }
+
+    // notelet_chats テーブルから取得したチャット履歴・全ポップアップチャットをマージ
+    if !pulled_chats.is_empty() {
+        let mut chats_changed = false;
+        let mut history_by_id: HashMap<String, ChatHistoryItem> = guard
+            .chat_history
+            .iter()
+            .cloned()
+            .map(|h| (h.id.clone(), h))
+            .collect();
+        let mut popup_by_id: HashMap<String, PopupChatSession> = guard
+            .popup_chat_sessions
+            .iter()
+            .cloned()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+
+        for rec in pulled_chats {
+            if rec.deleted {
+                if rec.kind == "history" {
+                    let raw_id = rec.id.strip_prefix("history:").unwrap_or(&rec.id);
+                    if history_by_id.remove(raw_id).is_some() {
+                        chats_changed = true;
+                    }
+                } else if rec.kind == "popup" {
+                    let raw_id = rec.id.strip_prefix("popup:").unwrap_or(&rec.id);
+                    if popup_by_id.remove(raw_id).is_some() {
+                        chats_changed = true;
+                    }
+                }
+                continue;
+            }
+            if rec.kind == "history" {
+                if let Ok(item) = serde_json::from_value::<ChatHistoryItem>(rec.payload) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        history_by_id.entry(item.id.clone())
+                    {
+                        e.insert(item);
+                        chats_changed = true;
+                    }
+                }
+            } else if rec.kind == "popup" {
+                if let Ok(session) = serde_json::from_value::<PopupChatSession>(rec.payload) {
+                    match popup_by_id.get(&session.id) {
+                        Some(cur)
+                            if cur.messages.len() > session.messages.len()
+                                || (cur.messages.len() == session.messages.len()
+                                    && cur.updated_at >= session.updated_at) => {}
+                        _ => {
+                            popup_by_id.insert(session.id.clone(), session);
+                            chats_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if chats_changed {
+            let mut next_history: Vec<ChatHistoryItem> = history_by_id.into_values().collect();
+            next_history.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            next_history.truncate(200);
+            guard.chat_history = next_history;
+
+            let mut next_popups: Vec<PopupChatSession> = popup_by_id.into_values().collect();
+            next_popups.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            next_popups.truncate(100);
+            guard.popup_chat_sessions = next_popups;
+            did_change = true;
+        }
+    }
+
+    if let Some(presences) = presences {
+        for note in &mut guard.notes {
+            let peer = presences
+                .iter()
+                .find(|p| p.note_id == note.id)
+                .filter(|p| presence_visible_to_peer(p, local_device_id, Utc::now()));
+            let next_rr = peer.map(|p| RemoteRecordingInfo {
+                device_id: p.device_id.clone(),
+                device_name: p.device_name.clone(),
+                note_id: p.note_id.clone(),
+                heartbeat_at: p.heartbeat_at.clone(),
+            });
+            if note.remote_recording != next_rr {
+                note.remote_recording = next_rr;
+                did_change = true;
+            }
+        }
+    }
+
+    if did_change {
+        guard.notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    }
+    did_change
 }
 
 pub async fn run_sync_cycle(
@@ -532,9 +843,11 @@ pub async fn run_sync_cycle(
 
     let provider_id = normalize_provider_id(&settings.sync_provider);
     if provider_id == "none" {
+        let mut changed = false;
         for note in &mut data.lock().unwrap_or_else(|e| e.into_inner()).notes {
             if note.sync.status == "pending" || note.sync.status == "failed" {
                 note.sync.status = "local".to_string();
+                changed = true;
             }
         }
         let snap = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -542,6 +855,7 @@ pub async fn run_sync_cycle(
             snapshot: snap,
             last_sync_at: storage::kv_get("last_sync_at")?.filter(|s| !s.trim().is_empty()),
             last_error: None,
+            changed,
         });
     }
 
@@ -556,8 +870,9 @@ pub async fn run_sync_cycle(
         } // keep explicit return for clarity
     };
 
-    let ensure = provider.ensure_schema().await;
-    if let Err(ref e) = ensure {
+    let schema_key = schema_cache_key(&settings);
+    let schema_cache = initialized_schemas();
+    if let Err(ref e) = ensure_schema_cached(schema_cache, &schema_key, provider.as_ref()).await {
         let _ = storage::kv_set("last_sync_error", e);
         return Err(e.clone());
     }
@@ -601,7 +916,12 @@ pub async fn run_sync_cycle(
         });
     }
 
-    if let Err(e) = provider.push_notes(&push_batch).await {
+    if let Err(e) =
+        run_with_schema_retry(schema_cache, &schema_key, provider.as_ref(), || {
+            provider.push_notes(&push_batch)
+        })
+        .await
+    {
         let _ = storage::kv_set("last_sync_error", &e);
         return Err(e);
     }
@@ -613,51 +933,58 @@ pub async fn run_sync_cycle(
     } else {
         None
     };
-    let (pulled, new_cursor) = provider
-        .pull_notes_since(cursor)
+    let (pulled, new_cursor) =
+        run_with_schema_retry(schema_cache, &schema_key, provider.as_ref(), || {
+            provider.pull_notes_since(cursor.clone())
+        })
         .await
         .inspect_err(|e| {
             let _ = storage::kv_set("last_sync_error", e);
         })?;
 
     // チャット履歴（ChatView）およびポップアップチャットセッション（全スコープ）の双方向同期
-    let mut chat_push_batch: Vec<RemoteChatRecord> = Vec::new();
-    for item in &chat_history {
-        if let Ok(payload) = serde_json::to_value(item) {
-            chat_push_batch.push(RemoteChatRecord {
-                id: format!("history:{}", item.id),
-                kind: "history".to_string(),
-                updated_at: item.timestamp.clone(),
-                deleted: false,
-                payload,
-            });
-        }
-    }
-    for session in &popup_chat_sessions {
-        if let Ok(payload) = serde_json::to_value(session) {
-            chat_push_batch.push(RemoteChatRecord {
-                id: format!("popup:{}", session.id),
-                kind: "popup".to_string(),
-                updated_at: session.updated_at.clone(),
-                deleted: false,
-                payload,
-            });
-        }
-    }
-    let mut chat_fp = String::with_capacity(chat_push_batch.len() * 40);
-    for r in &chat_push_batch {
-        chat_fp.push_str(&r.id);
-        chat_fp.push('|');
-        chat_fp.push_str(&r.updated_at);
-        chat_fp.push(';');
-    }
+    let chat_fp = compute_chats_fingerprint(&chat_history, &popup_chat_sessions);
     let prev_chat_fp = storage::kv_get("last_pushed_chats_fp").ok().flatten();
-    if prev_chat_fp.as_deref() != Some(chat_fp.as_str())
-        && provider.push_chats(&chat_push_batch).await.is_ok()
-    {
-        let _ = storage::kv_set("last_pushed_chats_fp", &chat_fp);
+    if prev_chat_fp.as_deref() != Some(chat_fp.as_str()) {
+        let mut chat_push_batch: Vec<RemoteChatRecord> =
+            Vec::with_capacity(chat_history.len() + popup_chat_sessions.len());
+        for item in &chat_history {
+            if let Ok(payload) = serde_json::to_value(item) {
+                chat_push_batch.push(RemoteChatRecord {
+                    id: format!("history:{}", item.id),
+                    kind: "history".to_string(),
+                    updated_at: item.timestamp.clone(),
+                    deleted: false,
+                    payload,
+                });
+            }
+        }
+        for session in &popup_chat_sessions {
+            if let Ok(payload) = serde_json::to_value(session) {
+                chat_push_batch.push(RemoteChatRecord {
+                    id: format!("popup:{}", session.id),
+                    kind: "popup".to_string(),
+                    updated_at: session.updated_at.clone(),
+                    deleted: false,
+                    payload,
+                });
+            }
+        }
+        if run_with_schema_retry(schema_cache, &schema_key, provider.as_ref(), || {
+            provider.push_chats(&chat_push_batch)
+        })
+        .await
+        .is_ok()
+        {
+            let _ = storage::kv_set("last_pushed_chats_fp", &chat_fp);
+        }
     }
-    let pulled_chats = provider.pull_chats().await.unwrap_or_default();
+    let pulled_chats =
+        run_with_schema_retry(schema_cache, &schema_key, provider.as_ref(), || {
+            provider.pull_chats()
+        })
+        .await
+        .unwrap_or_default();
 
     let presences = if notes_snapshot.is_empty() {
         None
@@ -665,180 +992,27 @@ pub async fn run_sync_cycle(
         provider.list_presence().await.ok()
     };
 
-    let mut merged_chats: HashMap<String, Vec<PopupChatSession>> = HashMap::new();
-
-    {
+    let did_change = {
         let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
-        let local_device_id = device_id.to_string();
-        let now_synced = utc_now_rfc3339();
-
-        for note in &mut guard.notes {
-            if (note.sync.status == "local"
-                || note.sync.status == "pending"
-                || note.sync.status == "failed")
-                && push_batch.iter().any(|r| r.id == note.id && !r.deleted)
-            {
-                note.sync.status = "synced".to_string();
-                note.sync.error = None;
-                note.sync.last_synced_at = Some(now_synced.clone());
-                clear_sync_retry(note);
-                if settings.cloud_only_mode && sync_configured(&settings) {
-                    strip_cloud_only_local_body(note);
-                }
-            }
+        let changed = apply_sync_changes(
+            &mut guard,
+            &settings,
+            device_id,
+            &push_batch,
+            pulled,
+            pulled_chats,
+            presences,
+        );
+        if changed {
+            storage::save_snapshot(&guard)?;
         }
-
-        for remote in pulled {
-            if remote.deleted {
-                guard.notes.retain(|n| n.id != remote.id);
-                guard.deleted_notes.retain(|d| d.note_id != remote.id);
-                continue;
-            }
-            if let Some(existing) = guard.notes.iter_mut().find(|n| n.id == remote.id) {
-                if !should_apply_remote_note(existing, &remote) {
-                    continue;
-                }
-                let mut chats = Vec::new();
-                apply_remote_payload(existing, &remote.payload, &mut chats);
-                if !chats.is_empty() {
-                    merged_chats.insert(existing.id.clone(), chats);
-                }
-                existing.sync.status = "synced".to_string();
-                existing.sync.error = None;
-                existing.sync.last_synced_at = Some(remote.updated_at.clone());
-                clear_sync_retry(existing);
-                if settings.cloud_only_mode {
-                    strip_cloud_only_local_body(existing);
-                }
-            } else {
-                let mut note = Note {
-                    id: remote.id.clone(),
-                    title: String::new(),
-                    created_at: remote.updated_at.clone(),
-                    updated_at: remote.updated_at.clone(),
-                    duration_sec: 0,
-                    folder_id: "personal".to_string(),
-                    tags: Vec::new(),
-                    participants: Vec::new(),
-                    manual_notes: String::new(),
-                    segments: Vec::new(),
-                    summary: String::new(),
-                    decisions: Vec::new(),
-                    action_items: Vec::new(),
-                    follow_up_draft: String::new(),
-                    asr_model_id: settings.active_asr_model_id.clone(),
-                    asr_provider_label: String::new(),
-                    language: settings.language.clone(),
-                    diarization_supported: false,
-                    sync: Default::default(),
-                    audio_path: None,
-                    audio_encrypted: false,
-                    storage_mode: if settings.cloud_only_mode {
-                        "cloud_only".to_string()
-                    } else {
-                        "local".to_string()
-                    },
-                    pinned: false,
-                    summary_history: Vec::new(),
-                    transcribe_pending: false,
-                    remote_recording: None,
-                    imported_notion_page_id: None,
-                };
-                let mut chats = Vec::new();
-                apply_remote_payload(&mut note, &remote.payload, &mut chats);
-                if settings.cloud_only_mode {
-                    strip_cloud_only_local_body(&mut note);
-                }
-                note.sync.status = "synced".to_string();
-                note.sync.last_synced_at = Some(remote.updated_at.clone());
-                if !chats.is_empty() {
-                    merged_chats.insert(note.id.clone(), chats);
-                }
-                guard.notes.push(note);
-            }
-        }
-
-        for (note_id, chats) in merged_chats {
-            merge_note_chat_sessions(&mut guard.popup_chat_sessions, &note_id, chats);
-        }
-
-        // notelet_chats テーブルから取得したチャット履歴・全ポップアップチャットをマージ
-        if !pulled_chats.is_empty() {
-            let mut history_by_id: HashMap<String, ChatHistoryItem> = guard
-                .chat_history
-                .iter()
-                .cloned()
-                .map(|h| (h.id.clone(), h))
-                .collect();
-            let mut popup_by_id: HashMap<String, PopupChatSession> = guard
-                .popup_chat_sessions
-                .iter()
-                .cloned()
-                .map(|s| (s.id.clone(), s))
-                .collect();
-
-            for rec in pulled_chats {
-                if rec.deleted {
-                    if rec.kind == "history" {
-                        let raw_id = rec.id.strip_prefix("history:").unwrap_or(&rec.id);
-                        history_by_id.remove(raw_id);
-                    } else if rec.kind == "popup" {
-                        let raw_id = rec.id.strip_prefix("popup:").unwrap_or(&rec.id);
-                        popup_by_id.remove(raw_id);
-                    }
-                    continue;
-                }
-                if rec.kind == "history" {
-                    if let Ok(item) = serde_json::from_value::<ChatHistoryItem>(rec.payload) {
-                        history_by_id.entry(item.id.clone()).or_insert(item);
-                    }
-                } else if rec.kind == "popup" {
-                    if let Ok(session) = serde_json::from_value::<PopupChatSession>(rec.payload) {
-                        match popup_by_id.get(&session.id) {
-                            Some(cur)
-                                if cur.messages.len() > session.messages.len()
-                                    || (cur.messages.len() == session.messages.len()
-                                        && cur.updated_at >= session.updated_at) => {}
-                            _ => {
-                                popup_by_id.insert(session.id.clone(), session);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut next_history: Vec<ChatHistoryItem> = history_by_id.into_values().collect();
-            next_history.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-            next_history.truncate(200);
-            guard.chat_history = next_history;
-
-            let mut next_popups: Vec<PopupChatSession> = popup_by_id.into_values().collect();
-            next_popups.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            next_popups.truncate(100);
-            guard.popup_chat_sessions = next_popups;
-        }
-
-        if let Some(presences) = presences {
-            for note in &mut guard.notes {
-                let peer = presences
-                    .iter()
-                    .find(|p| p.note_id == note.id)
-                    .filter(|p| presence_visible_to_peer(p, &local_device_id, Utc::now()));
-                note.remote_recording = peer.map(|p| RemoteRecordingInfo {
-                    device_id: p.device_id.clone(),
-                    device_name: p.device_name.clone(),
-                    note_id: p.note_id.clone(),
-                    heartbeat_at: p.heartbeat_at.clone(),
-                });
-            }
-        }
-
-        guard.notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        storage::save_snapshot(&guard)?;
-    }
+        changed
+    };
 
     if let Some(c) = new_cursor {
-        let _ = storage::kv_set("sync_cursor", &c);
+        if cursor.as_deref() != Some(c.as_str()) {
+            let _ = storage::kv_set("sync_cursor", &c);
+        }
     }
     let synced_at = utc_now_rfc3339();
     let _ = storage::kv_set("last_sync_at", &synced_at);
@@ -849,6 +1023,7 @@ pub async fn run_sync_cycle(
         snapshot: snap,
         last_sync_at: Some(synced_at),
         last_error: None,
+        changed: did_change,
     })
 }
 
@@ -901,7 +1076,9 @@ pub async fn run_sync_and_emit(
     match run_sync_cycle(&data, &device_id, &device_name).await {
         Ok(res) => {
             emit_sync_status(&app, res.last_sync_at.clone(), res.last_error.clone());
-            let _ = app.emit("snapshot-updated", res.snapshot.clone());
+            if res.changed {
+                let _ = app.emit("snapshot-updated", res.snapshot.clone());
+            }
             Ok(res.snapshot)
         }
         Err(e) => {
@@ -1097,5 +1274,215 @@ mod tests {
 
             assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
         });
+    }
+
+    struct StubSchemaProvider {
+        ensure_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubSchemaProvider {
+        fn new() -> Self {
+            Self {
+                ensure_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SyncProvider for StubSchemaProvider {
+        fn info(&self) -> super::super::ProviderInfo {
+            super::super::ProviderInfo {
+                id: "stub".to_string(),
+                name: "Stub".to_string(),
+                fields: Vec::new(),
+            }
+        }
+        fn ensure_schema(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn test_connection(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn push_notes<'a>(
+            &'a self,
+            _notes: &'a [RemoteNote],
+        ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn pull_notes_since(
+            &self,
+            cursor: Option<String>,
+        ) -> super::super::BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
+            Box::pin(async move { Ok((Vec::new(), cursor)) })
+        }
+        fn fetch_note<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> super::super::BoxFuture<'a, Result<Option<RemoteNote>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn upsert_presence(
+            &self,
+            _presence: PresenceInfo,
+        ) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_presence<'a>(
+            &'a self,
+            _note_id: &'a str,
+            _device_id: &'a str,
+        ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_presence(&self) -> super::super::BoxFuture<'_, Result<Vec<PresenceInfo>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_schema_runs_once_per_config_and_retries_on_no_such_table() {
+        let cache = Mutex::new(HashSet::new());
+        let provider = StubSchemaProvider::new();
+
+        let mut s1 = AppSettings {
+            sync_provider: "d1".to_string(),
+            ..AppSettings::default()
+        };
+        s1.sync_values.insert("account_id".to_string(), "acct-1".to_string());
+        s1.sync_values.insert("database_id".to_string(), "db-1".to_string());
+        let key1 = schema_cache_key(&s1);
+
+        ensure_schema_cached(&cache, &key1, &provider).await.unwrap();
+        ensure_schema_cached(&cache, &key1, &provider).await.unwrap();
+        assert_eq!(provider.ensure_calls.load(Ordering::SeqCst), 1);
+
+        // Changing DB ID triggers a fresh ensure_schema.
+        let mut s2 = s1.clone();
+        s2.sync_values.insert("database_id".to_string(), "db-2".to_string());
+        let key2 = schema_cache_key(&s2);
+        assert_ne!(key1, key2);
+        assert!(!key1.contains("acct-1") && !key1.contains("db-1"));
+        ensure_schema_cached(&cache, &key2, &provider).await.unwrap();
+        assert_eq!(provider.ensure_calls.load(Ordering::SeqCst), 2);
+
+        // "no such table" error invalidates cache, runs ensure_schema once, and retries op once.
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = run_with_schema_retry(&cache, &key1, &provider, || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err("Cloudflare D1 error: no such table: notelet_notes".to_string())
+                } else {
+                    Ok("recovered")
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, "recovered");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.ensure_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn compute_chats_fingerprint_matches_legacy_format() {
+        let history = vec![ChatHistoryItem {
+            id: "h1".to_string(),
+            timestamp: "2026-12-01T00:00:00Z".to_string(),
+            space_id: None,
+            question: "q".to_string(),
+            answer: "a".to_string(),
+            citations: Vec::new(),
+            actions: Vec::new(),
+            thinking: None,
+        }];
+        let popups = vec![PopupChatSession {
+            id: "p1".to_string(),
+            scope_key: "all".to_string(),
+            title: "t".to_string(),
+            updated_at: "2026-12-01T00:01:00Z".to_string(),
+            messages: Vec::new(),
+        }];
+        assert_eq!(
+            compute_chats_fingerprint(&history, &popups),
+            "history:h1|2026-12-01T00:00:00Z;popup:p1|2026-12-01T00:01:00Z;"
+        );
+    }
+
+    #[test]
+    fn apply_sync_changes_returns_false_when_nothing_changed_and_true_on_updates() {
+        let settings = AppSettings::default();
+        let mut snap = AppDataSnapshot {
+            notes: vec![with_content(test_note("2026-12-09T07:22:29.000Z"))],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: settings.clone(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+        snap.notes[0].sync.status = "synced".to_string();
+
+        // Identical/older remote + empty chats + unchanged presence => no change.
+        let changed_none = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local-dev",
+            &[],
+            vec![remote_note(
+                "2026-12-09T07:00:00.000Z",
+                json!({ "title": "old", "summary": "old" }),
+            )],
+            Vec::new(),
+            Some(Vec::new()),
+        );
+        assert!(!changed_none);
+
+        // New remote note => changed.
+        let mut n2 = remote_note(
+            "2026-12-09T08:00:00.000Z",
+            json!({ "title": "New", "summary": "sum" }),
+        );
+        n2.id = "n2".to_string();
+        let changed_add = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local-dev",
+            &[],
+            vec![n2],
+            Vec::new(),
+            Some(Vec::new()),
+        );
+        assert!(changed_add);
+        assert_eq!(snap.notes.len(), 2);
+
+        // Same presence twice => only first change returns true.
+        let hb = Utc::now().to_rfc3339();
+        let presence = vec![PresenceInfo {
+            note_id: "n1".to_string(),
+            device_id: "peer-1".to_string(),
+            device_name: "Phone".to_string(),
+            heartbeat_at: hb,
+        }];
+        assert!(apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local-dev",
+            &[],
+            Vec::new(),
+            Vec::new(),
+            Some(presence.clone()),
+        ));
+        assert!(!apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local-dev",
+            &[],
+            Vec::new(),
+            Vec::new(),
+            Some(presence),
+        ));
     }
 }

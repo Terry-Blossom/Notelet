@@ -65,6 +65,7 @@ import {
   apiDeleteChatHistoryItems,
   apiSaveDictionaryEntry,
   apiSaveNote,
+  apiSaveNoteFast,
   apiSaveSettings,
   apiSendWebhook,
   apiSetSecret,
@@ -167,6 +168,10 @@ export const MainApp: React.FC = () => {
   const resumingPendingRef = React.useRef(false);
   const finalizingNoteIdsRef = React.useRef<Set<string>>(new Set());
   const realtimeWasUsedRef = React.useRef(false);
+  const pendingTranscribeKey = useMemo(
+    () => snapshot.notes.map((n) => `${n.id}:${n.transcribe_pending ? 1 : 0}`).join(','),
+    [snapshot.notes]
+  );
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const resumePending = async () => {
@@ -194,7 +199,7 @@ export const MainApp: React.FC = () => {
     void resumePending();
     window.addEventListener('online', resumePending);
     return () => window.removeEventListener('online', resumePending);
-  }, [snapshot.notes.map((n) => `${n.id}:${n.transcribe_pending ? 1 : 0}`).join(',')]);
+  }, [pendingTranscribeKey]);
   const [models, setModels] = useState<AsrModelInfo[]>([]);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [audioCaptureCaps, setAudioCaptureCaps] = useState<AudioCaptureCapabilities>(
@@ -398,15 +403,58 @@ export const MainApp: React.FC = () => {
     },
     [setBannerMessage]
   );
+  const sourceModeRef = useRef<AudioSourceMode>(sourceMode);
+  sourceModeRef.current = sourceMode;
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  selectedDeviceIdRef.current = selectedDeviceId;
   const handleSelectSourceMode = useCallback(
-    (nextMode: AudioSourceMode) => {
+    async (nextMode: AudioSourceMode) => {
       if (nextMode !== 'mic' && systemAudioDisabled) return;
-      setSourceMode((prevMode) => {
-        if (prevMode !== nextMode && (prevMode === 'system' || nextMode === 'system')) {
-          setSelectedDeviceId('');
+      const prevMode = sourceModeRef.current;
+      const clearMicDevice =
+        prevMode !== nextMode && (prevMode === 'system' || nextMode === 'system');
+      if (
+        isTauriRuntime() &&
+        (recStateRef.current === 'recording' || recStateRef.current === 'paused')
+      ) {
+        const nextDid = clearMicDevice ? null : selectedDeviceIdRef.current || null;
+        lastFallbackNoticeRef.current = null;
+        try {
+          const st = await apiSwitchRecordingSource(nextMode, nextDid);
+          if (!st) return;
+          setRecStatus(st);
+          const appliedMode: AudioSourceMode = st.source_mode;
+          setSourceMode(appliedMode);
+          if (prevMode !== appliedMode && (prevMode === 'system' || appliedMode === 'system')) {
+            setSelectedDeviceId('');
+          }
+          if (st.fallback_reason) {
+            maybeShowFallbackNotice(st);
+          }
+          if (appliedMode === nextMode) {
+            const nextSettings: AppSettings = {
+              ...settingsRef.current,
+              audio_source_mode: appliedMode,
+            };
+            settingsRef.current = nextSettings;
+            setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
+            try {
+              const nextSnap = await apiSaveSettings(nextSettings);
+              if (nextSnap?.settings) setSnapshot(nextSnap);
+            } catch (error) {
+              setBannerMessage(String(error));
+            }
+          }
+        } catch (error) {
+          setBannerMessage(sanitizeUserErrorText(error), 'error');
         }
-        return nextMode;
-      });
+        return;
+      }
+
+      setSourceMode(nextMode);
+      if (clearMicDevice) {
+        setSelectedDeviceId('');
+      }
       const nextSettings: AppSettings = {
         ...settingsRef.current,
         audio_source_mode: nextMode,
@@ -414,28 +462,15 @@ export const MainApp: React.FC = () => {
       settingsRef.current = nextSettings;
       setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
       if (isTauriRuntime()) {
-        if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
-          const nextDid =
-            sourceMode !== nextMode && (sourceMode === 'system' || nextMode === 'system')
-              ? null
-              : selectedDeviceId || null;
-          void apiSwitchRecordingSource(nextMode, nextDid)
-            .then((st) => {
-              if (st) {
-                setRecStatus(st);
-                maybeShowFallbackNotice(st);
-              }
-            })
-            .catch((error) => setBannerMessage(sanitizeUserErrorText(error), 'error'));
+        try {
+          const nextSnap = await apiSaveSettings(nextSettings);
+          if (nextSnap?.settings) setSnapshot(nextSnap);
+        } catch (error) {
+          setBannerMessage(String(error));
         }
-        void apiSaveSettings(nextSettings)
-          .then((nextSnap) => {
-            if (nextSnap?.settings) setSnapshot(nextSnap);
-          })
-          .catch((error) => setBannerMessage(String(error)));
       }
     },
-    [maybeShowFallbackNotice, selectedDeviceId, setBannerMessage, sourceMode, systemAudioDisabled]
+    [maybeShowFallbackNotice, setBannerMessage, systemAudioDisabled]
   );
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
@@ -458,11 +493,8 @@ export const MainApp: React.FC = () => {
   const getProtectedBusyIds = useCallback(() => {
     const ids = getBusyNoteIds();
     for (const id of finalizingNoteIdsRef.current) ids.add(id);
-    if (transcribing && (recordingNoteId || activeNoteId)) {
-      // transcribing state is tracked separately; specific ids are added by callers
-    }
     return ids;
-  }, [getBusyNoteIds, transcribing, recordingNoteId, activeNoteId]);
+  }, [getBusyNoteIds]);
   const getProtectedBusyIdsRef = useRef(getProtectedBusyIds);
   getProtectedBusyIdsRef.current = getProtectedBusyIds;
 
@@ -810,6 +842,31 @@ export const MainApp: React.FC = () => {
 
   const uiLanguage = snapshot.settings.ui_language === 'en' ? 'en' : 'ja';
   setLocale(uiLanguage);
+  const folderNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of snapshot.folders) map.set(f.id, f.name);
+    return map;
+  }, [snapshot.folders]);
+  const personalSpaceLabel = t('個人');
+  const commandSearchResults = useMemo(() => {
+    if (!commandSearchOpen) return [];
+    const trimmed = deferredCommandQuery.trim();
+    const q = trimmed.toLowerCase();
+    return snapshot.notes
+      .filter((n) => {
+        if (!q) return true;
+        return [n.title, n.summary, n.manual_notes, ...n.segments.map((s) => s.text)]
+          .join(' ')
+          .toLowerCase()
+          .includes(q);
+      })
+      .slice(0, 12)
+      .map((n) => ({
+        note: n,
+        spaceName: folderNameById.get(n.folder_id) ?? personalSpaceLabel,
+        matches: trimmed ? findNoteSearchMatches(n, deferredCommandQuery) : [],
+      }));
+  }, [commandSearchOpen, deferredCommandQuery, snapshot.notes, folderNameById, personalSpaceLabel]);
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.lang = uiLanguage;
@@ -928,7 +985,7 @@ export const MainApp: React.FC = () => {
       notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
     }));
     if (isTauriRuntime()) {
-      void apiSaveNote(updated).catch(() => {});
+      void apiSaveNoteFast(updated).catch(() => {});
     }
   }, []);
 
@@ -1358,6 +1415,8 @@ export const MainApp: React.FC = () => {
           downloadProgress={downloadProgress}
           updateProgress={updateProgress}
           audioCaptureCapabilities={audioCaptureCaps}
+          effectiveSourceMode={effectiveSourceMode}
+          onSelectSourceMode={handleSelectSourceMode}
           onSaveSettings={async (next) => {
             if (isTauriRuntime()) {
               setSnapshot(await apiSaveSettings(next));
@@ -2463,19 +2522,7 @@ export const MainApp: React.FC = () => {
               </button>
             </div>
             <div style={{ overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '360px' }}>
-              {snapshot.notes
-                .filter((n) => {
-                  const q = deferredCommandQuery.trim().toLowerCase();
-                  if (!q) return true;
-                  return [n.title, n.summary, n.manual_notes, ...n.segments.map((s) => s.text)]
-                    .join(' ')
-                    .toLowerCase()
-                    .includes(q);
-                })
-                .slice(0, 12)
-                .map((n) => {
-                  const sp = snapshot.folders.find((f) => f.id === n.folder_id)?.name ?? t('個人');
-                  const matches = deferredCommandQuery.trim() ? findNoteSearchMatches(n, deferredCommandQuery) : [];
+              {commandSearchResults.map(({ note: n, spaceName: sp, matches }) => {
                   return (
                     <button
                       key={n.id}

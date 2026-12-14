@@ -1004,3 +1004,27 @@ describe('portrait topbar search button stays compact icon-sized', () => {
     expect(searchBtn).toHaveClass('topbar-search');
   });
 });
+
+describe('Android WebView lightweight modal backdrop and bubble shadow', () => {
+  it('disables backdrop-filter on html.android-runtime .settings-modal-backdrop while keeping desktop blur', () => {
+    const desktopBackdrop =
+      baseCss.match(/\.settings-modal-backdrop\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(desktopBackdrop).toMatch(/backdrop-filter:\s*blur\(10px\)/);
+
+    const androidBackdrop =
+      mobileCss.match(/html\.android-runtime\s+\.settings-modal-backdrop\s*\{([\s\S]*?)\n\}/)?.[1] ??
+      '';
+    expect(androidBackdrop).toMatch(/backdrop-filter:\s*none/);
+    expect(androidBackdrop).toMatch(/-webkit-backdrop-filter:\s*none/);
+    expect(androidBackdrop).toMatch(/background-color:\s*rgba\(/);
+  });
+
+  it('uses box-shadow on .mobile-record-bubble-body instead of drop-shadow filter on .mobile-record-bubble', () => {
+    const bubble = mobileCss.match(/\.mobile-record-bubble\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(bubble).not.toMatch(/filter:\s*drop-shadow/);
+
+    const bubbleBody =
+      mobileCss.match(/\.mobile-record-bubble-body\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(bubbleBody).toMatch(/box-shadow:\s*var\(--shadow-md\)/);
+  });
+});

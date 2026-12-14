@@ -76,6 +76,8 @@ interface SettingsViewProps {
   onRestoreBackup?: (jsonText: string) => Promise<void>;
   onExportObsidianZip?: () => Promise<string | void> | string | void;
   audioCaptureCapabilities?: AudioCaptureCapabilities;
+  effectiveSourceMode?: AudioSourceMode;
+  onSelectSourceMode?: (mode: AudioSourceMode) => Promise<void> | void;
   syncStatus?: SyncStatusEvent | null;
   onSyncSnapshot?: (snapshot: AppDataSnapshot) => void;
   onRefreshAll?: () => Promise<void> | void;
@@ -124,6 +126,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onRestoreBackup,
   onExportObsidianZip,
   audioCaptureCapabilities,
+  effectiveSourceMode,
+  onSelectSourceMode,
   syncStatus,
   onSyncSnapshot,
   onRefreshAll,
@@ -133,7 +137,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const systemAudioDisabled = android && audioCaptureCapabilities?.supports_system_audio === false;
   const activeSourceMode: AudioSourceMode = systemAudioDisabled
     ? 'mic'
-    : (settings.audio_source_mode ?? 'mic');
+    : (effectiveSourceMode ?? settings.audio_source_mode ?? 'mic');
   const [tab, setTab] = useState<SettingsTab>('asr');
   const [asrCategory, setAsrCategory] = useState<AsrCategory>(() => {
     if (isAndroidRuntime()) return 'cloud';
@@ -757,7 +761,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className={`tab-btn ${activeSourceMode === opt.id ? 'active' : ''}`}
                         style={{ height: '32px', padding: '0 12px', fontSize: '12px' }}
                         disabled={opt.id !== 'mic' && systemAudioDisabled}
-                        onClick={() => update({ audio_source_mode: opt.id })}
+                        onClick={() => {
+                          if (onSelectSourceMode) {
+                            void onSelectSourceMode(opt.id);
+                          } else {
+                            update({ audio_source_mode: opt.id });
+                          }
+                        }}
                       >
                         {opt.label}
                       </button>

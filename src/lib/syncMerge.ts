@@ -1,8 +1,42 @@
-import { AppDataSnapshot, Note } from '../types';
+import { AppDataSnapshot, Folder, Note } from '../types';
 
 function timestampMs(value: string | null | undefined): number {
   const parsed = Date.parse(value || '');
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function remoteRecordingEqual(
+  a: Note['remote_recording'],
+  b: Note['remote_recording']
+): boolean {
+  const left = a ?? null;
+  const right = b ?? null;
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.device_id === right.device_id &&
+    left.device_name === right.device_name &&
+    left.note_id === right.note_id &&
+    left.heartbeat_at === right.heartbeat_at
+  );
+}
+
+function foldersEqual(a: Folder[], b: Folder[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i];
+    const right = b[i];
+    if (
+      left.id !== right.id ||
+      left.name !== right.name ||
+      left.is_shared !== right.is_shared ||
+      left.permission !== right.permission
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function syncedContentChanged(prev: Note, next: Note): boolean {
@@ -53,8 +87,10 @@ export function mergeSyncedSnapshot(
       (nextSync.status !== prevSync.status ||
         nextSync.last_synced_at !== prevSync.last_synced_at ||
         nextSync.error !== prevSync.error);
-    const remoteRecordingChanged =
-      JSON.stringify(note.remote_recording ?? null) !== JSON.stringify(next.remote_recording ?? null);
+    const remoteRecordingChanged = !remoteRecordingEqual(
+      note.remote_recording,
+      next.remote_recording
+    );
     if (
       incomingUpdatedMs !== localUpdatedMs ||
       next.title !== note.title ||
@@ -84,7 +120,7 @@ export function mergeSyncedSnapshot(
     }
   }
   let folders = prev.folders;
-  if (JSON.stringify(prev.folders) !== JSON.stringify(incoming.folders)) {
+  if (!foldersEqual(prev.folders, incoming.folders)) {
     folders = incoming.folders;
     changed = true;
   }

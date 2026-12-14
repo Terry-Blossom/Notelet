@@ -40,7 +40,7 @@ class RecordingNotificationService : Service() {
     }
     val wantMicrophone = when {
       !wantMediaProjection -> true
-      else -> includeMicrophoneRequested || hasRecordAudio
+      else -> includeMicrophoneRequested
     }
 
     val fgsType = computeForegroundServiceType(
@@ -51,23 +51,34 @@ class RecordingNotificationService : Service() {
 
     try {
       ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+      isForeground = true
       signalProjectionReady(wantMediaProjection)
     } catch (e: SecurityException) {
-      Log.w(TAG, "Failed to start recording foreground service (type=$fgsType)", e)
+      Log.w(TAG, "Failed to start recording foreground service (action=$action, type=$fgsType, isForeground=$isForeground)", e)
       signalProjectionReady(false)
       if (wantMediaProjection) {
         clearMediaProjectionFlag()
       }
+      if (action == ACTION_DOWNGRADE_MICROPHONE && isForeground) {
+        notifyIfPermitted(this, notification)
+        return START_NOT_STICKY
+      }
       active = false
+      isForeground = false
       stopSelf()
       return START_NOT_STICKY
     } catch (e: IllegalStateException) {
-      Log.w(TAG, "Foreground service start not allowed in current state", e)
+      Log.w(TAG, "Foreground service start not allowed in current state (action=$action, type=$fgsType, isForeground=$isForeground)", e)
       signalProjectionReady(false)
       if (wantMediaProjection) {
         clearMediaProjectionFlag()
       }
+      if (action == ACTION_DOWNGRADE_MICROPHONE && isForeground) {
+        notifyIfPermitted(this, notification)
+        return START_NOT_STICKY
+      }
       active = false
+      isForeground = false
       stopSelf()
       return START_NOT_STICKY
     }
@@ -75,6 +86,7 @@ class RecordingNotificationService : Service() {
     // 起動完了前に録音停止が呼ばれていた場合は即座に前景サービスを解除する。
     if (!active) {
       clearMediaProjectionFlag()
+      isForeground = false
       ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
       stopSelf()
     }
@@ -126,6 +138,9 @@ class RecordingNotificationService : Service() {
     private var active = false
 
     @Volatile
+    private var isForeground = false
+
+    @Volatile
     private var mediaProjectionActive = false
 
     @Volatile
@@ -162,6 +177,7 @@ class RecordingNotificationService : Service() {
     internal fun markStopped() {
       val signal = synchronized(stateLock) {
         active = false
+        isForeground = false
         mediaProjectionActive = false
         val current = pendingProjectionReady
         pendingProjectionReady = null
@@ -280,6 +296,12 @@ class RecordingNotificationService : Service() {
         active && wasProjection
       }
       if (!shouldDowngrade) {
+        return
+      }
+      if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO)
+          != PackageManager.PERMISSION_GRANTED
+      ) {
+        Log.w(TAG, "Skipping microphone foreground downgrade because RECORD_AUDIO is not granted")
         return
       }
       val serviceIntent = Intent(appContext, RecordingNotificationService::class.java).apply {

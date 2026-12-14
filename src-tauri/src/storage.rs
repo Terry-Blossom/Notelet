@@ -503,27 +503,29 @@ fn read_kv_json<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) ->
     serde_json::from_str(&raw).ok()
 }
 
+fn parse_note_row_json(raw: &str) -> Option<Note> {
+    let mut note: Note = serde_json::from_str(raw).ok()?;
+    if note.imported_notion_page_id.is_none() && raw.contains("\"page_id\"") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            note.imported_notion_page_id = v
+                .get("notion_sync")
+                .or_else(|| v.get("sync"))
+                .and_then(|s| s.get("page_id"))
+                .and_then(|p| p.as_str())
+                .map(str::to_string);
+        }
+    }
+    note.normalize_legacy_fields();
+    Some(note)
+}
+
 fn load_snapshot_from_conn(conn: &Connection) -> AppDataSnapshot {
     let mut snap = default_snapshot();
     if let Ok(mut stmt) = conn.prepare("SELECT json FROM notes ORDER BY updated_at DESC, id ASC") {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
             let mut notes: Vec<Note> = rows
                 .filter_map(Result::ok)
-                .filter_map(|raw| {
-                    let mut note: Note = serde_json::from_str(&raw).ok()?;
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if note.imported_notion_page_id.is_none() {
-                            note.imported_notion_page_id = v
-                                .get("notion_sync")
-                                .or_else(|| v.get("sync"))
-                                .and_then(|s| s.get("page_id"))
-                                .and_then(|p| p.as_str())
-                                .map(str::to_string);
-                        }
-                    }
-                    note.normalize_legacy_fields();
-                    Some(note)
-                })
+                .filter_map(|raw| parse_note_row_json(&raw))
                 .collect();
             notes.sort_by(|a, b| {
                 b.created_at
@@ -2289,5 +2291,50 @@ mod migration_tests {
         assert!(orphan_note.audio_path.as_ref().is_some_and(|p| Path::new(p).exists()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_note_row_json_preserves_legacy_page_id_and_skips_when_present() {
+        let legacy_note = serde_json::json!({
+            "id": "n-legacy",
+            "title": "Legacy",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "duration_sec": 0,
+            "folder_id": "personal",
+            "tags": [],
+            "participants": [],
+            "manual_notes": "",
+            "segments": [],
+            "summary": "",
+            "decisions": [],
+            "action_items": [],
+            "follow_up_draft": "",
+            "asr_model_id": "",
+            "asr_provider_label": "",
+            "language": "ja",
+            "diarization_supported": false,
+            "notion_sync": { "status": "synced", "page_id": "page-legacy-1" },
+            "audio_path": null,
+            "audio_encrypted": false
+        });
+        let parsed = parse_note_row_json(&legacy_note.to_string()).unwrap();
+        assert_eq!(
+            parsed.imported_notion_page_id.as_deref(),
+            Some("page-legacy-1")
+        );
+
+        let mut with_existing = legacy_note.clone();
+        with_existing["imported_notion_page_id"] = serde_json::json!("page-existing-2");
+        let parsed_existing = parse_note_row_json(&with_existing.to_string()).unwrap();
+        assert_eq!(
+            parsed_existing.imported_notion_page_id.as_deref(),
+            Some("page-existing-2")
+        );
+
+        let mut no_page_id = legacy_note;
+        no_page_id["notion_sync"] = serde_json::json!({ "status": "local" });
+        let parsed_none = parse_note_row_json(&no_page_id.to_string()).unwrap();
+        assert_eq!(parsed_none.imported_notion_page_id, None);
     }
 }

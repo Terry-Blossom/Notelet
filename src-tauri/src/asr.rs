@@ -205,6 +205,16 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
         None
     };
 
+    let has_openai =
+        secrets::has_secret("openai_api_key") || secrets::has_secret("llm_openai_api_key");
+    let has_deepgram = secrets::has_secret("deepgram_api_key");
+    let has_groq = secrets::has_secret("groq_api_key");
+    let has_stepfun = secrets::has_secret("stepfun_api_key");
+    let has_google_stt = secrets::has_secret("google_stt_api_key");
+    let has_google_ai_studio = secrets::has_secret("google_ai_studio_api_key")
+        || secrets::has_secret("llm_gemini_api_key");
+    let has_soniox = secrets::has_secret("soniox_api_key");
+
     vec![
         AsrModelInfo {
             id: "whisper-small-q5".to_string(),
@@ -437,11 +447,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("openai_api_key")
-                || secrets::has_secret("llm_openai_api_key"),
-            compatibility_reason: if secrets::has_secret("openai_api_key")
-                || secrets::has_secret("llm_openai_api_key")
-            {
+            is_compatible: has_openai,
+            compatibility_reason: if has_openai {
                 None
             } else {
                 Some("OpenAI APIキーが未設定です。".into())
@@ -463,11 +470,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("openai_api_key")
-                || secrets::has_secret("llm_openai_api_key"),
-            compatibility_reason: if secrets::has_secret("openai_api_key")
-                || secrets::has_secret("llm_openai_api_key")
-            {
+            is_compatible: has_openai,
+            compatibility_reason: if has_openai {
                 None
             } else {
                 Some("OpenAI APIキーが未設定です。".into())
@@ -489,8 +493,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: true,
-            is_compatible: secrets::has_secret("deepgram_api_key"),
-            compatibility_reason: if secrets::has_secret("deepgram_api_key") {
+            is_compatible: has_deepgram,
+            compatibility_reason: if has_deepgram {
                 None
             } else {
                 Some("Deepgram APIキーが未設定です。".into())
@@ -512,8 +516,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: true,
-            is_compatible: secrets::has_secret("deepgram_api_key"),
-            compatibility_reason: if secrets::has_secret("deepgram_api_key") {
+            is_compatible: has_deepgram,
+            compatibility_reason: if has_deepgram {
                 None
             } else {
                 Some("Deepgram APIキーが未設定です。".into())
@@ -535,8 +539,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("groq_api_key"),
-            compatibility_reason: if secrets::has_secret("groq_api_key") {
+            is_compatible: has_groq,
+            compatibility_reason: if has_groq {
                 None
             } else {
                 Some("Groq APIキーが未設定です。".into())
@@ -564,8 +568,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("stepfun_api_key"),
-            compatibility_reason: if secrets::has_secret("stepfun_api_key") {
+            is_compatible: has_stepfun,
+            compatibility_reason: if has_stepfun {
                 None
             } else {
                 Some("StepFun APIキーが未設定です。".into())
@@ -592,8 +596,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("stepfun_api_key"),
-            compatibility_reason: if secrets::has_secret("stepfun_api_key") {
+            is_compatible: has_stepfun,
+            compatibility_reason: if has_stepfun {
                 None
             } else {
                 Some("StepFun APIキーが未設定です。".into())
@@ -619,8 +623,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("google_stt_api_key"),
-            compatibility_reason: if secrets::has_secret("google_stt_api_key") {
+            is_compatible: has_google_stt,
+            compatibility_reason: if has_google_stt {
                 None
             } else {
                 Some("Google Cloud APIキーが未設定です。".into())
@@ -646,11 +650,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("google_ai_studio_api_key")
-                || secrets::has_secret("llm_gemini_api_key"),
-            compatibility_reason: if secrets::has_secret("google_ai_studio_api_key")
-                || secrets::has_secret("llm_gemini_api_key")
-            {
+            is_compatible: has_google_ai_studio,
+            compatibility_reason: if has_google_ai_studio {
                 None
             } else {
                 Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
@@ -676,11 +677,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: false,
-            is_compatible: secrets::has_secret("google_ai_studio_api_key")
-                || secrets::has_secret("llm_gemini_api_key"),
-            compatibility_reason: if secrets::has_secret("google_ai_studio_api_key")
-                || secrets::has_secret("llm_gemini_api_key")
-            {
+            is_compatible: has_google_ai_studio,
+            compatibility_reason: if has_google_ai_studio {
                 None
             } else {
                 Some("Google AI Studio (Gemini) APIキーが未設定です。".into())
@@ -706,8 +704,8 @@ pub fn list_models(settings: &AppSettings) -> Vec<AsrModelInfo> {
             filename: String::new(),
             supports_realtime: true,
             supports_diarization: true,
-            is_compatible: secrets::has_secret("soniox_api_key"),
-            compatibility_reason: if secrets::has_secret("soniox_api_key") {
+            is_compatible: has_soniox,
+            compatibility_reason: if has_soniox {
                 None
             } else {
                 Some("Soniox APIキーが未設定です。".into())

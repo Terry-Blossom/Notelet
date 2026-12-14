@@ -18,6 +18,20 @@ fn vault_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+#[derive(Default)]
+struct DirSecretsCache {
+    initialized: bool,
+    master_key: Option<[u8; 32]>,
+    vault_map: Option<HashMap<String, String>>,
+    decrypted: HashMap<String, Option<String>>,
+    generation: u64,
+}
+
+fn secrets_cache() -> &'static Mutex<HashMap<PathBuf, DirSecretsCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, DirSecretsCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn ensure_legacy_migration() {
     static MIGRATION: OnceLock<()> = OnceLock::new();
     MIGRATION.get_or_init(migrate_legacy_secrets);
@@ -172,8 +186,9 @@ mod win_dpapi {
 
 }
 
-fn write_protected_master_key_fallback(encoded_b64: &str) {
-    let path = master_key_fallback_path();
+fn write_protected_master_key_fallback_in(dir: &Path, encoded_b64: &str) {
+    ensure_vault_dir_in(dir);
+    let path = master_key_fallback_path_in(dir);
     #[cfg(windows)]
     {
         if let Ok(raw_key) = B64.decode(encoded_b64.trim()) {
@@ -189,7 +204,10 @@ fn write_protected_master_key_fallback(encoded_b64: &str) {
     restrict_file_permissions(&path);
 }
 
-fn read_master_key_file(path: &Path) -> Option<[u8; 32]> {
+/// Returns `(master_key, needs_upgrade)`.
+/// On Windows, plaintext fallback keys are upgraded once to DPAPI.
+/// On non-Windows platforms, DPAPI is unavailable so reads must never rewrite the key file.
+fn read_master_key_file_with_meta(path: &Path) -> Option<([u8; 32], bool)> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     #[cfg(windows)]
@@ -199,7 +217,7 @@ fn read_master_key_file(path: &Path) -> Option<[u8; 32]> {
         if plain.len() == 32 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&plain);
-            return Some(key);
+            return Some((key, false));
         }
         return None;
     }
@@ -207,42 +225,49 @@ fn read_master_key_file(path: &Path) -> Option<[u8; 32]> {
         if bytes.len() == 32 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&bytes);
-            return Some(key);
+            let needs_upgrade = cfg!(windows);
+            return Some((key, needs_upgrade));
         }
     }
     None
 }
 
-fn read_protected_master_key_fallback() -> Option<[u8; 32]> {
-    let path = master_key_fallback_path();
-    let key = read_master_key_file(&path)?;
-    let raw = fs::read_to_string(&path).ok()?;
-    if !raw.trim().starts_with(DPAPI_PREFIX) {
-        // Upgrade legacy plaintext fallback key to DPAPI-protected / 0600
-        write_protected_master_key_fallback(&B64.encode(key));
+fn read_protected_master_key_fallback_in(dir: &Path) -> Option<[u8; 32]> {
+    let path = master_key_fallback_path_in(dir);
+    let (key, needs_upgrade) = read_master_key_file_with_meta(&path)?;
+    if needs_upgrade {
+        // Upgrade legacy plaintext fallback key to DPAPI-protected / 0600 (Windows only).
+        write_protected_master_key_fallback_in(dir, &B64.encode(key));
     }
     Some(key)
 }
 
 pub fn migrate_legacy_secrets() {}
 
-fn vault_dir() -> PathBuf {
-    let dir = crate::storage::default_data_root().join("Notelet");
-    let _ = fs::create_dir_all(&dir);
-    restrict_dir_permissions(&dir);
-    dir
+fn raw_vault_dir() -> PathBuf {
+    crate::storage::default_data_root().join("Notelet")
 }
 
-fn master_key_fallback_path() -> PathBuf {
-    vault_dir().join(".notelet_master_key")
+fn ensure_vault_dir_in(dir: &Path) {
+    let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = caches.entry(dir.to_path_buf()).or_default();
+    if !entry.initialized {
+        let _ = fs::create_dir_all(dir);
+        restrict_dir_permissions(dir);
+        entry.initialized = true;
+    }
 }
 
-fn secrets_vault_path() -> PathBuf {
-    vault_dir().join("secrets_vault.json")
+fn master_key_fallback_path_in(dir: &Path) -> PathBuf {
+    dir.join(".notelet_master_key")
 }
 
-fn read_vault_map() -> HashMap<String, String> {
-    let path = secrets_vault_path();
+fn secrets_vault_path_in(dir: &Path) -> PathBuf {
+    dir.join("secrets_vault.json")
+}
+
+fn read_vault_map_from_disk_in(dir: &Path) -> HashMap<String, String> {
+    let path = secrets_vault_path_in(dir);
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
             return map;
@@ -251,8 +276,27 @@ fn read_vault_map() -> HashMap<String, String> {
     HashMap::new()
 }
 
-fn write_vault_map(map: &HashMap<String, String>) -> Result<(), String> {
-    let path = secrets_vault_path();
+fn read_vault_map_cached_in(dir: &Path) -> (HashMap<String, String>, u64) {
+    let gen_before = {
+        let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = caches.entry(dir.to_path_buf()).or_default();
+        if let Some(ref map) = entry.vault_map {
+            return (map.clone(), entry.generation);
+        }
+        entry.generation
+    };
+    let map = read_vault_map_from_disk_in(dir);
+    let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = caches.entry(dir.to_path_buf()).or_default();
+    if entry.generation == gen_before {
+        entry.vault_map = Some(map.clone());
+    }
+    (map, entry.generation)
+}
+
+fn write_vault_map_in(dir: &Path, map: &HashMap<String, String>) -> Result<(), String> {
+    ensure_vault_dir_in(dir);
+    let path = secrets_vault_path_in(dir);
     let raw = serde_json::to_string_pretty(map)
         .map_err(|e| format!("シークレット保存データの生成に失敗しました: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -274,11 +318,11 @@ fn can_generate_new_master_key(has_encrypted_vault: bool, has_encrypted_audio: b
     !has_encrypted_vault && !has_encrypted_audio
 }
 
-fn has_existing_encrypted_data() -> bool {
+fn has_existing_encrypted_data_in(dir: &Path) -> bool {
     let has_encrypted_vault = {
-        let vault_path = secrets_vault_path();
+        let vault_path = secrets_vault_path_in(dir);
         vault_path.is_file()
-            && read_vault_map()
+            && read_vault_map_from_disk_in(dir)
                 .values()
                 .any(|v| v.starts_with(ENC_PREFIX))
     };
@@ -298,47 +342,86 @@ fn has_existing_encrypted_data() -> bool {
     !can_generate_new_master_key(has_encrypted_vault, has_encrypted_audio)
 }
 
-fn get_or_create_secret_cipher_key() -> Result<[u8; 32], String> {
+fn get_or_create_secret_cipher_key_in<G, S>(
+    dir: &Path,
+    keyring_get: G,
+    keyring_set: S,
+) -> Result<[u8; 32], String>
+where
+    G: FnOnce() -> Option<String>,
+    S: FnOnce(&str),
+{
     ensure_legacy_migration();
-    if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
-        if let Ok(encoded) = key_entry.get_password() {
-            if let Ok(bytes) = B64.decode(encoded.trim()) {
-                if bytes.len() == 32 {
-                    let mut key = [0u8; 32];
-                    key.copy_from_slice(&bytes);
-                    write_protected_master_key_fallback(encoded.trim());
-                    return Ok(key);
+    ensure_vault_dir_in(dir);
+    {
+        let caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = caches.get(dir).and_then(|c| c.master_key) {
+            return Ok(key);
+        }
+    }
+
+    if let Some(encoded) = keyring_get() {
+        if let Ok(bytes) = B64.decode(encoded.trim()) {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                let fallback_path = master_key_fallback_path_in(dir);
+                let already_synced = matches!(
+                    read_master_key_file_with_meta(&fallback_path),
+                    Some((existing, false)) if existing == key
+                );
+                if !already_synced {
+                    write_protected_master_key_fallback_in(dir, encoded.trim());
                 }
+                let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+                caches.entry(dir.to_path_buf()).or_default().master_key = Some(key);
+                return Ok(key);
             }
         }
     }
 
-    if let Some(key) = read_protected_master_key_fallback() {
+    if let Some(key) = read_protected_master_key_fallback_in(dir) {
         let encoded = B64.encode(key);
-        if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
-            let _ = key_entry.set_password(&encoded);
-        }
+        keyring_set(&encoded);
+        let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        caches.entry(dir.to_path_buf()).or_default().master_key = Some(key);
         return Ok(key);
     }
 
-    if has_existing_encrypted_data() {
+    if has_existing_encrypted_data_in(dir) {
         return Err("OS キーチェーンまたはマスターキーが利用できないため、既存の暗号化データを復号できません。キーチェーンのロックを解除してから再試行してください。".to_string());
     }
 
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
     let encoded = B64.encode(key);
-    write_protected_master_key_fallback(&encoded);
-    if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
-        let _ = key_entry.set_password(&encoded);
-    }
+    write_protected_master_key_fallback_in(dir, &encoded);
+    keyring_set(&encoded);
+    let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+    caches.entry(dir.to_path_buf()).or_default().master_key = Some(key);
     Ok(key)
 }
 
-fn encrypt_secret_value(plain: &str) -> Result<String, String> {
-    let key = get_or_create_secret_cipher_key()?;
+fn get_or_create_secret_cipher_key_for_dir(dir: &Path) -> Result<[u8; 32], String> {
+    get_or_create_secret_cipher_key_in(
+        dir,
+        || {
+            Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT)
+                .ok()?
+                .get_password()
+                .ok()
+        },
+        |encoded| {
+            if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
+                let _ = key_entry.set_password(encoded);
+            }
+        },
+    )
+}
+
+fn encrypt_secret_value_with_key(key: &[u8; 32], plain: &str) -> Result<String, String> {
     let cipher =
-        Aes256Gcm::new_from_slice(&key).map_err(|e| format!("暗号化器の初期化に失敗: {e}"))?;
+        Aes256Gcm::new_from_slice(key).map_err(|e| format!("暗号化器の初期化に失敗: {e}"))?;
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -351,7 +434,13 @@ fn encrypt_secret_value(plain: &str) -> Result<String, String> {
     Ok(format!("{ENC_PREFIX}{}", B64.encode(out)))
 }
 
-fn decrypt_secret_value(stored: &str) -> Result<String, String> {
+fn decrypt_secret_value_with_key_provider<F>(
+    stored: &str,
+    get_key: F,
+) -> Result<String, String>
+where
+    F: FnOnce() -> Result<[u8; 32], String>,
+{
     if !stored.starts_with(ENC_PREFIX) {
         return Ok(stored.to_string());
     }
@@ -363,7 +452,7 @@ fn decrypt_secret_value(stored: &str) -> Result<String, String> {
         return Err("暗号化データが破損しています".to_string());
     }
     let (nonce_bytes, ciphertext) = bytes.split_at(12);
-    let key = get_or_create_secret_cipher_key()?;
+    let key = get_key()?;
     let cipher =
         Aes256Gcm::new_from_slice(&key).map_err(|e| format!("復号器の初期化に失敗: {e}"))?;
     let plain_bytes = cipher
@@ -393,79 +482,189 @@ fn sanitize_secret_value(key: &str, value: &str) -> String {
     s
 }
 
-pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
+fn set_secret_in<G, S, E>(
+    dir: &Path,
+    key: &str,
+    value: &str,
+    master_get: G,
+    master_set: S,
+    entry_set: E,
+) -> Result<(), String>
+where
+    G: FnOnce() -> Option<String>,
+    S: FnOnce(&str),
+    E: FnOnce(&str),
+{
     let cleaned = sanitize_secret_value(key, value);
     if cleaned.is_empty() {
         // Never wipe an existing secret when an empty string is submitted by a "Save" button.
         // Deletion is handled explicitly via delete_secret(key).
         return Ok(());
     }
-    let encrypted = encrypt_secret_value(&cleaned)?;
+    let master_key = get_or_create_secret_cipher_key_in(dir, master_get, master_set)?;
+    let encrypted = encrypt_secret_value_with_key(&master_key, &cleaned)?;
 
     {
         let _guard = vault_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut vault = read_vault_map();
+        let (mut vault, _) = read_vault_map_cached_in(dir);
         vault.insert(key.to_string(), encrypted.clone());
-        write_vault_map(&vault)?;
+        write_vault_map_in(dir, &vault)?;
+        let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = caches.entry(dir.to_path_buf()).or_default();
+        entry.vault_map = Some(vault);
+        entry.decrypted.insert(key.to_string(), Some(cleaned));
+        entry.generation = entry.generation.wrapping_add(1);
     }
 
-    if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
-        let _ = entry.set_password(&encrypted);
-    }
+    entry_set(&encrypted);
     Ok(())
 }
 
-pub fn get_secret(key: &str) -> Result<Option<String>, String> {
+pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
+    let dir = raw_vault_dir();
+    set_secret_in(
+        &dir,
+        key,
+        value,
+        || {
+            Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT)
+                .ok()?
+                .get_password()
+                .ok()
+        },
+        |encoded| {
+            if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
+                let _ = key_entry.set_password(encoded);
+            }
+        },
+        |encrypted| {
+            if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
+                let _ = entry.set_password(encrypted);
+            }
+        },
+    )
+}
+
+fn get_secret_in<K, E>(
+    dir: &Path,
+    key: &str,
+    get_master_key: K,
+    keyring_get: E,
+) -> Result<Option<String>, String>
+where
+    K: FnOnce() -> Result<[u8; 32], String>,
+    E: FnOnce() -> Option<String>,
+{
+    ensure_vault_dir_in(dir);
+    let cached = {
+        let caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        caches.get(dir).and_then(|c| c.decrypted.get(key).cloned())
+    };
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+
     // Check secrets_vault.json first so newly updated keys always take precedence
     // even if the OS keyring failed to overwrite a stale entry.
-    let stored_opt = {
+    let (stored_opt, store_gen) = {
         let _guard = vault_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let vault = read_vault_map();
-        vault.get(key).cloned()
+        let (vault, gen) = read_vault_map_cached_in(dir);
+        (vault.get(key).cloned(), gen)
     };
+
+    let mut resolved = None;
+    let mut master_key_fn = Some(get_master_key);
+    let mut cached_key: Option<[u8; 32]> = None;
+    let mut fetch_key = || -> Result<[u8; 32], String> {
+        if let Some(k) = cached_key {
+            return Ok(k);
+        }
+        let f = master_key_fn
+            .take()
+            .ok_or_else(|| "マスターキーの取得に失敗しました".to_string())?;
+        let k = f()?;
+        cached_key = Some(k);
+        Ok(k)
+    };
+
     if let Some(stored) = stored_opt {
-        if let Ok(dec) = decrypt_secret_value(&stored) {
+        if let Ok(dec) = decrypt_secret_value_with_key_provider(&stored, &mut fetch_key) {
             let cleaned = sanitize_secret_value(key, &dec);
             if !cleaned.is_empty() {
-                return Ok(Some(cleaned));
+                resolved = Some(cleaned);
             }
         }
     }
 
-    if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
-        if let Ok(pw) = entry.get_password() {
-            if let Ok(dec) = decrypt_secret_value(&pw) {
+    if resolved.is_none() {
+        if let Some(pw) = keyring_get() {
+            if let Ok(dec) = decrypt_secret_value_with_key_provider(&pw, &mut fetch_key) {
                 let cleaned = sanitize_secret_value(key, &dec);
                 if !cleaned.is_empty() {
-                    return Ok(Some(cleaned));
+                    resolved = Some(cleaned);
                 }
             }
         }
     }
 
-    Ok(None)
+    let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = caches.entry(dir.to_path_buf()).or_default();
+    if entry.generation == store_gen {
+        entry.decrypted.insert(key.to_string(), resolved.clone());
+    }
+    Ok(resolved)
+}
+
+pub fn get_secret(key: &str) -> Result<Option<String>, String> {
+    let dir = raw_vault_dir();
+    get_secret_in(
+        &dir,
+        key,
+        || get_or_create_secret_cipher_key_for_dir(&dir),
+        || Entry::new(SERVICE_NAME, key).ok()?.get_password().ok(),
+    )
 }
 
 pub fn has_secret(key: &str) -> bool {
     matches!(get_secret(key), Ok(Some(v)) if !v.trim().is_empty())
 }
 
-#[allow(dead_code)]
-pub fn delete_secret(key: &str) -> Result<(), String> {
+fn delete_secret_in<D>(dir: &Path, key: &str, entry_delete: D) -> Result<(), String>
+where
+    D: FnOnce(),
+{
     {
         let _guard = vault_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut vault = read_vault_map();
+        let (mut vault, _) = read_vault_map_cached_in(dir);
         vault.remove(key);
-        let _ = write_vault_map(&vault);
+        let write_res = write_vault_map_in(dir, &vault);
+        let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = caches.entry(dir.to_path_buf()).or_default();
+        if write_res.is_ok() {
+            entry.vault_map = Some(vault);
+            entry.decrypted.insert(key.to_string(), None);
+        } else {
+            entry.vault_map = None;
+            entry.decrypted.remove(key);
+        }
+        entry.generation = entry.generation.wrapping_add(1);
     }
 
-    if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(_) => {}
-        }
-    }
+    entry_delete();
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn delete_secret(key: &str) -> Result<(), String> {
+    let dir = raw_vault_dir();
+    delete_secret_in(&dir, key, || {
+        if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(_) => {}
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -503,5 +702,146 @@ mod tests {
         assert!(!can_generate_new_master_key(true, false));
         assert!(!can_generate_new_master_key(false, true));
         assert!(!can_generate_new_master_key(true, true));
+    }
+
+    #[test]
+    fn secrets_cache_hits_and_invalidates_on_set_and_delete_per_dir() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir_a = std::env::temp_dir().join(format!("notelet_secrets_a_{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("notelet_secrets_b_{}", uuid::Uuid::new_v4()));
+
+        let keyring_calls = AtomicUsize::new(0);
+        let master_calls = AtomicUsize::new(0);
+
+        // First read of missing key queries keyring once and caches None.
+        let r1 = get_secret_in(
+            &dir_a,
+            "openai_api_key",
+            || {
+                master_calls.fetch_add(1, Ordering::SeqCst);
+                Ok([7u8; 32])
+            },
+            || {
+                keyring_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .unwrap();
+        assert_eq!(r1, None);
+        assert_eq!(keyring_calls.load(Ordering::SeqCst), 1);
+
+        // Second read hits cache without touching keyring again.
+        let r2 = get_secret_in(
+            &dir_a,
+            "openai_api_key",
+            || {
+                master_calls.fetch_add(1, Ordering::SeqCst);
+                Ok([7u8; 32])
+            },
+            || {
+                keyring_calls.fetch_add(1, Ordering::SeqCst);
+                Some("stale_keyring_value".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(r2, None);
+        assert_eq!(keyring_calls.load(Ordering::SeqCst), 1);
+
+        // set_secret updates disk and cache atomically using an isolated test master key.
+        set_secret_in(
+            &dir_a,
+            "openai_api_key",
+            "Bearer sk-cached-123",
+            || Some(B64.encode([7u8; 32])),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let r3 = get_secret_in(
+            &dir_a,
+            "openai_api_key",
+            || {
+                master_calls.fetch_add(1, Ordering::SeqCst);
+                Ok([9u8; 32])
+            },
+            || {
+                keyring_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .unwrap();
+        assert_eq!(r3.as_deref(), Some("sk-cached-123"));
+        assert_eq!(master_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(keyring_calls.load(Ordering::SeqCst), 1);
+
+        // Different temp dir is completely isolated from dir_a's cache.
+        let rb = get_secret_in(
+            &dir_b,
+            "openai_api_key",
+            || Ok([9u8; 32]),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(rb, None);
+
+        // delete_secret updates cache immediately to None.
+        delete_secret_in(&dir_a, "openai_api_key", || {}).unwrap();
+        let r4 = get_secret_in(
+            &dir_a,
+            "openai_api_key",
+            || Ok([9u8; 32]),
+            || {
+                keyring_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .unwrap();
+        assert_eq!(r4, None);
+        assert_eq!(keyring_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn master_key_fallback_is_cached_and_not_rewritten_repeatedly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("notelet_mkey_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = [11u8; 32];
+        let key_path = master_key_fallback_path_in(&dir);
+        fs::write(&key_path, B64.encode(key)).unwrap();
+
+        let (parsed, needs_upgrade) = read_master_key_file_with_meta(&key_path).unwrap();
+        assert_eq!(parsed, key);
+        assert_eq!(needs_upgrade, cfg!(windows));
+
+        let keyring_gets = AtomicUsize::new(0);
+        let k1 = get_or_create_secret_cipher_key_in(
+            &dir,
+            || {
+                keyring_gets.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mtime_after_first = fs::metadata(&key_path).unwrap().modified().unwrap();
+        let k2 = get_or_create_secret_cipher_key_in(
+            &dir,
+            || {
+                keyring_gets.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mtime_after_second = fs::metadata(&key_path).unwrap().modified().unwrap();
+        assert_eq!(k1, key);
+        assert_eq!(k2, key);
+        assert_eq!(keyring_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(mtime_after_first, mtime_after_second);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

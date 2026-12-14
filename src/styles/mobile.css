@@ -18,6 +18,17 @@ html.android-runtime .main-area {
   padding-bottom: calc(var(--sp-2) + env(safe-area-inset-bottom, 0px));
 }
 
+/* Android WebView では全面 backdrop-filter blur が高負荷なため無効化し、不透明度を高めた背景で代替する。 */
+html.android-runtime .settings-modal-backdrop {
+  background-color: rgba(17, 17, 17, 0.56);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.72);
+}
+
 .app-shell.mobile {
   --mobile-tabbar-height: calc(56px + env(safe-area-inset-bottom, 0px));
   --control-sm: 44px;
@@ -237,7 +248,6 @@ html.android-runtime .main-area {
   transform: translateX(-50%);
   z-index: 70;
   width: min(18rem, calc(100vw - 48px));
-  filter: drop-shadow(var(--shadow-md));
 }
 
 .mobile-record-bubble-body {
@@ -248,6 +258,7 @@ html.android-runtime .main-area {
   border-radius: var(--radius-md);
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-md);
 }
 
 .mobile-record-bubble-head {

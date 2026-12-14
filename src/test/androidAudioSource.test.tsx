@@ -28,6 +28,7 @@ vi.mock('../lib/platform', async (importOriginal) => {
 import { App } from '../App';
 import { SettingsView } from '../components/SettingsView';
 import { RecordingView } from '../components/RecordingView';
+import { NoteEditorView } from '../components/NoteEditorView';
 
 const makeSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   plan_tier: 'enterprise',
@@ -101,6 +102,10 @@ const setupAndroidAppInvoke = (opts: {
   savedSourceMode?: 'mic' | 'system' | 'both';
   startFallbackReason?: string | null;
   startFallbackDetail?: string | null;
+  switchFallbackReason?: string | null;
+  switchFallbackDetail?: string | null;
+  switchReturnMode?: 'mic' | 'system' | 'both';
+  switchError?: string | null;
 }) => {
   let currentSnapshot = makeSnapshot({
     ui_language: opts.uiLanguage ?? 'ja',
@@ -171,6 +176,27 @@ const setupAndroidAppInvoke = (opts: {
           fallback_reason: opts.startFallbackReason ?? null,
           fallback_detail: opts.startFallbackDetail ?? null,
         };
+      case 'switch_recording_source': {
+        if (opts.switchError) {
+          throw new Error(opts.switchError);
+        }
+        const requested = (args?.sourceMode as 'mic' | 'system' | 'both') ?? 'mic';
+        const effective = opts.switchReturnMode ?? (opts.switchFallbackReason ? 'mic' : requested);
+        return {
+          state: 'recording',
+          elapsed_ms: 500,
+          level_rms: 0.1,
+          waveform: new Array(48).fill(0),
+          device_name: effective === 'mic' ? 'Android Mic' : 'Android Mic + 本体音声',
+          source_mode: effective,
+          is_silent_warning: false,
+          error_message: null,
+          recovery_hint: null,
+          temp_wav_path: '/tmp/rec.wav',
+          fallback_reason: opts.switchFallbackReason ?? null,
+          fallback_detail: opts.switchFallbackDetail ?? null,
+        };
+      }
       default:
         return null;
     }
@@ -310,10 +336,203 @@ describe('#135: Android audio source selection UI and fallback notices', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '録音' }));
     await waitFor(() => {
-      expect(screen.getByRole('status')).toHaveTextContent(
-        '本体音声の録音許可が拒否されました。マイク録音に切り替えて継続します。'
+      const statuses = screen.getAllByRole('status');
+      expect(
+        statuses.some((el) =>
+          el.textContent?.includes(
+            '本体音声の録音許可が拒否されました。マイク録音に切り替えて継続します。'
+          )
+        )
+      ).toBe(true);
+    });
+  });
+
+  it('reverts UI selection, skips persisting failed mode, and shows fallback notice when live switch falls back', async () => {
+    setupAndroidAppInvoke({
+      supportsSystemAudio: true,
+      apiLevel: 34,
+      savedSourceMode: 'mic',
+      switchFallbackReason: 'capture_failed',
+      switchFallbackDetail: 'projection_stopped',
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('get_snapshot');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '録音' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('start_recording', expect.anything());
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '録音オプション' }));
+    const bothBtn = await screen.findByRole('button', { name: '両方' });
+    const micBtn = screen.getByRole('button', { name: 'マイク' });
+    fireEvent.click(bothBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('switch_recording_source', {
+        sourceMode: 'both',
+        deviceId: null,
+      });
+    });
+
+    await waitFor(() => {
+      const statuses = screen.getAllByRole('status');
+      expect(
+        statuses.some((el) => el.textContent?.includes('projection_stopped'))
+      ).toBe(true);
+    });
+
+    expect(micBtn).toHaveClass('active');
+    expect(bothBtn).not.toHaveClass('active');
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      'save_settings',
+      expect.objectContaining({
+        settings: expect.objectContaining({ audio_source_mode: 'both' }),
+      })
+    );
+  });
+
+  it('routes SettingsView source changes through switch_recording_source while recording', async () => {
+    setupAndroidAppInvoke({
+      supportsSystemAudio: true,
+      apiLevel: 34,
+      savedSourceMode: 'mic',
+      switchFallbackReason: 'permission_denied',
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('get_snapshot');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '録音' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('start_recording', expect.anything());
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '設定' }));
+    const sysBtn = await screen.findByRole('button', { name: '本体音声' });
+    fireEvent.click(sysBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('switch_recording_source', {
+        sourceMode: 'system',
+        deviceId: null,
+      });
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      'save_settings',
+      expect.objectContaining({
+        settings: expect.objectContaining({ audio_source_mode: 'system' }),
+      })
+    );
+    expect(screen.getByRole('button', { name: 'マイク' })).toHaveClass('active');
+    expect(sysBtn).not.toHaveClass('active');
+  });
+
+  it('persists new audio source when live switch succeeds without fallback', async () => {
+    setupAndroidAppInvoke({
+      supportsSystemAudio: true,
+      apiLevel: 34,
+      savedSourceMode: 'mic',
+      switchReturnMode: 'both',
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('get_snapshot');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '録音' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('start_recording', expect.anything());
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '録音オプション' }));
+    fireEvent.click(await screen.findByRole('button', { name: '両方' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'save_settings',
+        expect.objectContaining({
+          settings: expect.objectContaining({ audio_source_mode: 'both' }),
+        })
       );
     });
+  });
+
+  it('renders persistent fallback warning notice inside NoteEditorView during recording', () => {
+    setLocale('ja');
+    render(
+      <NoteEditorView
+        note={{
+          id: 'note-fb-1',
+          title: 'テスト録音',
+          created_at: '2026-12-14T00:00:00Z',
+          updated_at: '2026-12-14T00:00:00Z',
+          duration_sec: 0,
+          folder_id: 'personal',
+          tags: [],
+          participants: [],
+          manual_notes: '',
+          segments: [],
+          summary: '',
+          decisions: [],
+          action_items: [],
+          follow_up_draft: '',
+          asr_model_id: 'cloud-stepfun',
+          asr_provider_label: 'StepFun',
+          language: 'ja',
+          diarization_supported: false,
+          sync: { status: 'local', last_synced_at: null, error: null },
+          audio_path: null,
+          audio_encrypted: false,
+        }}
+        settings={makeSettings()}
+        recipes={[]}
+        transcribing={false}
+        transcribeError={null}
+        recordingNoteId="note-fb-1"
+        recordingStatus={{
+          state: 'recording',
+          elapsed_ms: 2000,
+          level_rms: 0.2,
+          waveform: [0.1, 0.2],
+          device_name: 'Android Mic',
+          source_mode: 'mic',
+          is_silent_warning: false,
+          error_message: null,
+          recovery_hint: null,
+          temp_wav_path: '/tmp/rec.wav',
+          fallback_reason: 'capture_failed',
+          fallback_detail: 'projection_stopped',
+        }}
+        onUpdateNote={vi.fn()}
+        onCopyText={vi.fn().mockResolvedValue(undefined)}
+        onPastePrepare={vi.fn().mockResolvedValue(undefined)}
+        onSummarize={vi.fn().mockResolvedValue(undefined)}
+        onDraftFollowup={vi.fn().mockResolvedValue(undefined)}
+        onRunRecipe={vi.fn().mockResolvedValue('')}
+        onSaveRecipe={vi.fn().mockResolvedValue(undefined)}
+        onChatNote={vi.fn().mockResolvedValue({ answer: '', citations: [] })}
+        onShareSlack={vi.fn().mockResolvedValue(undefined)}
+        onSendWebhook={vi.fn().mockResolvedValue(undefined)}
+        onAddDictionaryTerm={vi.fn().mockResolvedValue(undefined)}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    const statuses = screen.getAllByRole('status');
+    expect(
+      statuses.some((el) =>
+        el.textContent?.includes(
+          '本体音声の取得に失敗しました（projection_stopped）。マイク録音に切り替えて継続します。'
+        )
+      )
+    ).toBe(true);
   });
 
   it('renders audio source selector and system gain in SettingsView on Android and respects API < 29', () => {
