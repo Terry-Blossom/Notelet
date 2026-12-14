@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { isTauriRuntime } from './tauri';
 
 export type TauriEventSubscription<T = unknown> = {
@@ -20,12 +21,11 @@ export function useTauriEvent<T = unknown>(
     let cancelled = false;
     let unlisten: (() => void) | undefined;
 
-    void import('@tauri-apps/api/event').then(async ({ listen }) => {
-      const fn = await listen<T>(eventName, (ev) => {
-        if (!cancelled) {
-          handler(ev.payload);
-        }
-      });
+    void listen<T>(eventName, (ev) => {
+      if (!cancelled) {
+        handler(ev.payload);
+      }
+    }).then((fn) => {
       if (cancelled) {
         fn();
       } else {

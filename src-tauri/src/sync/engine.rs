@@ -506,11 +506,18 @@ pub struct SyncCycleResult {
     pub last_error: Option<String>,
 }
 
+pub fn sync_cycle_mutex() -> &'static tokio::sync::Mutex<()> {
+    static SYNC_CYCLE_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    SYNC_CYCLE_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub async fn run_sync_cycle(
     data: &Arc<Mutex<AppDataSnapshot>>,
     device_id: &str,
     _device_name: &str,
 ) -> Result<SyncCycleResult, String> {
+    let _sync_guard = sync_cycle_mutex().lock().await;
     let (settings, folders, popup_chat_sessions, chat_history, deleted_notes, notes_snapshot) = {
         let guard = data.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -1061,5 +1068,34 @@ mod tests {
             heartbeat_at: (Utc::now() - chrono::Duration::seconds(181)).to_rfc3339(),
         };
         assert!(!presence_visible_to_peer(&p, "local", Utc::now()));
+    }
+
+    #[test]
+    fn sync_cycle_mutex_serializes_concurrent_syncs() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let run_one = |active: Arc<std::sync::atomic::AtomicUsize>,
+                           max_concurrent: Arc<std::sync::atomic::AtomicUsize>| async move {
+                let _guard = sync_cycle_mutex().lock().await;
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            };
+
+            tokio::join!(
+                run_one(Arc::clone(&active), Arc::clone(&max_concurrent)),
+                run_one(Arc::clone(&active), Arc::clone(&max_concurrent)),
+                run_one(Arc::clone(&active), Arc::clone(&max_concurrent)),
+            );
+
+            assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        });
     }
 }

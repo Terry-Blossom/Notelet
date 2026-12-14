@@ -624,6 +624,7 @@ impl AudioManager {
         device_id: Option<String>,
         mic_gain: f32,
         system_gain: f32,
+        note_id: Option<&str>,
     ) -> Result<RecordingStatus, String> {
         self.start_with_decision(
             FallbackDecision {
@@ -634,6 +635,7 @@ impl AudioManager {
             device_id,
             mic_gain,
             system_gain,
+            note_id,
         )
     }
 
@@ -643,11 +645,12 @@ impl AudioManager {
         device_id: Option<String>,
         mic_gain: f32,
         system_gain: f32,
+        note_id: Option<&str>,
     ) -> Result<RecordingStatus, String> {
         let mg = mic_gain.clamp(0.1, 3.0);
         let sg = system_gain.clamp(0.1, 3.0);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.start_inner(decision, device_id, mg, sg)
+            self.start_inner(decision, device_id, mg, sg, note_id)
         }))
         .unwrap_or_else(|_| Err("録音デバイスの初期化中に予期しないエラーが発生しました。入力デバイスを確認してください。".to_string()))
     }
@@ -658,6 +661,7 @@ impl AudioManager {
         device_id: Option<String>,
         mic_gain: f32,
         system_gain: f32,
+        note_id: Option<&str>,
     ) -> Result<RecordingStatus, String> {
         if let Some(handle) = self.worker.take() {
             self.stop_flag.store(true, Ordering::SeqCst);
@@ -816,7 +820,8 @@ impl AudioManager {
 
         let temp_dir = storage::app_data_dir().join("temp_recordings");
         let _ = std::fs::create_dir_all(&temp_dir);
-        let wav_path = temp_dir.join(format!("rec_{}.wav", Uuid::new_v4()));
+        let wav_filename = build_temp_recording_filename(note_id);
+        let wav_path = temp_dir.join(wav_filename);
 
         self.stop_flag.store(false, Ordering::SeqCst);
         self.paused_flag.store(false, Ordering::SeqCst);
@@ -1233,7 +1238,7 @@ impl AudioManager {
                 }
 
                 process_16k_samples(&mixed.samples, &mut writer, &chunk_cb, &runtime);
-                if last_flush.elapsed() >= Duration::from_secs(5) {
+                if last_flush.elapsed() >= Duration::from_secs(1) {
                     if let Some(ref mut w) = writer {
                         let _ = w.flush();
                     }
@@ -1330,11 +1335,12 @@ impl AudioManager {
         rt.to_status()
     }
 
-    pub fn stop(&mut self) -> RecordingStatus {
+    pub fn begin_stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.worker.take()
+    }
+
+    pub fn finish_stop(&mut self) -> RecordingStatus {
         #[cfg(target_os = "android")]
         {
             crate::android_audio::unregister_sink();
@@ -1344,6 +1350,27 @@ impl AudioManager {
         rt.state = "idle".to_string();
         rt.level_rms = 0.0;
         rt.to_status()
+    }
+
+    pub fn stop(&mut self) -> RecordingStatus {
+        if let Some(handle) = self.begin_stop() {
+            let _ = handle.join();
+        }
+        self.finish_stop()
+    }
+}
+
+pub fn build_temp_recording_filename(note_id: Option<&str>) -> String {
+    let safe_id: String = note_id
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        format!("rec_{}.wav", Uuid::new_v4())
+    } else {
+        format!("rec_{}_{}.wav", safe_id, Uuid::new_v4())
     }
 }
 
@@ -1978,5 +2005,20 @@ mod tests {
         assert_eq!(sys_only.samples, vec![0.5, 0.5, 0.5]);
         assert_eq!(sys_only.mic_energy, 0.0);
         assert!(sys_only.sys_energy > 0.0);
+    }
+
+    #[test]
+    fn temp_recording_filename_includes_sanitized_note_id() {
+        let with_id = super::build_temp_recording_filename(Some("note-123_abc"));
+        assert!(with_id.starts_with("rec_note-123_abc_"));
+        assert!(with_id.ends_with(".wav"));
+
+        let sanitized = super::build_temp_recording_filename(Some("../evil/id:1"));
+        assert!(sanitized.starts_with("rec_evilid1_"));
+        assert!(sanitized.ends_with(".wav"));
+
+        let without_id = super::build_temp_recording_filename(None);
+        assert!(without_id.starts_with("rec_"));
+        assert!(without_id.ends_with(".wav"));
     }
 }

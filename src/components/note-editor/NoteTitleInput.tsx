@@ -29,6 +29,8 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
   latestNoteRef.current = note;
 
   const [titleDraft, setTitleDraft] = useState(note.title);
+  const latestDraftRef = useRef(titleDraft);
+  latestDraftRef.current = titleDraft;
   const titleSnapshotRef = useRef(note.title);
   const titleInputRef = useRef<HTMLTextAreaElement>(null);
   const skipTitleBlurSaveRef = useRef(false);
@@ -75,12 +77,6 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
     titleSnapshotRef.current = note.title;
   }, [note.title]);
 
-  useEffect(() => {
-    return () => {
-      if (titleSaveTimerRef.current) clearTimeout(titleSaveTimerRef.current);
-    };
-  }, []);
-
   const commitTitleDraft = useCallback(
     (draft: string, flushImmediately: boolean) => {
       const trimmed = draft.trim();
@@ -116,6 +112,33 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
     },
     [onFlushNote, onUpdateNote]
   );
+
+  const flushPendingTitleDraft = useCallback(() => {
+    if (!titleDirtyRef.current && !titleSaveTimerRef.current) return;
+    titleDirtyRef.current = false;
+    commitTitleDraft(latestDraftRef.current, true);
+  }, [commitTitleDraft]);
+
+  const flushPendingTitleRef = useRef(flushPendingTitleDraft);
+  flushPendingTitleRef.current = flushPendingTitleDraft;
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingTitleRef.current();
+      }
+    };
+    const onBeforeUnload = () => {
+      flushPendingTitleRef.current();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushPendingTitleRef.current();
+    };
+  }, []);
 
   const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter') {

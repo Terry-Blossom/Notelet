@@ -174,9 +174,8 @@ fn get_device_identity(state: State<AppState>) -> Result<DeviceIdentity, String>
 }
 
 #[tauri::command]
-fn get_snapshot(state: State<AppState>) -> AppDataSnapshot {
-    let snapshot = lock_data(state.inner()).clone();
-    snapshot
+async fn get_snapshot(state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
+    Ok(lock_data(state.inner()).clone())
 }
 
 #[tauri::command]
@@ -500,8 +499,10 @@ fn save_popup_chat_sessions(
 }
 
 #[tauri::command]
-fn list_audio_devices() -> Vec<AudioDeviceInfo> {
-    AudioManager::list_devices()
+async fn list_audio_devices() -> Vec<AudioDeviceInfo> {
+    tokio::task::spawn_blocking(AudioManager::list_devices)
+        .await
+        .unwrap_or_default()
 }
 
 fn validate_recording_asr(settings: &AppSettings, models: &[AsrModelInfo]) -> Result<(), String> {
@@ -621,6 +622,26 @@ fn get_audio_capture_capabilities() -> AudioCaptureCapabilities {
     audio::capture_capabilities()
 }
 
+fn persist_live_transcript_segment(app: &tauri::AppHandle, seg: &models::TranscriptSegment) {
+    let st_ref = app.state::<AppState>();
+    let Some(note_id) = st_ref
+        .active_recording_note_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let mut data = lock_data(st_ref.inner());
+    if let Some(note) = data.notes.iter_mut().find(|n| n.id == note_id) {
+        if !note.segments.iter().any(|s| s.id == seg.id) {
+            note.segments.push(seg.clone());
+            note.updated_at = chrono::Utc::now().to_rfc3339();
+            let _ = storage::save_snapshot(&data);
+        }
+    }
+}
+
 #[tauri::command]
 async fn start_recording(
     app: tauri::AppHandle,
@@ -677,6 +698,7 @@ async fn start_recording(
                 device_id,
                 settings.mic_gain,
                 settings.system_gain,
+                note_id.as_deref(),
             )
         };
         match res {
@@ -696,6 +718,7 @@ async fn start_recording(
             device_id,
             settings.mic_gain,
             settings.system_gain,
+            note_id.as_deref(),
         )?
     };
     state.recording_notification.on_recording_started(
@@ -794,6 +817,7 @@ async fn start_recording(
             let result = asr::run_soniox_realtime_session(ws_rx, ws_settings, ws_dict, move |seg| {
                 let st_ref = emit_app.state::<AppState>();
                 st_ref.recording_notification.on_transcript_segment(&seg.text);
+                persist_live_transcript_segment(&emit_app, &seg);
                 let _ = emit_app.emit("live-transcript-segment", seg);
             })
             .await;
@@ -969,6 +993,7 @@ async fn start_recording(
                                 };
                                 let st_ref = worker_app.state::<AppState>();
                                 st_ref.recording_notification.on_transcript_segment(&text);
+                                persist_live_transcript_segment(&worker_app, &seg);
                                 let _ = worker_app.emit("live-transcript-segment", seg);
                             }
                         }
@@ -1178,10 +1203,10 @@ async fn switch_recording_source(
 }
 
 #[tauri::command]
-fn pause_recording(state: State<AppState>) -> RecordingStatus {
+async fn pause_recording(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
     let status = state.audio.lock().unwrap_or_else(|e| e.into_inner()).pause();
     state.recording_notification.on_paused_changed(true);
-    status
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1249,12 +1274,25 @@ fn resize_recording_overlay(
 }
 
 #[tauri::command]
-fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingStatus {
-    let (status, tail_pcm) = {
+async fn stop_recording(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingStatus, String> {
+    let (tail_pcm, worker_handle) = {
         let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
         let tail = audio.take_live_pcm_bytes(1);
-        let st = audio.stop();
-        (st, tail)
+        let handle = audio.begin_stop();
+        (tail, handle)
+    };
+    if let Some(handle) = worker_handle {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
+    let status = {
+        let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+        audio.finish_stop()
     };
     if let Some(ws_tx) = state
         .soniox_ws_tx
@@ -1288,7 +1326,7 @@ fn stop_recording(app: tauri::AppHandle, state: State<AppState>) -> RecordingSta
         drop(data);
         let _ = win.hide();
     }
-    status
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1387,8 +1425,8 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_recording_status(state: State<AppState>) -> RecordingStatus {
-    state.audio.lock().unwrap_or_else(|e| e.into_inner()).status()
+async fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatus, String> {
+    Ok(state.audio.lock().unwrap_or_else(|e| e.into_inner()).status())
 }
 
 #[tauri::command]
@@ -3067,6 +3105,13 @@ pub fn run() {
     );
     builder
         .setup(|app| {
+            {
+                let st = app.state::<AppState>();
+                let mut guard = lock_data(st.inner());
+                if storage::recover_startup_temp_recordings(&mut guard) > 0 {
+                    let _ = storage::save_snapshot(&guard);
+                }
+            }
             let app_handle = app.handle().clone();
             let sync_data = app.state::<AppState>().data.clone();
             // 省電力のため 60 秒定期ポーリングは廃止し、起動時・編集デバウンス・手動同期・画面復帰時のイベント駆動同期のみ行う。

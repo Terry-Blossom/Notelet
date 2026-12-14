@@ -4282,6 +4282,39 @@ async fn connect_soniox_ws_with_config(
 /// - 軽量 VAD（無音ゲート）＋ 15秒ごとの keepalive で通信量・電池・課金を削減
 /// - `is_final: true` トークンを話者分離付きで確定セグメント化し、正常完了時は停止後の Async 再文字起こしを不要にする
 /// - 録音中の一時切断（`close_notify` 欠落・`UnexpectedEof` 等）は最大 3 回まで自動再接続する
+const SONIOX_WS_SEND_TIMEOUT_SECS: u64 = 8;
+
+async fn send_soniox_ws_msg<S>(
+    ws_sink: &mut S,
+    msg: tokio_tungstenite::tungstenite::Message,
+    context: &str,
+) -> Result<(), (String, bool)>
+where
+    S: futures_util::Sink<
+            tokio_tungstenite::tungstenite::Message,
+            Error = tokio_tungstenite::tungstenite::Error,
+        > + Unpin,
+{
+    use futures_util::SinkExt;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(SONIOX_WS_SEND_TIMEOUT_SECS),
+        ws_sink.send(msg),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            let err_str = e.to_string();
+            let transient = is_soniox_transient_disconnect(&err_str);
+            Err((format!("{context}: {err_str}"), transient))
+        }
+        Err(_) => Err((
+            format!("{context}: タイムアウト ({SONIOX_WS_SEND_TIMEOUT_SECS}s)"),
+            true,
+        )),
+    }
+}
+
 pub async fn run_soniox_realtime_session<F>(
     mut rx: tokio::sync::mpsc::Receiver<SonioxStreamMsg>,
     settings: AppSettings,
@@ -4404,32 +4437,42 @@ where
                                     hangover_chunks = hangover_chunks.saturating_sub(1);
                                 }
                                 if !bytes.is_empty() {
-                                    match ws_sink.send(Message::Binary(bytes)).await {
+                                    match send_soniox_ws_msg(
+                                        &mut ws_sink,
+                                        Message::Binary(bytes),
+                                        "Soniox WebSocket 音声送信エラー",
+                                    )
+                                    .await
+                                    {
                                         Ok(()) => {
                                             last_sent = std::time::Instant::now();
                                             reconnect_attempts = 0;
                                         }
-                                        Err(e) => {
-                                            let err_str = e.to_string();
-                                            if is_soniox_transient_disconnect(&err_str) {
-                                                break format!("Soniox WebSocket 音声送信エラー: {err_str}");
+                                        Err((err_msg, transient)) => {
+                                            if transient {
+                                                break err_msg;
                                             }
-                                            recv_err = Some(format!("Soniox WebSocket 音声送信エラー: {err_str}"));
+                                            recv_err = Some(err_msg);
                                             break 'session;
                                         }
                                     }
                                 }
                             } else if last_sent.elapsed() >= std::time::Duration::from_secs(15) {
-                                match ws_sink.send(Message::Text("{\"type\":\"keepalive\"}".to_string())).await {
+                                match send_soniox_ws_msg(
+                                    &mut ws_sink,
+                                    Message::Text("{\"type\":\"keepalive\"}".to_string()),
+                                    "Soniox WebSocket keepalive 送信エラー",
+                                )
+                                .await
+                                {
                                     Ok(()) => {
                                         last_sent = std::time::Instant::now();
                                     }
-                                    Err(e) => {
-                                        let err_str = e.to_string();
-                                        if is_soniox_transient_disconnect(&err_str) {
-                                            break format!("Soniox WebSocket keepalive 送信エラー: {err_str}");
+                                    Err((err_msg, transient)) => {
+                                        if transient {
+                                            break err_msg;
                                         }
-                                        recv_err = Some(format!("Soniox WebSocket keepalive 送信エラー: {err_str}"));
+                                        recv_err = Some(err_msg);
                                         break 'session;
                                     }
                                 }
@@ -4437,23 +4480,36 @@ where
                         }
                         Some(SonioxStreamMsg::Stop) | None => {
                             stop_requested = true;
-                            let _ = ws_sink.send(Message::Text(String::new())).await;
-                            let _ = ws_sink.flush().await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(SONIOX_WS_SEND_TIMEOUT_SECS),
+                                ws_sink.send(Message::Text(String::new())),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(SONIOX_WS_SEND_TIMEOUT_SECS),
+                                ws_sink.flush(),
+                            )
+                            .await;
                         }
                     }
                 }
                 _ = keepalive_interval.tick(), if !stop_requested => {
                     if last_sent.elapsed() >= std::time::Duration::from_secs(15) {
-                        match ws_sink.send(Message::Text("{\"type\":\"keepalive\"}".to_string())).await {
+                        match send_soniox_ws_msg(
+                            &mut ws_sink,
+                            Message::Text("{\"type\":\"keepalive\"}".to_string()),
+                            "Soniox WebSocket keepalive 送信エラー",
+                        )
+                        .await
+                        {
                             Ok(()) => {
                                 last_sent = std::time::Instant::now();
                             }
-                            Err(e) => {
-                                let err_str = e.to_string();
-                                if is_soniox_transient_disconnect(&err_str) {
-                                    break format!("Soniox WebSocket keepalive 送信エラー: {err_str}");
+                            Err((err_msg, transient)) => {
+                                if transient {
+                                    break err_msg;
                                 }
-                                recv_err = Some(format!("Soniox WebSocket keepalive 送信エラー: {err_str}"));
+                                recv_err = Some(err_msg);
                                 break 'session;
                             }
                         }
