@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 const SERVICE_NAME: &str = "app.notelet.desktop";
 const KEYCHAIN_ACCOUNT: &str = "__notelet_master_key__";
 const ENC_PREFIX: &str = "ENCv1:";
+#[cfg(windows)]
 const DPAPI_PREFIX: &str = "DPAPIv1:";
 
 fn vault_lock() -> &'static Mutex<()> {

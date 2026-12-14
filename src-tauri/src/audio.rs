@@ -1071,7 +1071,9 @@ impl AudioManager {
                     let want_sys = matches!(next_mode, AudioSourceMode::System | AudioSourceMode::Both);
                     let mut new_dev_name = String::new();
                     let mut mic_opened = false;
+                    #[cfg_attr(target_os = "android", allow(unused_mut))]
                     let mut sys_opened = false;
+                    #[cfg_attr(target_os = "android", allow(unused_mut))]
                     let mut sys_fallback_detail: Option<String> = None;
 
                     if want_mic {
