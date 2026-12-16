@@ -434,6 +434,12 @@ export interface PopupChatSession {
   messages: PopupChatMessage[];
 }
 
+export interface DeletedNoteRecord {
+  note_id: string;
+  notion_page_id?: string | null;
+  deleted_at: string;
+}
+
 export interface AppDataSnapshot {
   notes: Note[];
   folders: Folder[];
@@ -443,6 +449,7 @@ export interface AppDataSnapshot {
   audit_logs: AuditEvent[];
   chat_history?: ChatHistoryItem[];
   popup_chat_sessions?: PopupChatSession[];
+  deleted_notes?: DeletedNoteRecord[];
 }
 
 export interface NotionTarget {

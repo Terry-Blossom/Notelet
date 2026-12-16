@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { AppDataSnapshot, AppSettings, ProviderInfo, SyncConfig } from '../types';
 import { setLocale } from '../i18n';
 
@@ -193,6 +193,66 @@ describe('SyncSettingsPanel', () => {
     expect(screen.getByLabelText(/クラウドのみモード/)).toBeDisabled();
     expect(screen.getByRole('button', { name: '接続テスト' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '今すぐ同期' })).toBeDisabled();
+  });
+
+  it('awaits onBeforeSync before invoking sync_now', async () => {
+    const order: string[] = [];
+    let releaseBeforeSync!: () => void;
+    const onBeforeSync = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          order.push('before-sync-start');
+          releaseBeforeSync = () => {
+            order.push('before-sync-done');
+            resolve();
+          };
+        })
+    );
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case 'sync_list_providers':
+          return [d1Provider];
+        case 'sync_get_config':
+          return {
+            provider: 'd1',
+            values: { account_id: 'acc-1', database_id: 'db-1' },
+            secrets_set: { api_token: true },
+            cloud_only_mode: false,
+            last_sync_at: null,
+            last_error: null,
+          } satisfies SyncConfig;
+        case 'sync_now':
+          order.push('sync_now');
+          return {
+            notes: [],
+            folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }],
+            dictionary: [],
+            recipes: [],
+            settings: { ...baseSettings, sync_provider: 'd1' },
+            audit_logs: [],
+            chat_history: [],
+          } satisfies AppDataSnapshot;
+        default:
+          return null;
+      }
+    });
+
+    render(<SyncSettingsPanel settings={baseSettings} onBeforeSync={onBeforeSync} />);
+    await screen.findByLabelText(/アカウント ID/);
+
+    fireEvent.click(screen.getByRole('button', { name: '今すぐ同期' }));
+    await waitFor(() => {
+      expect(onBeforeSync).toHaveBeenCalledTimes(1);
+    });
+    expect(order).toEqual(['before-sync-start']);
+
+    await act(async () => {
+      releaseBeforeSync();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('同期が完了しました')).toBeInTheDocument();
+    expect(order).toEqual(['before-sync-start', 'before-sync-done', 'sync_now']);
   });
 
   it('displays sanitized connection errors and last_error status', async () => {

@@ -488,12 +488,36 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
 
     expect(mergeSyncedSnapshot(prev, staleIncoming)).toBe(prev);
 
-    const deletedElsewhere: AppDataSnapshot = {
+    const missingWithoutTombstone: AppDataSnapshot = {
       ...prev,
       notes: [],
     };
-    const mergedAfterDelete = mergeSyncedSnapshot(prev, deletedElsewhere);
+    const mergedWithoutTombstone = mergeSyncedSnapshot(prev, missingWithoutTombstone);
+    expect(mergedWithoutTombstone.notes).toHaveLength(1);
+    expect(mergedWithoutTombstone.notes[0].id).toBe('note-merge-1');
+
+    const deletedWithTombstone: AppDataSnapshot = {
+      ...prev,
+      notes: [],
+      deleted_notes: [
+        { note_id: 'note-merge-1', deleted_at: '2026-11-30T00:10:00.000Z' },
+      ],
+    };
+    const mergedAfterDelete = mergeSyncedSnapshot(prev, deletedWithTombstone);
     expect(mergedAfterDelete.notes).toHaveLength(0);
+
+    // Tombstone does not override a strictly newer pending local edit
+    const newerPendingPrev: AppDataSnapshot = {
+      ...prev,
+      notes: [
+        {
+          ...syncedNote,
+          updated_at: '2026-11-30T00:20:00.000Z',
+          sync: { status: 'pending', last_synced_at: null, error: null },
+        },
+      ],
+    };
+    expect(mergeSyncedSnapshot(newerPendingPrev, deletedWithTombstone).notes).toHaveLength(1);
 
     const metadataOnly: Note = {
       ...syncedNote,
@@ -567,6 +591,26 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
     expect(mergedFields.notes[0].tags).toEqual(['t1']);
     expect(mergedFields.notes[0].follow_up_draft).toBe('確認お願いします');
     expect(mergedFields.notes[0].pinned).toBe(true);
+
+    // mergeSyncedSnapshot detects segments / duration_sec / summary_history diffs at the same updated_at
+    const incomingWithBodyDiff: AppDataSnapshot = {
+      ...prev,
+      notes: [
+        {
+          ...syncedNote,
+          duration_sec: 120,
+          segments: [{ id: 's-new', start_ms: 0, end_ms: 5000, speaker: 'S1', text: '追記' }],
+          summary_history: [
+            { id: 'rev-new', created_at: '2026-11-30T00:00:00.000Z', model_label: 'm1', summary: 'v1' },
+          ],
+        },
+      ],
+    };
+    const mergedBodyDiff = mergeSyncedSnapshot(prev, incomingWithBodyDiff);
+    expect(mergedBodyDiff).not.toBe(prev);
+    expect(mergedBodyDiff.notes[0].duration_sec).toBe(120);
+    expect(mergedBodyDiff.notes[0].segments).toHaveLength(1);
+    expect(mergedBodyDiff.notes[0].summary_history).toHaveLength(1);
   });
 
   it('does not roll back pending local rename when fetch_cloud_note_content returns old title', async () => {
@@ -1003,5 +1047,85 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
     expect(
       screen.queryByText('No summary yet (generate one with the button below or at the top right)')
     ).not.toBeInTheDocument();
+  });
+
+  it('keeps cached viewerNote visible during cloud_only re-fetch on updated_at change and shows orphan folder notes in sidebar', async () => {
+    const cloudNoteV1: Note = {
+      ...createEmptyNote('missing-folder-id'),
+      id: 'note-cloud-cache',
+      title: 'キャッシュ保持ノート',
+      updated_at: '2026-12-01T10:00:00.000Z',
+      storage_mode: 'cloud_only',
+      segments: [],
+      sync: { status: 'synced', last_synced_at: '2026-12-01T10:00:00.000Z', error: null },
+    };
+    const resolvers: Array<(n: Note) => void> = [];
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'fetch_cloud_note_content') {
+        return new Promise<Note>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const props = {
+      folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' as const }],
+      settings: makeSettings({ sync_provider: 'd1', cloud_only_mode: true }),
+      recipes: [],
+      secretStatus: makeSecrets({ sync_configured: true }),
+      transcribing: false,
+      transcribeError: null,
+      onUpdateNote: vi.fn(),
+      onCopyText: vi.fn(),
+      onPastePrepare: vi.fn(),
+      onSummarize: vi.fn(),
+      onDraftFollowup: vi.fn(),
+      onRunRecipe: vi.fn(),
+      onSaveRecipe: vi.fn(),
+      onChatNote: vi.fn(),
+      onShareSlack: vi.fn(),
+      onSendWebhook: vi.fn(),
+      onAddDictionaryTerm: vi.fn(),
+      onGoSettings: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <NoteEditorView {...props} note={cloudNoteV1} allNotes={[cloudNoteV1]} />
+    );
+
+    // Note with unknown folder_id must still render in the sidebar under the fallback folder.
+    expect(screen.getByRole('button', { name: 'キャッシュ保持ノート' })).toBeInTheDocument();
+    expect(resolvers).toHaveLength(1);
+
+    await act(async () => {
+      resolvers[0]({
+        ...cloudNoteV1,
+        duration_sec: 15,
+        segments: [{ id: 's1', start_ms: 0, end_ms: 15000, speaker: 'S1', text: '初回本文' }],
+      });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('初回本文')).toBeInTheDocument();
+
+    // updated_at changes -> re-fetches while keeping cached viewerNote visible (no blank flash!)
+    const cloudNoteV2: Note = {
+      ...cloudNoteV1,
+      updated_at: '2026-12-01T10:05:00.000Z',
+    };
+    rerender(<NoteEditorView {...props} note={cloudNoteV2} allNotes={[cloudNoteV2]} />);
+    expect(resolvers).toHaveLength(2);
+    expect(screen.getByText('初回本文')).toBeInTheDocument();
+    expect(screen.getByText('クラウドから読み込み中...')).toBeInTheDocument();
+
+    await act(async () => {
+      resolvers[1]({
+        ...cloudNoteV2,
+        duration_sec: 30,
+        segments: [{ id: 's1', start_ms: 0, end_ms: 30000, speaker: 'S1', text: '更新後本文' }],
+      });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('更新後本文')).toBeInTheDocument();
   });
 });

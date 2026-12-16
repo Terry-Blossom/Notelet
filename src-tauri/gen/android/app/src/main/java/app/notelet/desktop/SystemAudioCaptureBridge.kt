@@ -318,8 +318,8 @@ object SystemAudioCaptureBridge {
     }
   }
 
-  internal fun stopCaptureInternal(keepServiceAlive: Boolean) {
-    capturing.set(false)
+  internal fun stopCaptureInternal(keepServiceAlive: Boolean): Boolean {
+    val wasCapturing = capturing.getAndSet(false)
     val recordToRelease: AudioRecord?
     val projectionToStop: MediaProjection?
     val callbackToUnregister: MediaProjection.Callback?
@@ -351,7 +351,7 @@ object SystemAudioCaptureBridge {
           }
         }
       }
-      return
+      return wasCapturing
     }
 
     if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
@@ -409,6 +409,7 @@ object SystemAudioCaptureBridge {
       }
       releaseResources()
     }
+    return wasCapturing
   }
 
   private fun releaseProjectionSafely(
@@ -429,7 +430,7 @@ object SystemAudioCaptureBridge {
     }
   }
 
-  private fun notifyNativeCaptureStopped(reason: String) {
+  internal fun notifyNativeCaptureStopped(reason: String) {
     try {
       nativeOnCaptureStopped(reason)
     } catch (e: UnsatisfiedLinkError) {

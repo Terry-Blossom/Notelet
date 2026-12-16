@@ -6,7 +6,6 @@ use crate::secrets;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use chrono::Utc;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
@@ -1049,8 +1048,9 @@ pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
     Ok(())
 }
 
-pub fn flush_snapshot_sync() {
+pub fn flush_snapshot_sync_checked() -> Result<(), String> {
     if let Some(w) = SNAPSHOT_WRITER.get() {
+        let mut flush_err: Option<String> = None;
         {
             let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.delta.as_ref().is_none_or(PendingDelta::is_empty) || guard.in_flight {
@@ -1060,6 +1060,9 @@ pub fn flush_snapshot_sync() {
                 while !guard.delta.as_ref().is_none_or(PendingDelta::is_empty) || guard.in_flight {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     if remaining.is_zero() {
+                        flush_err = Some(
+                            "flush_snapshot_sync timed out waiting for writer thread".to_string(),
+                        );
                         eprintln!("[notelet] flush_snapshot_sync timed out waiting for writer thread");
                         break;
                     }
@@ -1069,6 +1072,9 @@ pub fn flush_snapshot_sync() {
                         .unwrap_or_else(|e| e.into_inner());
                     guard = g;
                     if timeout_res.timed_out() {
+                        flush_err = Some(
+                            "flush_snapshot_sync timed out waiting for writer thread".to_string(),
+                        );
                         eprintln!("[notelet] flush_snapshot_sync timed out waiting for writer thread");
                         break;
                     }
@@ -1076,19 +1082,30 @@ pub fn flush_snapshot_sync() {
                         && !guard.in_flight
                         && !guard.delta.as_ref().is_none_or(PendingDelta::is_empty)
                     {
+                        flush_err =
+                            Some("flush_snapshot_sync stopped after writer error".to_string());
                         eprintln!("[notelet] flush_snapshot_sync stopped after writer error");
                         break;
                     }
                 }
             }
         }
+        if let Some(err) = flush_err {
+            return Err(err);
+        }
         if let Err(err) = with_db(|conn| {
             conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
                 .map_err(|e| format!("WAL checkpoint 失敗: {e}"))
         }) {
             eprintln!("[notelet] flush_snapshot_sync checkpoint error: {err}");
+            return Err(err);
         }
     }
+    Ok(())
+}
+
+pub fn flush_snapshot_sync() {
+    let _ = flush_snapshot_sync_checked();
 }
 
 pub fn append_audit(snapshot: &mut AppDataSnapshot, action: &str, detail: &str) {
@@ -1097,7 +1114,7 @@ pub fn append_audit(snapshot: &mut AppDataSnapshot, action: &str, detail: &str) 
         0,
         AuditEvent {
             id: Uuid::new_v4().to_string(),
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: crate::sync::utc_now_rfc3339(),
             action: action.to_string(),
             detail: detail.to_string(),
         },
@@ -1556,7 +1573,7 @@ pub fn recover_startup_temp_recordings_in(
                     if note.duration_sec == 0 {
                         note.duration_sec = duration_sec;
                     }
-                    note.updated_at = Utc::now().to_rfc3339();
+                    note.updated_at = crate::sync::utc_now_rfc3339();
                     remove_temp_file_logged(&path, "既存ノートへ復旧完了");
                     recovered += 1;
                 }
@@ -1571,7 +1588,7 @@ pub fn recover_startup_temp_recordings_in(
             let new_id = deterministic_recovered_note_id(fname);
             match retain_audio_file_to_dir(&path, dest_audio_dir, &new_id, encrypt) {
                 Ok((retained_path, enc)) => {
-                    let now = Utc::now().to_rfc3339();
+                    let now = crate::sync::utc_now_rfc3339();
                     let folder_id = snapshot
                         .folders
                         .first()
@@ -1871,12 +1888,13 @@ pub fn delete_note(snapshot: &mut AppDataSnapshot, note_id: &str) -> bool {
     cleanup_temp_recordings_for_note_in(&app_data_dir().join("temp_recordings"), note_id);
     snapshot.notes.retain(|n| n.id != note_id);
     if snapshot.notes.len() < before {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::sync::utc_now_rfc3339();
         snapshot.deleted_notes.retain(|d| d.note_id != note_id);
         snapshot.deleted_notes.push(crate::models::DeletedNoteRecord {
             note_id: note_id.to_string(),
             notion_page_id,
             deleted_at: now,
+            synced: false,
         });
         true
     } else {
@@ -2780,6 +2798,7 @@ mod migration_tests {
             note_id: "note-gone".to_string(),
             notion_page_id: None,
             deleted_at: "2026-01-01T00:00:00Z".to_string(),
+            synced: false,
         });
 
         let count = recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap);
@@ -2855,6 +2874,7 @@ mod migration_tests {
             note_id: det_id,
             notion_page_id: None,
             deleted_at: "2026-01-01T00:00:00Z".to_string(),
+            synced: false,
         });
         write_test_wav(&wav, 16_000, 16_000, 500, true);
         backdate_file(&wav, 30);

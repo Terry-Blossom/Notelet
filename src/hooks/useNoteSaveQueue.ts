@@ -21,7 +21,7 @@ export function useNoteSaveQueue(
   const notePendingRef = useRef<Record<string, Note>>({});
   const noteInFlightRef = useRef<Record<string, number>>({});
   const noteInFlightNoteRef = useRef<Record<string, Note>>({});
-  const noteSaveChainsRef = useRef<Record<string, Promise<void> | undefined>>({});
+  const noteSaveChainsRef = useRef<Record<string, Promise<boolean> | undefined>>({});
   const noteRetryCountRef = useRef<Record<string, number>>({});
   const latestQueuedRef = useRef<Record<string, { note: Note; baseSnapNote: Note | undefined }>>({});
   const unmountedRef = useRef(false);
@@ -58,9 +58,10 @@ export function useNoteSaveQueue(
   );
 
   const drainNote = useCallback(
-    (id: string): Promise<void> => {
+    (id: string): Promise<boolean> => {
       const prevChain = noteSaveChainsRef.current[id];
-      const run = async () => {
+      const run = async (): Promise<boolean> => {
+        let ok = true;
         while (true) {
           const pending = notePendingRef.current[id];
           if (!pending) break;
@@ -91,6 +92,7 @@ export function useNoteSaveQueue(
               }));
             }
           } catch (e) {
+            ok = false;
             if (!notePendingRef.current[id]) {
               notePendingRef.current[id] = pending;
             }
@@ -120,9 +122,10 @@ export function useNoteSaveQueue(
             }
           }
         }
+        return ok && !notePendingRef.current[id];
       };
 
-      const chained = prevChain ? prevChain.catch(() => {}).then(run) : run();
+      const chained = prevChain ? prevChain.catch(() => false).then(run) : run();
       noteSaveChainsRef.current[id] = chained;
       void chained.finally(() => {
         if (noteSaveChainsRef.current[id] === chained) {
@@ -135,22 +138,24 @@ export function useNoteSaveQueue(
   );
 
   const flushPendingNote = useCallback(
-    async (noteId?: string) => {
-      if (!isTauriRuntime()) return;
+    async (noteId?: string): Promise<boolean> => {
+      if (!isTauriRuntime()) return true;
       if (noteId) {
         const activeChain = noteSaveChainsRef.current[noteId];
         if (notePendingRef.current[noteId]) {
-          await drainNote(noteId);
-        } else if (activeChain) {
-          await activeChain;
+          return drainNote(noteId);
         }
-        return;
+        if (activeChain) {
+          return activeChain;
+        }
+        return true;
       }
       const idSet = new Set<string>([
         ...Object.keys(notePendingRef.current),
         ...Object.keys(noteSaveChainsRef.current),
       ]);
-      const tasks: Promise<void>[] = [];
+      if (idSet.size === 0) return true;
+      const tasks: Promise<boolean>[] = [];
       for (const id of idSet) {
         const activeChain = noteSaveChainsRef.current[id];
         if (notePendingRef.current[id]) {
@@ -159,7 +164,8 @@ export function useNoteSaveQueue(
           tasks.push(activeChain);
         }
       }
-      await Promise.all(tasks);
+      const results = await Promise.all(tasks);
+      return results.every(Boolean);
     },
     [drainNote]
   );
@@ -278,9 +284,17 @@ export function useNoteSaveQueue(
     []
   );
 
+  const hasPendingNoteWork = useCallback(
+    () =>
+      Object.keys(notePendingRef.current).length > 0 ||
+      Object.keys(noteSaveChainsRef.current).length > 0,
+    []
+  );
+
   return {
     getBusyNoteIds,
     listPendingNoteIds,
+    hasPendingNoteWork,
     cancelPendingNoteSave,
     flushPendingNote,
     queueNoteUpdate,

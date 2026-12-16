@@ -53,6 +53,7 @@ export function resolveSyncFieldLabel(labelKey: string): string {
 export interface SyncSettingsPanelProps {
   settings: AppSettings;
   syncStatus?: SyncStatusEvent | null;
+  onBeforeSync?: () => Promise<void> | void;
   onSyncSnapshot?: (snapshot: AppDataSnapshot) => void;
   onConfigSaved?: () => Promise<void> | void;
   onNotice?: (message: string) => void;
@@ -61,6 +62,7 @@ export interface SyncSettingsPanelProps {
 export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
   settings,
   syncStatus,
+  onBeforeSync,
   onSyncSnapshot,
   onConfigSaved,
   onNotice,
@@ -194,6 +196,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
     setFeedback(null);
     try {
       if (isTauriRuntime()) {
+        await onBeforeSync?.();
         const snap = await apiSyncNow();
         if (snap) onSyncSnapshot?.(snap);
         const refreshed = await apiSyncGetConfig();
