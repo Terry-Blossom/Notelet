@@ -85,7 +85,7 @@ pub fn list_adapters(settings: &AppSettings) -> Vec<IntegrationAdapterInfo> {
             min_plan: PlanTier::Basic,
             description: format!(
                 "同梱の mcp-server/index.mjs 経由でローカルノートを検索・参照します（現在の範囲: {}）。",
-                settings.mcp_scope
+                resolve_mcp_scope(settings)
             ),
             required_config: "Node.js 18+ とクライアントへの設定登録".into(),
         },
@@ -164,12 +164,19 @@ pub async fn send_generic_webhook(note: &Note, url: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn resolve_mcp_scope(settings: &AppSettings) -> &str {
+    let raw_scope = settings.mcp_scope.trim();
+    if raw_scope.is_empty()
+        || (settings.plan_tier == PlanTier::Basic && raw_scope == "personal_30d")
+    {
+        "workspace"
+    } else {
+        raw_scope
+    }
+}
+
 pub fn build_mcp_config_preview(settings: &AppSettings) -> String {
-    let scope_val = match settings.plan_tier {
-        PlanTier::Basic => "personal_30d",
-        PlanTier::Business => "workspace",
-        PlanTier::Enterprise => settings.mcp_scope.as_str(),
-    };
+    let scope_val = resolve_mcp_scope(settings);
     let server_path = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.join("mcp-server").join("index.mjs")))
@@ -537,6 +544,57 @@ mod tests {
         assert!(validate_slack_webhook("https://evil.example/services/T/B/X").is_err());
         assert!(validate_slack_webhook("https://hooks.slack.com/other/T/B/X").is_err());
         assert!(validate_slack_webhook("https://user@hooks.slack.com/services/T/B/X").is_err());
+    }
+
+    #[test]
+    fn build_mcp_config_preview_defaults_to_workspace_scope() {
+        let default_settings = AppSettings::default();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&build_mcp_config_preview(&default_settings)).unwrap();
+        let args = parsed["mcpServers"]["notelet"]["args"].as_array().unwrap();
+        let scope_idx = args.iter().position(|v| v == "--scope").unwrap();
+        assert_eq!(args[scope_idx + 1], "workspace");
+
+        // Legacy persisted settings saved with Basic + personal_30d (no UI existed to change it)
+        let legacy = AppSettings {
+            plan_tier: PlanTier::Basic,
+            mcp_scope: "personal_30d".to_string(),
+            ..AppSettings::default()
+        };
+        let parsed_legacy: serde_json::Value =
+            serde_json::from_str(&build_mcp_config_preview(&legacy)).unwrap();
+        let legacy_args = parsed_legacy["mcpServers"]["notelet"]["args"]
+            .as_array()
+            .unwrap();
+        let legacy_idx = legacy_args.iter().position(|v| v == "--scope").unwrap();
+        assert_eq!(legacy_args[legacy_idx + 1], "workspace");
+
+        // Explicit custom scope on Enterprise or Basic is respected.
+        let custom = AppSettings {
+            plan_tier: PlanTier::Enterprise,
+            mcp_scope: "admin_custom".to_string(),
+            ..AppSettings::default()
+        };
+        let parsed_custom: serde_json::Value =
+            serde_json::from_str(&build_mcp_config_preview(&custom)).unwrap();
+        let custom_args = parsed_custom["mcpServers"]["notelet"]["args"]
+            .as_array()
+            .unwrap();
+        let custom_idx = custom_args.iter().position(|v| v == "--scope").unwrap();
+        assert_eq!(custom_args[custom_idx + 1], "admin_custom");
+
+        let ent_30d = AppSettings {
+            plan_tier: PlanTier::Enterprise,
+            mcp_scope: "personal_30d".to_string(),
+            ..AppSettings::default()
+        };
+        let parsed_ent_30d: serde_json::Value =
+            serde_json::from_str(&build_mcp_config_preview(&ent_30d)).unwrap();
+        let ent_args = parsed_ent_30d["mcpServers"]["notelet"]["args"]
+            .as_array()
+            .unwrap();
+        let ent_idx = ent_args.iter().position(|v| v == "--scope").unwrap();
+        assert_eq!(ent_args[ent_idx + 1], "personal_30d");
     }
 }
 

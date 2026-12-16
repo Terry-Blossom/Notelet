@@ -504,7 +504,16 @@ fn read_kv_json<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) ->
 }
 
 fn parse_note_row_json(raw: &str) -> Option<Note> {
-    let mut note: Note = serde_json::from_str(raw).ok()?;
+    let mut note: Note = match serde_json::from_str(raw) {
+        Ok(note) => note,
+        Err(err) => {
+            eprintln!(
+                "[notelet] failed to deserialize note row JSON (len={}): {err}",
+                raw.len()
+            );
+            return None;
+        }
+    };
     if note.imported_notion_page_id.is_none() && raw.contains("\"page_id\"") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
             note.imported_notion_page_id = v
@@ -521,19 +530,40 @@ fn parse_note_row_json(raw: &str) -> Option<Note> {
 
 fn load_snapshot_from_conn(conn: &Connection) -> AppDataSnapshot {
     let mut snap = default_snapshot();
-    if let Ok(mut stmt) = conn.prepare("SELECT json FROM notes ORDER BY updated_at DESC, id ASC") {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-            let mut notes: Vec<Note> = rows
-                .filter_map(Result::ok)
-                .filter_map(|raw| parse_note_row_json(&raw))
-                .collect();
-            notes.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            snap.notes = notes;
+    match conn.prepare("SELECT id, json FROM notes ORDER BY updated_at DESC, id ASC") {
+        Ok(mut stmt) => match stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            Ok(rows) => {
+                let mut notes: Vec<Note> = Vec::new();
+                for row in rows {
+                    match row {
+                        Ok((id, raw)) => {
+                            if let Some(note) = parse_note_row_json(&raw) {
+                                notes.push(note);
+                            } else {
+                                eprintln!("[notelet] dropped unreadable note row id={id}");
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[notelet] failed to read note row from sqlite: {err}");
+                        }
+                    }
+                }
+                notes.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                snap.notes = notes;
+            }
+            Err(err) => {
+                eprintln!("[notelet] failed to query notes table: {err}");
+            }
+        },
+        Err(err) => {
+            eprintln!("[notelet] failed to prepare notes query: {err}");
         }
     }
     if let Some(settings) = read_kv_json::<AppSettings>(conn, "settings") {
@@ -817,9 +847,58 @@ fn snapshot_writer() -> &'static SnapshotWriter {
 }
 
 fn note_persistence_version(note: &Note) -> String {
-    // updated_at を変えずに更新される同期状態・storage_mode・音声保持状態等も差分判定に含める。
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for field in [
+        note.title.as_str(),
+        note.folder_id.as_str(),
+        note.summary.as_str(),
+        note.manual_notes.as_str(),
+        note.follow_up_draft.as_str(),
+    ] {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.update((note.segments.len() as u64).to_le_bytes());
+    for seg in &note.segments {
+        hasher.update((seg.id.len() as u64).to_le_bytes());
+        hasher.update(seg.id.as_bytes());
+        hasher.update(seg.start_ms.to_le_bytes());
+        hasher.update(seg.end_ms.to_le_bytes());
+        hasher.update((seg.speaker.len() as u64).to_le_bytes());
+        hasher.update(seg.speaker.as_bytes());
+        hasher.update((seg.text.len() as u64).to_le_bytes());
+        hasher.update(seg.text.as_bytes());
+    }
+    for list in [&note.tags, &note.participants, &note.decisions] {
+        hasher.update((list.len() as u64).to_le_bytes());
+        for item in list {
+            hasher.update((item.len() as u64).to_le_bytes());
+            hasher.update(item.as_bytes());
+        }
+    }
+    hasher.update((note.action_items.len() as u64).to_le_bytes());
+    for a in &note.action_items {
+        hasher.update((a.id.len() as u64).to_le_bytes());
+        hasher.update(a.id.as_bytes());
+        hasher.update((a.text.len() as u64).to_le_bytes());
+        hasher.update(a.text.as_bytes());
+        hasher.update((a.assignee.len() as u64).to_le_bytes());
+        hasher.update(a.assignee.as_bytes());
+        hasher.update([u8::from(a.done)]);
+    }
+    let content_fp = format!("{:x}", hasher.finalize());
+
+    // updated_at を変えずに更新される本文・メタデータ・同期状態・storage_mode・音声保持状態等も差分判定に含める。
     serde_json::json!([
         note.updated_at,
+        note.title,
+        note.folder_id,
+        note.summary.len(),
+        note.manual_notes.len(),
+        note.segments.len(),
+        content_fp,
         note.storage_mode,
         note.audio_path,
         note.audio_encrypted,
@@ -2187,9 +2266,47 @@ mod migration_tests {
         with_enc.audio_encrypted = true;
         assert_ne!(note_persistence_version(&with_enc), v0);
 
-        let mut with_pending = base;
+        let mut with_pending = base.clone();
         with_pending.transcribe_pending = true;
         assert_ne!(note_persistence_version(&with_pending), v0);
+    }
+
+    #[test]
+    fn body_and_metadata_edits_update_note_persistence_version_without_updated_at_change() {
+        let base = sample_note("n-body", "元タイトル", "2026-01-01T00:00:00Z");
+        let v0 = note_persistence_version(&base);
+
+        let mut with_title = base.clone();
+        with_title.title = "新タイトル".to_string();
+        assert_ne!(note_persistence_version(&with_title), v0);
+
+        let mut with_folder = base.clone();
+        with_folder.folder_id = "work".to_string();
+        assert_ne!(note_persistence_version(&with_folder), v0);
+
+        let mut with_summary = base.clone();
+        with_summary.summary = "要約ABC".to_string();
+        let v_summary = note_persistence_version(&with_summary);
+        assert_ne!(v_summary, v0);
+
+        // Same-length body edit must also invalidate the version.
+        let mut with_summary_same_len = with_summary.clone();
+        with_summary_same_len.summary = "要約XYZ".to_string();
+        assert_ne!(note_persistence_version(&with_summary_same_len), v_summary);
+
+        let mut with_memo = base.clone();
+        with_memo.manual_notes = "追記メモ".to_string();
+        assert_ne!(note_persistence_version(&with_memo), v0);
+
+        let mut with_seg = base;
+        with_seg.segments.push(crate::models::TranscriptSegment {
+            id: "seg-1".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            speaker: "話者1".to_string(),
+            text: "本文".to_string(),
+        });
+        assert_ne!(note_persistence_version(&with_seg), v0);
     }
 
     #[test]

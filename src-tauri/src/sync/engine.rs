@@ -248,8 +248,12 @@ fn apply_remote_payload(
             note.manual_notes = v.to_string();
         }
         if let Some(v) = payload.get("segments") {
-            if let Ok(segs) = serde_json::from_value(v.clone()) {
-                note.segments = segs;
+            match serde_json::from_value(v.clone()) {
+                Ok(segs) => note.segments = segs,
+                Err(err) => eprintln!(
+                    "[notelet] sync failed to deserialize segments for note {}: {err}",
+                    note.id
+                ),
             }
         }
         if let Some(v) = payload.get("summary").and_then(|v| v.as_str()) {
@@ -263,8 +267,12 @@ fn apply_remote_payload(
             .collect();
     }
     if let Some(v) = payload.get("action_items") {
-        if let Ok(items) = serde_json::from_value(v.clone()) {
-            note.action_items = items;
+        match serde_json::from_value(v.clone()) {
+            Ok(items) => note.action_items = items,
+            Err(err) => eprintln!(
+                "[notelet] sync failed to deserialize action_items for note {}: {err}",
+                note.id
+            ),
         }
     }
     if let Some(v) = payload.get("follow_up_draft").and_then(|v| v.as_str()) {
@@ -286,8 +294,12 @@ fn apply_remote_payload(
         note.pinned = v;
     }
     if let Some(v) = payload.get("summary_history") {
-        if let Ok(h) = serde_json::from_value(v.clone()) {
-            note.summary_history = h;
+        match serde_json::from_value(v.clone()) {
+            Ok(h) => note.summary_history = h,
+            Err(err) => eprintln!(
+                "[notelet] sync failed to deserialize summary_history for note {}: {err}",
+                note.id
+            ),
         }
     }
     if let Some(v) = payload.get("imported_notion_page_id").and_then(|v| v.as_str()) {
@@ -437,20 +449,19 @@ impl SyncEngine {
     }
 }
 
-pub async fn hydrate_cloud_only_note(
+pub(crate) fn cloud_only_note_needs_hydration(note: &Note) -> bool {
+    note.storage_mode == "cloud_only"
+        && (note.summary.trim().is_empty() || note.segments.is_empty())
+}
+
+async fn hydrate_cloud_only_note_with_provider(
     note: &mut Note,
-    settings: &AppSettings,
+    provider: &dyn SyncProvider,
     popup_chat_sessions: &mut Vec<PopupChatSession>,
 ) -> Result<(), String> {
-    if note.storage_mode != "cloud_only" {
+    if !cloud_only_note_needs_hydration(note) {
         return Ok(());
     }
-    if !note.summary.is_empty() || !note.manual_notes.is_empty() || !note.segments.is_empty() {
-        return Ok(());
-    }
-    let Some(provider) = build_provider(settings)? else {
-        return Err("クラウド同期が未設定のため、ノート本文を取得できません。".to_string());
-    };
     let remote = provider
         .fetch_note(&note.id)
         .await?
@@ -459,6 +470,20 @@ pub async fn hydrate_cloud_only_note(
     apply_remote_payload(note, &remote.payload, &mut chats);
     merge_note_chat_sessions(popup_chat_sessions, &note.id, chats);
     Ok(())
+}
+
+pub async fn hydrate_cloud_only_note(
+    note: &mut Note,
+    settings: &AppSettings,
+    popup_chat_sessions: &mut Vec<PopupChatSession>,
+) -> Result<(), String> {
+    if !cloud_only_note_needs_hydration(note) {
+        return Ok(());
+    }
+    let Some(provider) = build_provider(settings)? else {
+        return Err("クラウド同期が未設定のため、ノート本文を取得できません。".to_string());
+    };
+    hydrate_cloud_only_note_with_provider(note, provider.as_ref(), popup_chat_sessions).await
 }
 
 pub async fn fetch_cloud_note(
@@ -1498,5 +1523,135 @@ mod tests {
             Vec::new(),
             Some(presence),
         ));
+    }
+
+    struct StubFetchProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        payload: Value,
+    }
+
+    impl SyncProvider for StubFetchProvider {
+        fn info(&self) -> super::super::ProviderInfo {
+            super::super::ProviderInfo {
+                id: "stub-fetch".to_string(),
+                name: "StubFetch".to_string(),
+                fields: Vec::new(),
+            }
+        }
+        fn ensure_schema(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn test_connection(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn push_notes<'a>(
+            &'a self,
+            _notes: &'a [RemoteNote],
+        ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn pull_notes_since(
+            &self,
+            cursor: Option<String>,
+        ) -> super::super::BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
+            Box::pin(async move { Ok((Vec::new(), cursor)) })
+        }
+        fn fetch_note<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> super::super::BoxFuture<'a, Result<Option<RemoteNote>, String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let note = RemoteNote {
+                id: id.to_string(),
+                updated_at: "2026-12-10T00:00:00.000Z".to_string(),
+                deleted: false,
+                device_id: "remote".to_string(),
+                payload: self.payload.clone(),
+            };
+            Box::pin(async move { Ok(Some(note)) })
+        }
+        fn upsert_presence(
+            &self,
+            _presence: PresenceInfo,
+        ) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_presence<'a>(
+            &'a self,
+            _note_id: &'a str,
+            _device_id: &'a str,
+        ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_presence(&self) -> super::super::BoxFuture<'_, Result<Vec<PresenceInfo>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_cloud_only_note_fetches_partial_and_whitespace_only_notes() {
+        let provider = StubFetchProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            payload: json!({
+                "manual_notes": "手入力メモ",
+                "summary": "クラウドの要約",
+                "segments": [{
+                    "id": "s-cloud",
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                    "speaker": "話者1",
+                    "text": "クラウドの文字起こし"
+                }]
+            }),
+        };
+
+        // Case 1: manual_notes present, summary & segments empty
+        let mut partial_memo = test_note("2026-12-09T07:22:29.000Z");
+        partial_memo.storage_mode = "cloud_only".to_string();
+        partial_memo.manual_notes = "手入力メモ".to_string();
+        assert!(cloud_only_note_needs_hydration(&partial_memo));
+        let mut chats = Vec::new();
+        hydrate_cloud_only_note_with_provider(&mut partial_memo, &provider, &mut chats)
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(partial_memo.summary, "クラウドの要約");
+        assert_eq!(partial_memo.segments.len(), 1);
+
+        // Once both summary and segments are present, no further fetch occurs.
+        assert!(!cloud_only_note_needs_hydration(&partial_memo));
+        hydrate_cloud_only_note_with_provider(&mut partial_memo, &provider, &mut chats)
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        // Case 2: whitespace-only summary with segments present still hydrates.
+        let mut ws_summary = test_note("2026-12-09T07:22:29.000Z");
+        ws_summary.storage_mode = "cloud_only".to_string();
+        ws_summary.summary = "   \n\t ".to_string();
+        ws_summary.segments = vec![TranscriptSegment {
+            id: "s-local".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            speaker: "話者1".to_string(),
+            text: "ローカル".to_string(),
+        }];
+        assert!(cloud_only_note_needs_hydration(&ws_summary));
+        hydrate_cloud_only_note_with_provider(&mut ws_summary, &provider, &mut chats)
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ws_summary.summary, "クラウドの要約");
+
+        // Case 3: summary present but segments empty still hydrates.
+        let mut missing_segs = test_note("2026-12-09T07:22:29.000Z");
+        missing_segs.storage_mode = "cloud_only".to_string();
+        missing_segs.summary = "既存要約".to_string();
+        assert!(cloud_only_note_needs_hydration(&missing_segs));
+        hydrate_cloud_only_note_with_provider(&mut missing_segs, &provider, &mut chats)
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(missing_segs.segments.len(), 1);
     }
 }

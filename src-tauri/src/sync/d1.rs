@@ -228,7 +228,10 @@ fn row_to_remote_note(row: &Value) -> Option<RemoteNote> {
         .unwrap_or("")
         .to_string();
     let payload = match row.get("payload") {
-        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|err| {
+            eprintln!("[notelet] d1 failed to parse note payload JSON for id={id}: {err}");
+            json!({})
+        }),
         Some(other) => other.clone(),
         None => json!({}),
     };
@@ -251,7 +254,10 @@ fn row_to_remote_chat(row: &Value) -> Option<RemoteChatRecord> {
         _ => false,
     };
     let payload = match row.get("payload") {
-        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|err| {
+            eprintln!("[notelet] d1 failed to parse chat payload JSON for id={id}: {err}");
+            json!({})
+        }),
         Some(other) => other.clone(),
         None => json!({}),
     };

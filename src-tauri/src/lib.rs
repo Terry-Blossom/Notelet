@@ -2292,19 +2292,26 @@ fn augment_bulk_move_specs(
 async fn hydrate_cloud_notes_for_chat(
     notes: &mut [Note],
     settings: &AppSettings,
+    question: &str,
     max_notes: usize,
-) {
+) -> std::collections::HashSet<String> {
+    let mut unhydrated_ids = std::collections::HashSet::new();
+    let ranked_indices = llm::rank_notes_for_question(notes, question);
     let mut pending = Vec::new();
-    for (idx, note) in notes.iter().enumerate() {
-        if pending.len() >= max_notes {
-            break;
+    let mut attempted = std::collections::HashSet::new();
+    for idx in ranked_indices {
+        let note = &notes[idx];
+        if !crate::sync::engine::cloud_only_note_needs_hydration(note) {
+            continue;
         }
-        if note.storage_mode == "cloud_only"
-            && note.summary.is_empty()
-            && note.manual_notes.is_empty()
-            && note.segments.is_empty()
-        {
+        if !attempted.insert(idx) {
+            continue;
+        }
+        if pending.len() < max_notes {
+            unhydrated_ids.insert(note.id.clone());
             pending.push((idx, note.clone()));
+        } else {
+            unhydrated_ids.insert(note.id.clone());
         }
     }
     for chunk in pending.chunks(8) {
@@ -2318,15 +2325,28 @@ async fn hydrate_cloud_notes_for_chat(
                 let result =
                     crate::sync::engine::hydrate_cloud_only_note(&mut note, &settings, &mut chats)
                         .await;
-                (idx, note, result.is_ok())
+                (idx, note, result)
             });
         }
         while let Some(joined) = set.join_next().await {
-            if let Ok((idx, note, true)) = joined {
-                notes[idx] = note;
+            match joined {
+                Ok((idx, note, Ok(()))) => {
+                    unhydrated_ids.remove(&notes[idx].id);
+                    notes[idx] = note;
+                }
+                Ok((idx, _, Err(err))) => {
+                    eprintln!(
+                        "[notelet] cloud_only hydration failed for note {}: {err}",
+                        notes[idx].id
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[notelet] cloud_only hydration task join error: {err}");
+                }
             }
         }
     }
+    unhydrated_ids
 }
 
 #[tauri::command]
@@ -2358,16 +2378,24 @@ async fn chat_notes_cmd(
         };
         (data.settings.clone(), filtered, data.folders.clone())
     };
-    if notes.len() == 1 {
+    let unhydrated_ids = if notes.len() == 1 {
         if notes[0].storage_mode == "cloud_only" {
             hydrate_cloud_only_if_needed(&state, &mut notes[0])
                 .await
                 .map_err(|e| format!("クラウドからノート本文を読み込めませんでした: {e}"))?;
         }
+        std::collections::HashSet::new()
     } else if sync_configured(&settings) {
         let bulk = llm::is_bulk_instruction(&question);
-        hydrate_cloud_notes_for_chat(&mut notes, &settings, if bulk { 80 } else { 5 }).await;
-    }
+        hydrate_cloud_notes_for_chat(&mut notes, &settings, &question, if bulk { 80 } else { 16 })
+            .await
+    } else {
+        notes
+            .iter()
+            .filter(|n| crate::sync::engine::cloud_only_note_needs_hydration(n))
+            .map(|n| n.id.clone())
+            .collect()
+    };
     if let (Some(ref target_id), Some(ref segs)) = (&live_note_id, &live_segments) {
         for note in &mut notes {
             if &note.id == target_id {
@@ -2380,8 +2408,14 @@ async fn chat_notes_cmd(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
     let default_note_id = notes.first().map(|n| n.id.clone());
-    let (mut ans, mut specs) =
-        llm::chat_with_notes_and_actions(&settings, &notes, &folders, &question).await?;
+    let (mut ans, mut specs) = llm::chat_with_notes_and_actions_with_hydration(
+        &settings,
+        &notes,
+        &folders,
+        &question,
+        &unhydrated_ids,
+    )
+    .await?;
     if state.chat_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
         return Err("チャットを中止しました".to_string());
     }
