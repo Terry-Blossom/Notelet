@@ -179,8 +179,17 @@ pub fn build_mcp_config_preview(settings: &AppSettings) -> String {
     let scope_val = resolve_mcp_scope(settings);
     let server_path = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|p| p.join("mcp-server").join("index.mjs")))
-        .filter(|p| p.exists())
+        .and_then(|exe| {
+            let parent = exe.parent()?;
+            let direct = parent.join("mcp-server").join("index.mjs");
+            if direct.exists() {
+                return Some(direct);
+            }
+            parent
+                .parent()
+                .map(|p| p.join("Resources").join("mcp-server").join("index.mjs"))
+                .filter(|p| p.exists())
+        })
         .unwrap_or_else(|| std::path::PathBuf::from("mcp-server/index.mjs"));
 
     serde_json::to_string_pretty(&json!({
@@ -279,10 +288,16 @@ pub async fn fetch_granola_notes_api(api_key_override: Option<String>) -> Result
 }
 
 fn parse_ics_datetime(raw: &str) -> String {
-    let v = raw.trim().trim_end_matches('Z');
+    let trimmed = raw.trim();
+    let v = trimmed.trim_end_matches('Z');
     // Format: YYYYMMDDTHHMMSS or YYYYMMDD
-    if v.len() >= 15 && v.as_bytes().get(8) == Some(&b'T') {
-        let iso = format!(
+    if v.is_ascii()
+        && v.len() >= 15
+        && v.as_bytes().get(8) == Some(&b'T')
+        && v.as_bytes()[0..8].iter().all(|b| b.is_ascii_digit())
+        && v.as_bytes()[9..15].iter().all(|b| b.is_ascii_digit())
+    {
+        return format!(
             "{}-{}-{}T{}:{}:{}{}",
             &v[0..4],
             &v[4..6],
@@ -290,14 +305,13 @@ fn parse_ics_datetime(raw: &str) -> String {
             &v[9..11],
             &v[11..13],
             &v[13..15],
-            if raw.trim().ends_with('Z') { "Z" } else { "" }
+            if trimmed.ends_with('Z') { "Z" } else { "" }
         );
-        return iso;
     }
-    if v.len() >= 8 {
+    if v.is_ascii() && v.len() >= 8 && v.as_bytes()[0..8].iter().all(|b| b.is_ascii_digit()) {
         return format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8]);
     }
-    raw.trim().to_string()
+    trimmed.to_string()
 }
 
 pub async fn fetch_ics_calendar_events(ics_url: &str) -> Result<Vec<CalendarEventMock>, String> {
@@ -595,6 +609,17 @@ mod tests {
             .unwrap();
         let ent_idx = ent_args.iter().position(|v| v == "--scope").unwrap();
         assert_eq!(ent_args[ent_idx + 1], "personal_30d");
+    }
+
+    #[test]
+    fn parse_ics_datetime_handles_non_ascii_and_invalid_inputs_without_panicking() {
+        assert_eq!(parse_ics_datetime("20261216T093000Z"), "2026-12-16T09:30:00Z");
+        assert_eq!(parse_ics_datetime("20261216T093000"), "2026-12-16T09:30:00");
+        assert_eq!(parse_ics_datetime("20261216"), "2026-12-16");
+        assert_eq!(parse_ics_datetime("あいうえお"), "あいうえお");
+        assert_eq!(parse_ics_datetime("日本語テスト日時文字列"), "日本語テスト日時文字列");
+        assert_eq!(parse_ics_datetime("ABCD1234T567890Z"), "ABCD1234T567890Z");
+        assert_eq!(parse_ics_datetime("  "), "");
     }
 }
 

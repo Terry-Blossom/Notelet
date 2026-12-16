@@ -65,7 +65,6 @@ import {
   apiDeleteChatHistoryItems,
   apiSaveDictionaryEntry,
   apiSaveNote,
-  apiSaveNoteFast,
   apiSaveSettings,
   apiSendWebhook,
   apiSetSecret,
@@ -258,7 +257,11 @@ export const MainApp: React.FC = () => {
   useBackNavigation(
     isNoteDetailView,
     'note-detail',
-    () => setView(noteReturnViewRef.current),
+    () => {
+      flushPendingTitles(activeNoteIdRef.current ?? undefined);
+      void flushPendingNote(activeNoteIdRef.current ?? undefined);
+      setView(noteReturnViewRef.current);
+    },
     BACK_LAYER.VIEW
   );
   useBackNavigation(
@@ -359,7 +362,11 @@ export const MainApp: React.FC = () => {
   const [recStatus, setRecStatus] = useState<RecordingStatus>(INITIAL_RECORDING_STATUS);
   const [liveManualNotes, setLiveManualNotes] = useState('');
   const [liveSegments, setLiveSegments] = useState<TranscriptSegment[]>([]);
+  const liveSegmentsRef = useRef<TranscriptSegment[]>(liveSegments);
+  liveSegmentsRef.current = liveSegments;
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const activeNoteIdRef = useRef<string | null>(activeNoteId);
+  activeNoteIdRef.current = activeNoteId;
   const [openNoteSeq, setOpenNoteSeq] = useState(0);
   const [pendingSearchQuery, setPendingSearchQuery] = useState<string>('');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
@@ -446,7 +453,9 @@ export const MainApp: React.FC = () => {
             setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
             try {
               const nextSnap = await apiSaveSettings(nextSettings);
-              if (nextSnap?.settings) setSnapshot(nextSnap);
+              if (nextSnap?.settings) {
+                setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
+              }
             } catch (error) {
               setBannerMessage(String(error));
             }
@@ -470,7 +479,9 @@ export const MainApp: React.FC = () => {
       if (isTauriRuntime()) {
         try {
           const nextSnap = await apiSaveSettings(nextSettings);
-          if (nextSnap?.settings) setSnapshot(nextSnap);
+          if (nextSnap?.settings) {
+            setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
+          }
         } catch (error) {
           setBannerMessage(String(error));
         }
@@ -488,21 +499,93 @@ export const MainApp: React.FC = () => {
     (message: string, tone: 'info' | 'error' = 'error') => setBannerMessage(message, tone),
     [setBannerMessage]
   );
-  const { getBusyNoteIds, listPendingNoteIds, flushPendingNote, cancelPendingNoteSave, queueNoteUpdate } =
-    useNoteSaveQueue(
+  const {
+    getBusyNoteIds,
+    listPendingNoteIds,
+    cancelPendingNoteSave,
+    flushPendingNote,
+    queueNoteUpdate,
+    patchNote,
+  } = useNoteSaveQueue(
     () => snapshotRef.current,
     setSnapshot,
     setActiveNoteId,
     bannerForQueue
   );
   const handleUpdateNote = queueNoteUpdate;
+  const titleDirtyNoteIdsRef = useRef<Set<string>>(new Set());
+  const titleFlushersRef = useRef<Map<string, () => void>>(new Map());
+  const handleTitleDirtyChange = useCallback((noteId: string, dirty: boolean) => {
+    if (dirty) {
+      titleDirtyNoteIdsRef.current.add(noteId);
+    } else {
+      titleDirtyNoteIdsRef.current.delete(noteId);
+    }
+  }, []);
+  const registerTitleFlush = useCallback((noteId: string, flush: (() => void) | null) => {
+    if (flush) {
+      titleFlushersRef.current.set(noteId, flush);
+    } else {
+      titleFlushersRef.current.delete(noteId);
+    }
+  }, []);
+  const flushPendingTitles = useCallback((noteId?: string) => {
+    if (noteId) {
+      titleFlushersRef.current.get(noteId)?.();
+      return;
+    }
+    for (const flush of Array.from(titleFlushersRef.current.values())) {
+      flush();
+    }
+  }, []);
+  const navigateToView = useCallback(
+    (nextView: NavView) => {
+      flushPendingTitles(activeNoteIdRef.current ?? undefined);
+      void flushPendingNote(activeNoteIdRef.current ?? undefined);
+      setView(nextView);
+    },
+    [flushPendingNote, flushPendingTitles]
+  );
   const getProtectedBusyIds = useCallback(() => {
     const ids = getBusyNoteIds();
     for (const id of finalizingNoteIdsRef.current) ids.add(id);
+    for (const id of titleDirtyNoteIdsRef.current) ids.add(id);
     return ids;
   }, [getBusyNoteIds]);
   const getProtectedBusyIdsRef = useRef(getProtectedBusyIds);
   getProtectedBusyIdsRef.current = getProtectedBusyIds;
+  const getOtherBusyIds = useCallback(
+    (excludeFinalizingId?: string) => {
+      const ids = getBusyNoteIds();
+      for (const id of finalizingNoteIdsRef.current) {
+        if (id !== excludeFinalizingId) ids.add(id);
+      }
+      for (const id of titleDirtyNoteIdsRef.current) ids.add(id);
+      return ids;
+    },
+    [getBusyNoteIds]
+  );
+  const mergePreservingBusyNotes = useCallback(
+    (
+      prev: AppDataSnapshot,
+      incoming: AppDataSnapshot,
+      excludeFinalizingId?: string
+    ): AppDataSnapshot => {
+      const busyIds = excludeFinalizingId
+        ? getOtherBusyIds(excludeFinalizingId)
+        : getProtectedBusyIdsRef.current();
+      if (busyIds.size === 0) return incoming;
+      const merged = mergeSyncedSnapshot(prev, incoming, busyIds);
+      return {
+        ...incoming,
+        notes: merged.notes,
+        folders: merged.folders,
+        popup_chat_sessions: merged.popup_chat_sessions,
+        chat_history: merged.chat_history,
+      };
+    },
+    [getOtherBusyIds]
+  );
 
   const triggerSyncNow = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -649,7 +732,19 @@ export const MainApp: React.FC = () => {
         apiListIntegrationAdapters(),
         apiGetMcpConfigPreview(),
       ]);
-      if (snapRes.status === 'fulfilled' && snapRes.value) setSnapshot(snapRes.value);
+      if (snapRes.status === 'fulfilled' && snapRes.value) {
+        const incoming = snapRes.value;
+        setSnapshot((prev) => {
+          const merged = mergeSyncedSnapshot(prev, incoming, getProtectedBusyIdsRef.current());
+          return {
+            ...incoming,
+            notes: merged.notes,
+            folders: merged.folders,
+            popup_chat_sessions: merged.popup_chat_sessions,
+            chat_history: merged.chat_history,
+          };
+        });
+      }
       if (mdlRes.status === 'fulfilled' && Array.isArray(mdlRes.value)) setModels(mdlRes.value);
       if (devsRes.status === 'fulfilled' && Array.isArray(devsRes.value)) setDevices(devsRes.value);
       if (
@@ -703,15 +798,19 @@ export const MainApp: React.FC = () => {
         try {
           const snap = await apiGetSnapshot();
           if (snap) {
-            setSnapshot((prev) => ({
-              ...snap,
+            setSnapshot((prev) => {
+              const merged = mergeSyncedSnapshot(prev, snap, getProtectedBusyIdsRef.current());
               // chat_notes_cmd は popup_chat_sessions を更新しないため、
               // NoteChatPopup 側の未永続化セッションを古いスナップショットで上書きしない。
-              popup_chat_sessions:
+              const popup_chat_sessions =
                 prev.popup_chat_sessions && prev.popup_chat_sessions.length > 0
                   ? prev.popup_chat_sessions
-                  : snap.popup_chat_sessions,
-            }));
+                  : merged.popup_chat_sessions;
+              if (popup_chat_sessions === merged.popup_chat_sessions) {
+                return merged;
+              }
+              return { ...merged, popup_chat_sessions };
+            });
             return res;
           }
         } catch {
@@ -927,7 +1026,7 @@ export const MainApp: React.FC = () => {
       const note = createEmptyNote(recordingSpaceId);
       note.title = '';
       const nextSnap = await apiSaveNote(note);
-      setSnapshot(nextSnap);
+      setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
       setRecordingNoteId(note.id);
       if (!voiceTyping) {
         setActiveNoteId(note.id);
@@ -983,37 +1082,39 @@ export const MainApp: React.FC = () => {
       .filter(Boolean)
       .join('\n');
     if (nextManual === target.manual_notes) return;
-    const updated: Note = {
-      ...target,
+    patchNote(targetId, {
       manual_notes: nextManual,
       updated_at: new Date().toISOString(),
-    };
-    setSnapshot((prev) => ({
-      ...prev,
-      notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
-    }));
-    if (isTauriRuntime()) {
-      void apiSaveNoteFast(updated).catch(() => {});
-    }
-  }, []);
+    });
+    void flushPendingNote(targetId);
+  }, [flushPendingNote, patchNote]);
 
   const handleStopAndFinish = async () => {
-    if (liveManualNotesTimerRef.current) {
-      clearTimeout(liveManualNotesTimerRef.current);
-      liveManualNotesTimerRef.current = null;
-    }
-    liveManualNotesDirtyRef.current = false;
+    flushPendingTitles();
+    flushLiveManualNotes();
+    await flushPendingNote();
     lastFallbackNoticeRef.current = null;
     const isVoiceTyping = voiceTypingRef.current;
-    const finalStatus = isTauriRuntime() ? await apiStopRecording() : recStatus;
+    let finalStatus: RecordingStatus;
+    try {
+      finalStatus = isTauriRuntime() ? await apiStopRecording() : recStatus;
+    } catch (err) {
+      voiceTypingRef.current = false;
+      setBannerMessage(sanitizeUserErrorText(err), 'error');
+      return;
+    }
     setRecStatus(INITIAL_RECORDING_STATUS);
-    const targetId = recordingNoteId || activeNote?.id || activeNoteId;
+    const latestSnap = snapshotRef.current;
+    const latestRecNoteId = recordingNoteIdRef.current;
+    const latestActiveNoteId = activeNoteIdRef.current;
+    const targetId = latestRecNoteId || latestActiveNoteId || activeNote?.id || null;
     setRecordingNoteId(null);
-    const existing = snapshot.notes.find((n) => n.id === targetId);
+    const existing = targetId ? latestSnap.notes.find((n) => n.id === targetId) : undefined;
     const nowStr = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
-    const capturedLiveSegments = [...liveSegments];
+    const capturedLiveSegments = [...liveSegmentsRef.current];
     const realtimeUsed = realtimeWasUsedRef.current || capturedLiveSegments.length > 0;
     const hasTempWav = Boolean(finalStatus.temp_wav_path);
+    const latestLiveManual = liveManualNotesRef.current;
     const mergedSegments = existing
       ? (() => {
           if (capturedLiveSegments.length === 0) return existing.segments;
@@ -1023,10 +1124,10 @@ export const MainApp: React.FC = () => {
         })()
       : capturedLiveSegments;
     const mergedManualNotes = existing
-      ? liveManualNotes
-        ? [recordingBaseManualNotesRef.current, liveManualNotes].filter(Boolean).join('\n')
+      ? latestLiveManual
+        ? [recordingBaseManualNotesRef.current, latestLiveManual].filter(Boolean).join('\n')
         : existing.manual_notes
-      : liveManualNotes;
+      : latestLiveManual;
     const targetNote: Note = existing
       ? {
           ...existing,
@@ -1041,19 +1142,27 @@ export const MainApp: React.FC = () => {
       : {
           ...createEmptyNote(recordingSpaceId),
           duration_sec: Math.round(finalStatus.elapsed_ms / 1000),
-          manual_notes: liveManualNotes,
+          manual_notes: latestLiveManual,
           segments: capturedLiveSegments,
           audio_path: null,
-          language: snapshot.settings.language,
+          language: latestSnap.settings.language,
         };
 
     if (isTauriRuntime()) {
       finalizingNoteIdsRef.current.add(targetNote.id);
-      const nextSnap = await apiSaveNote(targetNote);
-      setSnapshot(nextSnap);
-      if (!isVoiceTyping) {
-        setActiveNoteId(targetNote.id);
-        setView('editor');
+      let nextSnap: AppDataSnapshot;
+      try {
+        nextSnap = await apiSaveNote(targetNote);
+        setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap, targetNote.id));
+        if (!isVoiceTyping) {
+          setActiveNoteId(targetNote.id);
+          setView('editor');
+        }
+      } catch (err) {
+        finalizingNoteIdsRef.current.delete(targetNote.id);
+        voiceTypingRef.current = false;
+        setBannerMessage(sanitizeUserErrorText(err), 'error');
+        return;
       }
 
       if (finalStatus.temp_wav_path) {
@@ -1079,7 +1188,7 @@ export const MainApp: React.FC = () => {
           const finalNote =
             updatedNote.segments.length > 0 ? updatedNote : { ...updatedNote, segments: nextSegs };
           const savedSnap = await apiSaveNote(finalNote);
-          setSnapshot(savedSnap);
+          setSnapshot((prev) => mergePreservingBusyNotes(prev, savedSnap, targetNote.id));
           setLiveSegments([]);
           realtimeWasUsedRef.current = false;
           if (isVoiceTyping) {
@@ -1100,7 +1209,7 @@ export const MainApp: React.FC = () => {
           }
         } catch (err) {
           voiceTypingRef.current = false;
-          setTranscribeError(String(err));
+          setTranscribeError(sanitizeUserErrorText(err));
           // Keep captured live segments visible; do not wipe them on error.
           setSnapshot((prev) => ({
             ...prev,
@@ -1186,7 +1295,7 @@ export const MainApp: React.FC = () => {
       for (const note of notesToImport) {
         latest = await apiSaveNote(note);
       }
-      setSnapshot(latest);
+      setSnapshot((prev) => mergePreservingBusyNotes(prev, latest));
     } else {
       setSnapshot((prev) => ({
         ...prev,
@@ -1209,7 +1318,7 @@ export const MainApp: React.FC = () => {
     }
 
     const nextSnap = await apiSaveNote(newNote);
-    setSnapshot(nextSnap);
+    setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
     setActiveNoteId(newNote.id);
     setTranscribing(true);
     let completedNote: Note | null = null;
@@ -1247,7 +1356,7 @@ export const MainApp: React.FC = () => {
     }
 
     const nextSnap = await apiSaveNote(newNote);
-    setSnapshot(nextSnap);
+    setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
     setActiveNoteId(newNote.id);
     setTranscribing(true);
     let completedNote: Note | null = null;
@@ -1271,6 +1380,7 @@ export const MainApp: React.FC = () => {
 
   useEffect(() => {
     const flush = () => {
+      flushPendingTitles();
       flushLiveManualNotes();
       void flushPendingNote();
     };
@@ -1301,14 +1411,16 @@ export const MainApp: React.FC = () => {
       }
       flush();
     };
-  }, [flushLiveManualNotes, flushPendingNote, runRealtimeSync]);
+  }, [flushLiveManualNotes, flushPendingNote, flushPendingTitles, runRealtimeSync]);
 
   const handleCreateManualNote = async (folderId?: string) => {
+    flushPendingTitles(activeNoteIdRef.current ?? undefined);
+    void flushPendingNote(activeNoteIdRef.current ?? undefined);
     const note = createEmptyNote(folderId || recordingSpaceId || 'personal');
     note.title = '';
     if (isTauriRuntime()) {
       const next = await apiSaveNote(note);
-      setSnapshot(next);
+      setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
     } else {
       setSnapshot((prev) => ({ ...prev, notes: [note, ...prev.notes] }));
     }
@@ -1351,7 +1463,8 @@ export const MainApp: React.FC = () => {
 
   const handleSaveFolder = async (folder: { id: string; name: string; is_shared: boolean; permission: 'owner' | 'editor' | 'viewer' }) => {
     if (isTauriRuntime()) {
-      setSnapshot(await apiSaveFolder(folder));
+      const next = await apiSaveFolder(folder);
+      setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
     } else {
       setSnapshot((prev) => ({
         ...prev,
@@ -1363,9 +1476,11 @@ export const MainApp: React.FC = () => {
   };
 
   const handleDeleteFolder = async (folderId: string) => {
+    flushPendingTitles();
     await flushPendingNote();
     if (isTauriRuntime()) {
-      setSnapshot(await apiDeleteFolder(folderId));
+      const next = await apiDeleteFolder(folderId);
+      setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
     } else {
       setSnapshot((prev) => ({
         ...prev,
@@ -1427,7 +1542,8 @@ export const MainApp: React.FC = () => {
           onSelectSourceMode={handleSelectSourceMode}
           onSaveSettings={async (next) => {
             if (isTauriRuntime()) {
-              setSnapshot(await apiSaveSettings(next));
+              const saved = await apiSaveSettings(next);
+              setSnapshot((prev) => mergePreservingBusyNotes(prev, saved));
               await refreshAll();
             } else {
               setSnapshot((prev) => ({ ...prev, settings: next }));
@@ -1471,6 +1587,7 @@ export const MainApp: React.FC = () => {
             return msg;
           }}
           onPurgeAll={async () => {
+            titleDirtyNoteIdsRef.current.clear();
             for (const noteId of listPendingNoteIds()) {
               cancelPendingNoteSave(noteId);
             }
@@ -1588,7 +1705,7 @@ export const MainApp: React.FC = () => {
                 key={item.id}
                 type="button"
                 className={`nav-item ${isActive ? 'active' : ''}`}
-                onClick={() => setView(item.id)}
+                onClick={() => navigateToView(item.id)}
               >
                 <Icon size={16} strokeWidth={1.5} />
                 {!sidebarCollapsed && <span>{item.label}</span>}
@@ -1655,7 +1772,9 @@ export const MainApp: React.FC = () => {
                       };
                       if (isTauriRuntime()) {
                         void apiSaveSettings(settings)
-                          .then(setSnapshot)
+                          .then((nextSnap) =>
+                            setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap))
+                          )
                           .catch((error) => setBannerMessage(String(error)));
                       } else {
                         setSnapshot((prev) => ({ ...prev, settings }));
@@ -1913,7 +2032,8 @@ export const MainApp: React.FC = () => {
                   note.title = title;
                   if (isTauriRuntime()) {
                     try {
-                      setSnapshot(await apiSaveNote(note));
+                      const nextSnap = await apiSaveNote(note);
+                      setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
                     } catch (e) {
                       setBannerMessage(sanitizeUserErrorText(e), 'error');
                       return;
@@ -1971,12 +2091,15 @@ export const MainApp: React.FC = () => {
             localDeviceId={localDeviceId}
             recordingNoteId={isRecordingActive ? recordingNoteId : null}
             onOpenNote={(id, query) => {
+              flushPendingTitles(activeNoteIdRef.current ?? undefined);
+              void flushPendingNote(activeNoteIdRef.current ?? undefined);
               setPendingSearchQuery(query || '');
               setActiveNoteId(id);
               setOpenNoteSeq((v) => v + 1);
               setView('editor');
             }}
             onDeleteNote={async (id) => {
+              titleDirtyNoteIdsRef.current.delete(id);
               cancelPendingNoteSave(id);
               if (isTauriRuntime()) {
                 setSnapshot(await apiDeleteNote(id));
@@ -1989,14 +2112,16 @@ export const MainApp: React.FC = () => {
             onSaveFolder={handleSaveFolder}
             onDeleteFolder={handleDeleteFolder}
             onSaveNote={async (note) => {
-              if (isTauriRuntime()) {
-                setSnapshot(await apiSaveNote(note));
+              const hasLocal = snapshotRef.current.notes.some((n) => n.id === note.id);
+              if (hasLocal) {
+                patchNote(note.id, {
+                  action_items: note.action_items,
+                  updated_at: new Date().toISOString(),
+                });
               } else {
-                setSnapshot((prev) => ({
-                  ...prev,
-                  notes: prev.notes.map((n) => (n.id === note.id ? note : n)),
-                }));
+                queueNoteUpdate(note);
               }
+              await flushPendingNote(note.id);
             }}
             onChatSpace={handleChatNotes}
             onGoSettings={() => setSettingsOpen(true)}
@@ -2051,6 +2176,8 @@ export const MainApp: React.FC = () => {
               }
               setPendingSeekMs(ms);
               setPendingSearchQuery(excerpt ? excerpt.slice(0, 24) : '');
+              flushPendingTitles(activeNoteIdRef.current ?? undefined);
+              void flushPendingNote(activeNoteIdRef.current ?? undefined);
               setActiveNoteId(id);
               setOpenNoteSeq((v) => v + 1);
               setView('editor');
@@ -2081,14 +2208,16 @@ export const MainApp: React.FC = () => {
             dictionary={snapshot.dictionary}
             onSaveEntry={async (entry: DictionaryEntry) => {
               if (isTauriRuntime()) {
-                setSnapshot(await apiSaveDictionaryEntry(entry));
+                const next = await apiSaveDictionaryEntry(entry);
+                setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
               } else {
                 setSnapshot((prev) => ({ ...prev, dictionary: [...prev.dictionary, entry] }));
               }
             }}
             onDeleteEntry={async (id: string) => {
               if (isTauriRuntime()) {
-                setSnapshot(await apiDeleteDictionaryEntry(id));
+                const next = await apiDeleteDictionaryEntry(id);
+                setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
               } else {
                 setSnapshot((prev) => ({ ...prev, dictionary: prev.dictionary.filter((d) => d.id !== id) }));
               }
@@ -2105,7 +2234,8 @@ export const MainApp: React.FC = () => {
             folders={snapshot.folders}
             onSaveSettings={async (next) => {
               if (isTauriRuntime()) {
-                setSnapshot(await apiSaveSettings(next));
+                const saved = await apiSaveSettings(next);
+                setSnapshot((prev) => mergePreservingBusyNotes(prev, saved));
                 await refreshAll();
               } else {
                 setSnapshot((prev) => ({ ...prev, settings: next }));
@@ -2210,7 +2340,9 @@ export const MainApp: React.FC = () => {
               if (isTauriRuntime()) {
                 const seq = ++popupSaveSeqRef.current;
                 const next = await apiSavePopupChatSessions(sessions);
-                if (next && seq === popupSaveSeqRef.current) setSnapshot(next);
+                if (next && seq === popupSaveSeqRef.current) {
+                  setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
+                }
               } else {
                 setSnapshot((prev) => ({ ...prev, popup_chat_sessions: sessions }));
               }
@@ -2247,9 +2379,13 @@ export const MainApp: React.FC = () => {
             onStopRecording={handleStopAndFinish}
             onRetranscribeNote={handleRetranscribeNote}
             onUpdateNote={handleUpdateNote}
-            onFlushNote={() => void flushPendingNote()}
+            onPatchNote={patchNote}
+            onFlushNote={(noteId) => void flushPendingNote(noteId)}
+            onTitleDirtyChange={handleTitleDirtyChange}
+            registerTitleFlush={registerTitleFlush}
             onSelectNote={(id) => {
-              void flushPendingNote(activeNoteId ?? undefined);
+              flushPendingTitles(activeNoteIdRef.current ?? undefined);
+              void flushPendingNote(activeNoteIdRef.current ?? undefined);
               setPendingSearchQuery('');
               setActiveNoteId(id);
             }}
@@ -2257,6 +2393,7 @@ export const MainApp: React.FC = () => {
             onSaveFolder={handleSaveFolder}
             onDeleteFolder={handleDeleteFolder}
             onDeleteNote={async (id) => {
+              titleDirtyNoteIdsRef.current.delete(id);
               cancelPendingNoteSave(id);
               if (isTauriRuntime()) {
                 setSnapshot(await apiDeleteNote(id));
@@ -2322,7 +2459,8 @@ export const MainApp: React.FC = () => {
             onRunRecipe={apiRunRecipe}
             onSaveRecipe={async (recipe) => {
               if (isTauriRuntime()) {
-                setSnapshot(await apiSaveRecipe(recipe));
+                const next = await apiSaveRecipe(recipe);
+                setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
               } else {
                 setSnapshot((prev) => ({ ...prev, recipes: [...prev.recipes, recipe] }));
               }
@@ -2339,13 +2477,14 @@ export const MainApp: React.FC = () => {
                 scope: 'personal',
               };
               if (isTauriRuntime()) {
-                setSnapshot(await apiSaveDictionaryEntry(entry));
+                const next = await apiSaveDictionaryEntry(entry);
+                setSnapshot((prev) => mergePreservingBusyNotes(prev, next));
               } else {
                 setSnapshot((prev) => ({ ...prev, dictionary: [...prev.dictionary, entry] }));
               }
             }}
             onGoSettings={() => setSettingsOpen(true)}
-            onGoHome={() => setView('home')}
+            onGoHome={() => navigateToView('home')}
           />
           </ErrorBoundary>
         )}
@@ -2359,7 +2498,7 @@ export const MainApp: React.FC = () => {
           <button
             type="button"
             className={`mobile-tab ${view === 'home' || view === 'recording' ? 'active' : ''}`}
-            onClick={() => setView('home')}
+            onClick={() => navigateToView('home')}
           >
             <Home size={20} strokeWidth={1.5} />
             <span>{t('ホーム')}</span>
@@ -2367,7 +2506,7 @@ export const MainApp: React.FC = () => {
           <button
             type="button"
             className={`mobile-tab ${view === 'notes' || view === 'editor' ? 'active' : ''}`}
-            onClick={() => setView('notes')}
+            onClick={() => navigateToView('notes')}
           >
             <FileText size={20} strokeWidth={1.5} />
             <span>{t('ノート')}</span>
@@ -2389,7 +2528,8 @@ export const MainApp: React.FC = () => {
                   active_asr_provider: provider,
                 };
                 if (isTauriRuntime()) {
-                  setSnapshot(await apiSaveSettings(nextSettings));
+                  const saved = await apiSaveSettings(nextSettings);
+                  setSnapshot((prev) => mergePreservingBusyNotes(prev, saved));
                 } else {
                   setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
                 }
@@ -2441,7 +2581,7 @@ export const MainApp: React.FC = () => {
           <button
             type="button"
             className={`mobile-tab ${view === 'chat' ? 'active' : ''}`}
-            onClick={() => setView('chat')}
+            onClick={() => navigateToView('chat')}
           >
             <MessageSquare size={20} strokeWidth={1.5} />
             <span>{t('チャット')}</span>
@@ -2480,7 +2620,7 @@ export const MainApp: React.FC = () => {
                     type="button"
                     className={`mobile-more-item ${view === item.id ? 'active' : ''}`}
                     onClick={() => {
-                      setView(item.id);
+                      navigateToView(item.id);
                       setMoreSheetOpen(false);
                     }}
                   >
@@ -2545,6 +2685,8 @@ export const MainApp: React.FC = () => {
                       className="flat-row"
                       style={{ borderBottom: 'none', padding: '8px 12px', alignItems: 'flex-start' }}
                       onClick={() => {
+                        flushPendingTitles(activeNoteIdRef.current ?? undefined);
+                        void flushPendingNote(activeNoteIdRef.current ?? undefined);
                         setPendingSearchQuery(commandQuery.trim());
                         setActiveNoteId(n.id);
                         setOpenNoteSeq((v) => v + 1);

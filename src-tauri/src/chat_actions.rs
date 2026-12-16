@@ -102,6 +102,18 @@ pub(super) fn propose_chat_actions(
         .collect()
 }
 
+fn mark_note_dirty(note: &mut Note, now: &str, sync_on: bool) {
+    note.updated_at = now.to_string();
+    if sync_on {
+        crate::sync::engine::mark_sync_pending(note);
+    } else if note.sync.status == "synced" {
+        note.sync.status = "local".to_string();
+        crate::sync::engine::clear_sync_retry(note);
+    } else {
+        crate::sync::engine::clear_sync_retry(note);
+    }
+}
+
 pub(super) fn apply_chat_actions(
     data: &mut AppDataSnapshot,
     specs: &[llm::ChatActionSpec],
@@ -109,6 +121,7 @@ pub(super) fn apply_chat_actions(
 ) -> Vec<models::ChatActionResult> {
     let mut results = Vec::new();
     let now = chrono::Utc::now().to_rfc3339();
+    let sync_on = crate::sync::engine::sync_configured(&data.settings);
 
     for spec in specs {
         let target_note_id = spec
@@ -130,7 +143,7 @@ pub(super) fn apply_chat_actions(
                     if let Some(note) = data.notes.iter_mut().find(|n| n.id == nid) {
                         let old = note.title.clone();
                         note.title = new_title.to_string();
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         storage::append_audit(
                             data,
                             "chat_rename_note",
@@ -185,7 +198,7 @@ pub(super) fn apply_chat_actions(
                     if let Some((fid, fname)) = resolved_folder {
                         if let Some(note) = data.notes.iter_mut().find(|n| n.id == nid) {
                             note.folder_id = fid;
-                            note.updated_at = now.clone();
+                            mark_note_dirty(note, &now, sync_on);
                             let note_title = note.title.clone();
                             storage::append_audit(
                                 data,
@@ -238,8 +251,19 @@ pub(super) fn apply_chat_actions(
                 }
             }
             "rename_folder" => {
+                let target_folder_key = spec
+                    .folder_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        spec.folder_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
                 if let (Some(fid), Some(new_name)) = (
-                    spec.folder_id.as_deref(),
+                    target_folder_key,
                     spec.name
                         .as_deref()
                         .map(str::trim)
@@ -268,16 +292,37 @@ pub(super) fn apply_chat_actions(
                 }
             }
             "delete_folder" => {
-                if let Some(fid) = spec.folder_id.as_deref().or(spec.folder_name.as_deref()) {
+                let target_folder_key = spec
+                    .folder_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        spec.folder_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(fid) = target_folder_key {
                     if let Some(pos) = data
                         .folders
                         .iter()
                         .position(|f| f.id == fid || f.name == fid)
                     {
+                        if data.folders[pos].id == "personal" {
+                            results.push(models::ChatActionResult {
+                                action: "delete_folder".into(),
+                                target_id: Some("personal".to_string()),
+                                description: "既定のスペースは削除できません。".to_string(),
+                                success: false,
+                            });
+                            continue;
+                        }
                         let removed = data.folders.remove(pos);
                         for note in &mut data.notes {
                             if note.folder_id == removed.id {
                                 note.folder_id = "personal".to_string();
+                                mark_note_dirty(note, &now, sync_on);
                             }
                         }
                         storage::append_audit(data, "chat_delete_folder", &removed.name);
@@ -301,7 +346,7 @@ pub(super) fn apply_chat_actions(
                                 note.tags.push(clean.to_string());
                             }
                         }
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         results.push(models::ChatActionResult {
                             action: "add_tags".into(),
                             target_id: Some(nid),
@@ -316,7 +361,7 @@ pub(super) fn apply_chat_actions(
                     if let Some(note) = data.notes.iter_mut().find(|n| n.id == nid) {
                         note.tags
                             .retain(|tag| !tags.iter().any(|t| t.trim() == tag));
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         results.push(models::ChatActionResult {
                             action: "remove_tags".into(),
                             target_id: Some(nid),
@@ -330,7 +375,7 @@ pub(super) fn apply_chat_actions(
                 if let (Some(nid), Some(summary)) = (target_note_id, spec.summary.as_deref()) {
                     if let Some(note) = data.notes.iter_mut().find(|n| n.id == nid) {
                         note.summary = summary.trim().to_string();
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         results.push(models::ChatActionResult {
                             action: "update_summary".into(),
                             target_id: Some(nid),
@@ -344,7 +389,7 @@ pub(super) fn apply_chat_actions(
                 if let (Some(nid), Some(memo)) = (target_note_id, spec.manual_notes.as_deref()) {
                     if let Some(note) = data.notes.iter_mut().find(|n| n.id == nid) {
                         note.manual_notes = memo.trim().to_string();
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         results.push(models::ChatActionResult {
                             action: "update_manual_notes".into(),
                             target_id: Some(nid),
@@ -368,7 +413,7 @@ pub(super) fn apply_chat_actions(
                                 count += 1;
                             }
                         }
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         results.push(models::ChatActionResult {
                             action: "rename_speaker".into(),
                             target_id: Some(nid),
@@ -395,7 +440,7 @@ pub(super) fn apply_chat_actions(
                             assignee: spec.assignee.clone().unwrap_or_default(),
                             done: false,
                         });
-                        note.updated_at = now.clone();
+                        mark_note_dirty(note, &now, sync_on);
                         results.push(models::ChatActionResult {
                             action: "add_action_item".into(),
                             target_id: Some(nid),
@@ -425,7 +470,7 @@ pub(super) fn apply_chat_actions(
                     })
                     .unwrap_or_else(|| "personal".to_string());
                 let new_id = format!("note-{}", uuid::Uuid::new_v4());
-                let note = Note {
+                let mut note = Note {
                     id: new_id.clone(),
                     title: title.clone(),
                     created_at: now.clone(),
@@ -454,6 +499,9 @@ pub(super) fn apply_chat_actions(
                     remote_recording: None,
                     imported_notion_page_id: None,
                 };
+                if sync_on {
+                    crate::sync::engine::mark_sync_pending(&mut note);
+                }
                 storage::upsert_note(data, note);
                 results.push(models::ChatActionResult {
                     action: "create_note".into(),
@@ -484,4 +532,117 @@ pub(super) fn apply_chat_actions(
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configured_settings() -> models::AppSettings {
+        let mut s = models::AppSettings {
+            sync_provider: "tailscale".to_string(),
+            ..models::AppSettings::default()
+        };
+        s.sync_values
+            .insert("server_url".to_string(), "http://127.0.0.1:8765".to_string());
+        s
+    }
+
+    fn sample_note(id: &str, folder_id: &str) -> Note {
+        Note {
+            id: id.to_string(),
+            title: "Original".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            duration_sec: 0,
+            folder_id: folder_id.to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: String::new(),
+            segments: Vec::new(),
+            summary: String::new(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: String::new(),
+            asr_provider_label: String::new(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            sync: models::SyncState {
+                status: "synced".to_string(),
+                ..models::SyncState::default()
+            },
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+            transcribe_pending: false,
+            remote_recording: None,
+            imported_notion_page_id: None,
+        }
+    }
+
+    #[test]
+    fn delete_folder_guards_personal_rename_uses_folder_name_and_marks_sync_pending() {
+        let mut data = AppDataSnapshot {
+            notes: vec![sample_note("n1", "work")],
+            folders: vec![
+                Folder {
+                    id: "personal".to_string(),
+                    name: "一般".to_string(),
+                    is_shared: false,
+                    permission: "owner".to_string(),
+                },
+                Folder {
+                    id: "work".to_string(),
+                    name: "仕事".to_string(),
+                    is_shared: false,
+                    permission: "owner".to_string(),
+                },
+            ],
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: configured_settings(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+
+        let del_personal: llm::ChatActionSpec = serde_json::from_value(serde_json::json!({
+            "type": "delete_folder",
+            "folder_id": "personal"
+        }))
+        .unwrap();
+        let res_personal = apply_chat_actions(&mut data, &[del_personal], None);
+        assert_eq!(res_personal.len(), 1);
+        assert!(!res_personal[0].success);
+        assert!(data.folders.iter().any(|f| f.id == "personal"));
+
+        let rename_by_name: llm::ChatActionSpec = serde_json::from_value(serde_json::json!({
+            "type": "rename_folder",
+            "folder_name": "仕事",
+            "name": "プロジェクト"
+        }))
+        .unwrap();
+        let res_rename = apply_chat_actions(&mut data, &[rename_by_name], None);
+        assert_eq!(res_rename.len(), 1);
+        assert!(res_rename[0].success);
+        assert_eq!(
+            data.folders.iter().find(|f| f.id == "work").unwrap().name,
+            "プロジェクト"
+        );
+
+        let del_work: llm::ChatActionSpec = serde_json::from_value(serde_json::json!({
+            "type": "delete_folder",
+            "folder_name": "プロジェクト"
+        }))
+        .unwrap();
+        let res_del = apply_chat_actions(&mut data, &[del_work], None);
+        assert_eq!(res_del.len(), 1);
+        assert!(res_del[0].success);
+        assert_eq!(data.notes[0].folder_id, "personal");
+        assert_eq!(data.notes[0].sync.status, "pending");
+    }
 }

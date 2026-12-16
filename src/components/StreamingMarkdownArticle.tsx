@@ -132,7 +132,7 @@ export const StreamingMarkdownArticle: React.FC<StreamingMarkdownArticleProps> =
     const step = diff > 120 ? Math.ceil(diff / 12) : diff > 30 ? 4 : 2;
     const timer = setTimeout(() => {
       setDisplayedText(content.slice(0, displayedText.length + step));
-    }, 16);
+    }, 45);
     return () => clearTimeout(timer);
   }, [isAnimating, displayedText, content]);
 

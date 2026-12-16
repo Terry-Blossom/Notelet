@@ -46,7 +46,7 @@ struct AppState {
     recording_epoch: std::sync::atomic::AtomicU64,
     chat_gen: std::sync::atomic::AtomicU64,
     recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
-    active_recording_note_id: Mutex<Option<String>>,
+    active_recording_note_id: Arc<Mutex<Option<String>>>,
     sync_engine: Arc<SyncEngine>,
     soniox_ws_tx: Mutex<Option<tokio::sync::mpsc::Sender<asr::SonioxStreamMsg>>>,
     soniox_ws_result: Mutex<Option<tokio::sync::oneshot::Receiver<asr::SonioxRealtimeSessionResult>>>,
@@ -140,13 +140,18 @@ fn spawn_recording_sync_heartbeat(app: tauri::AppHandle, note_id: String, epoch:
 
 fn schedule_sync_after_change(app: &tauri::AppHandle) {
     let app = app.clone();
-    let (data, sync_engine) = {
+    let (data, active_rec, sync_engine) = {
         let state = app.state::<AppState>();
-        (Arc::clone(&state.data), Arc::clone(&state.sync_engine))
+        (
+            Arc::clone(&state.data),
+            Arc::clone(&state.active_recording_note_id),
+            Arc::clone(&state.sync_engine),
+        )
     };
     sync_engine.schedule_debounced(move || {
         let app = app.clone();
         let data = Arc::clone(&data);
+        let active_rec = Arc::clone(&active_rec);
         Box::pin(async move {
             let (device_id, device_name) = {
                 let st = app.state::<AppState>();
@@ -156,7 +161,7 @@ fn schedule_sync_after_change(app: &tauri::AppHandle) {
                     local_device_name(),
                 )
             };
-            let _ = run_sync_and_emit(app, data, device_id, device_name).await;
+            let _ = run_sync_and_emit(app, data, Some(active_rec), device_id, device_name).await;
         })
     });
 }
@@ -220,6 +225,66 @@ fn save_settings(
     Ok(lock_data(state.inner()).clone())
 }
 
+fn bump_monotonic_updated_at(current: &mut String, candidate: &str) {
+    let cur_ms = crate::sync::parse_rfc3339_millis(current);
+    let cand_ms = crate::sync::parse_rfc3339_millis(candidate);
+    if cand_ms > cur_ms {
+        *current = candidate.to_string();
+    } else if cur_ms > 0 {
+        let next_ms = cur_ms.saturating_add(1);
+        if let Some(dt) = chrono::DateTime::from_timestamp_millis(next_ms) {
+            *current = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        }
+    } else {
+        *current = candidate.to_string();
+    }
+}
+
+fn merge_stale_persist_note(existing: &Note, note: &mut Note) {
+    let existing_ms = crate::sync::parse_rfc3339_millis(&existing.updated_at);
+    let incoming_ms = crate::sync::parse_rfc3339_millis(&note.updated_at);
+    if (note.segments.is_empty() && !existing.segments.is_empty())
+        || (existing.segments.len() > note.segments.len()
+            && incoming_ms > 0
+            && existing_ms > incoming_ms)
+    {
+        note.segments = existing.segments.clone();
+    }
+    if note.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
+        note.summary = existing.summary.clone();
+    }
+    if incoming_ms > 0 && existing_ms > incoming_ms {
+        note.title = existing.title.clone();
+        note.manual_notes = existing.manual_notes.clone();
+        note.summary = existing.summary.clone();
+        note.decisions = existing.decisions.clone();
+        note.action_items = existing.action_items.clone();
+        note.follow_up_draft = existing.follow_up_draft.clone();
+        note.folder_id = existing.folder_id.clone();
+        note.tags = existing.tags.clone();
+        note.participants = existing.participants.clone();
+        note.pinned = existing.pinned;
+        note.storage_mode = existing.storage_mode.clone();
+        note.summary_history = existing.summary_history.clone();
+        note.remote_recording = existing.remote_recording.clone();
+        note.transcribe_pending = existing.transcribe_pending;
+        note.sync = existing.sync.clone();
+        note.updated_at = existing.updated_at.clone();
+    }
+}
+
+fn note_critical_metadata_changed(existing: Option<&Note>, incoming: &Note) -> bool {
+    match existing {
+        None => true,
+        Some(prev) => {
+            prev.title != incoming.title
+                || prev.folder_id != incoming.folder_id
+                || prev.pinned != incoming.pinned
+                || prev.storage_mode != incoming.storage_mode
+        }
+    }
+}
+
 fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note) -> Result<Note, String> {
     let mut data = lock_data(state.inner());
     let id = note.id.clone();
@@ -230,12 +295,17 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
     if let Some(ref p) = note.audio_path.clone() {
         let path_obj = std::path::Path::new(p);
         if p.contains("temp_recordings") && path_obj.exists() {
-            if let Ok((retained_path, encrypted)) =
-                storage::retain_audio_file(path_obj, &id, encrypt)
-            {
-                storage::remove_file_if_exists(p);
-                note.audio_path = Some(retained_path);
-                note.audio_encrypted = encrypted;
+            match storage::retain_audio_file(path_obj, &id, encrypt) {
+                Ok((retained_path, encrypted)) => {
+                    storage::remove_file_if_exists(p);
+                    note.audio_path = Some(retained_path);
+                    note.audio_encrypted = encrypted;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[notelet] persist_note failed to retain audio (note_id={id}): {err}"
+                    );
+                }
             }
         }
     } else if let Some(ix) = existing_ix {
@@ -255,15 +325,7 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
     let settings_for_sync = data.settings.clone();
     if let Some(ix) = existing_ix {
         let existing = &data.notes[ix];
-        if (note.segments.is_empty() && !existing.segments.is_empty())
-            || (existing.segments.len() > note.segments.len()
-                && existing.updated_at > note.updated_at)
-        {
-            note.segments = existing.segments.clone();
-        }
-        if note.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
-            note.summary = existing.summary.clone();
-        }
+        merge_stale_persist_note(existing, &mut note);
         if synced_content_changed(existing, &note) {
             if sync_configured(&settings_for_sync) {
                 if note.sync.status == "synced" || note.sync.status == "local" {
@@ -282,6 +344,8 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
         mark_sync_pending(&mut note);
     }
 
+    let flush_now =
+        note_critical_metadata_changed(existing_ix.map(|ix| &data.notes[ix]), &note);
     storage::upsert_note(&mut data, note);
     storage::append_audit(&mut data, "note_saved", &format!("note_id={id}"));
     storage::save_snapshot(&data)?;
@@ -291,7 +355,10 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
         .find(|n| n.id == id)
         .cloned()
         .ok_or_else(|| "保存したノートが見つかりません".to_string())?;
-  drop(data);
+    drop(data);
+    if flush_now {
+        storage::flush_snapshot_sync();
+    }
     if sync_configured(&settings_for_sync) {
         schedule_sync_after_change(app);
     }
@@ -314,12 +381,16 @@ fn save_note_fast(app: tauri::AppHandle, state: State<AppState>, note: Note) -> 
 fn delete_note(app: tauri::AppHandle, state: State<AppState>, note_id: String) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
     let settings_for_sync = data.settings.clone();
-    if storage::delete_note(&mut data, &note_id) {
+    let deleted = storage::delete_note(&mut data, &note_id);
+    if deleted {
         storage::append_audit(&mut data, "note_deleted", &format!("note_id={note_id}"));
         storage::save_snapshot(&data)?;
     }
     let snap = data.clone();
     drop(data);
+    if deleted {
+        storage::flush_snapshot_sync();
+    }
     if sync_configured(&settings_for_sync) {
         schedule_sync_after_change(&app);
     }
@@ -377,19 +448,42 @@ fn save_folder(state: State<AppState>, folder: Folder) -> Result<AppDataSnapshot
 }
 
 #[tauri::command]
-fn delete_folder(state: State<AppState>, folder_id: String) -> Result<AppDataSnapshot, String> {
+fn delete_folder(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    folder_id: String,
+) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
     if folder_id == "personal" {
         return Err("既定のスペースは削除できません。".to_string());
     }
+    let sync_on = sync_configured(&data.settings);
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut moved_any = false;
     data.folders.retain(|f| f.id != folder_id);
     for note in data.notes.iter_mut() {
         if note.folder_id == folder_id {
             note.folder_id = "personal".to_string();
+            bump_monotonic_updated_at(&mut note.updated_at, &now);
+            if sync_on {
+                mark_sync_pending(note);
+            } else if note.sync.status == "synced" {
+                note.sync.status = "local".to_string();
+                clear_sync_retry(note);
+            } else {
+                clear_sync_retry(note);
+            }
+            moved_any = true;
         }
     }
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    if moved_any && sync_on {
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -629,21 +723,39 @@ fn get_audio_capture_capabilities() -> AudioCaptureCapabilities {
     audio::capture_capabilities()
 }
 
-fn persist_live_transcript_segment(app: &tauri::AppHandle, seg: &models::TranscriptSegment) {
+fn persist_live_transcript_segment(
+    app: &tauri::AppHandle,
+    epoch: u64,
+    target_note_id: Option<&str>,
+    seg: &models::TranscriptSegment,
+) {
     let st_ref = app.state::<AppState>();
-    let Some(note_id) = st_ref
-        .active_recording_note_id
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    else {
+    if st_ref
+        .recording_epoch
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != epoch
+    {
         return;
+    }
+    let note_id = match target_note_id {
+        Some(id) if !id.trim().is_empty() => id.to_string(),
+        _ => {
+            let Some(id) = st_ref
+                .active_recording_note_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                return;
+            };
+            id
+        }
     };
     let mut data = lock_data(st_ref.inner());
     if let Some(note) = data.notes.iter_mut().find(|n| n.id == note_id) {
         if !note.segments.iter().any(|s| s.id == seg.id) {
             note.segments.push(seg.clone());
-            note.updated_at = chrono::Utc::now().to_rfc3339();
+            bump_monotonic_updated_at(&mut note.updated_at, &chrono::Utc::now().to_rfc3339());
             let _ = storage::save_snapshot(&data);
         }
     }
@@ -767,7 +879,8 @@ async fn start_recording(
         let _ = overlay::show_overlay_window(&app, &win, &mut data.settings);
     }
 
-    if let Some(note_id) = note_id.filter(|s| !s.trim().is_empty()) {
+    let target_note_id = note_id.clone().filter(|s| !s.trim().is_empty());
+    if let Some(note_id) = target_note_id.clone() {
         {
             let mut active = state
                 .active_recording_note_id
@@ -776,6 +889,12 @@ async fn start_recording(
             *active = Some(note_id.clone());
         }
         spawn_recording_sync_heartbeat(app.clone(), note_id, epoch);
+    } else {
+        let mut active = state
+            .active_recording_note_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = None;
     }
 
     // Clear any leftover Soniox WebSocket handles from a prior recording session.
@@ -819,12 +938,26 @@ async fn start_recording(
             (data.settings.clone(), data.dictionary.clone())
         };
         let ws_app = app.clone();
+        let ws_target_note_id = target_note_id.clone();
         tauri::async_runtime::spawn(async move {
             let emit_app = ws_app.clone();
+            let emit_target_note_id = ws_target_note_id.clone();
             let result = asr::run_soniox_realtime_session(ws_rx, ws_settings, ws_dict, move |seg| {
                 let st_ref = emit_app.state::<AppState>();
+                if st_ref
+                    .recording_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != epoch
+                {
+                    return;
+                }
                 st_ref.recording_notification.on_transcript_segment(&seg.text);
-                persist_live_transcript_segment(&emit_app, &seg);
+                persist_live_transcript_segment(
+                    &emit_app,
+                    epoch,
+                    emit_target_note_id.as_deref(),
+                    &seg,
+                );
                 let _ = emit_app.emit("live-transcript-segment", seg);
             })
             .await;
@@ -874,6 +1007,7 @@ async fn start_recording(
             let _ = ws_tx.send(asr::SonioxStreamMsg::Stop).await;
         });
     } else if realtime_enabled {
+    let chunk_target_note_id = target_note_id.clone();
     tauri::async_runtime::spawn(async move {
         // Pre-warm OpenWhispr-style persistent whisper-server immediately when recording starts
         #[cfg(desktop)]
@@ -907,16 +1041,32 @@ async fn start_recording(
         let worker_notify = std::sync::Arc::clone(&notify);
         let worker_stop = std::sync::Arc::clone(&stop_worker);
         let worker_app = app_handle.clone();
+        let worker_target_note_id = chunk_target_note_id.clone();
 
         tauri::async_runtime::spawn(async move {
             let mut error_reported = false;
             let mut backoff_secs = 0u64;
             loop {
                 worker_notify.notified().await;
-                if worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if worker_stop.load(std::sync::atomic::Ordering::Relaxed)
+                    || worker_app
+                        .state::<AppState>()
+                        .recording_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != epoch
+                {
                     break;
                 }
                 loop {
+                    if worker_stop.load(std::sync::atomic::Ordering::Relaxed)
+                        || worker_app
+                            .state::<AppState>()
+                            .recording_epoch
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != epoch
+                    {
+                        break;
+                    }
                     // Chunked cloud providers keep a FIFO of pending chunks so a
                     // transient failure can be retried instead of dropping audio.
                     let queue_mode = {
@@ -999,8 +1149,20 @@ async fn start_recording(
                                     text: text.clone(),
                                 };
                                 let st_ref = worker_app.state::<AppState>();
+                                if st_ref
+                                    .recording_epoch
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    != epoch
+                                {
+                                    break;
+                                }
                                 st_ref.recording_notification.on_transcript_segment(&text);
-                                persist_live_transcript_segment(&worker_app, &seg);
+                                persist_live_transcript_segment(
+                                    &worker_app,
+                                    epoch,
+                                    worker_target_note_id.as_deref(),
+                                    &seg,
+                                );
                                 let _ = worker_app.emit("live-transcript-segment", seg);
                             }
                         }
@@ -1033,6 +1195,15 @@ async fn start_recording(
                                         backoff_secs + jitter,
                                     ))
                                     .await;
+                                    if worker_stop.load(std::sync::atomic::Ordering::Relaxed)
+                                        || worker_app
+                                            .state::<AppState>()
+                                            .recording_epoch
+                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                            != epoch
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 eprintln!(
@@ -1069,6 +1240,13 @@ async fn start_recording(
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             let st_ref = app_handle.state::<AppState>();
+            if st_ref
+                .recording_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != epoch
+            {
+                break;
+            }
             let rec_state = {
                 let audio = st_ref.audio.lock().unwrap_or_else(|e| e.into_inner());
                 audio.status().state
@@ -1546,9 +1724,11 @@ async fn hydrate_cloud_only_if_needed(
         (data.settings.clone(), data.popup_chat_sessions.clone())
     };
     hydrate_cloud_only_note(note, &settings, &mut sessions).await?;
+    let note_chats = note_chat_sessions_for(&sessions, &note.id);
     let mut data = lock_data(state.inner());
-    data.popup_chat_sessions = sessions;
-    storage::save_snapshot(&data)?;
+    if merge_note_chat_sessions(&mut data.popup_chat_sessions, &note.id, note_chats) {
+        storage::save_snapshot(&data)?;
+    }
     Ok(())
 }
 
@@ -1619,7 +1799,11 @@ fn apply_transcription_result_to_note(latest: &mut Note, note: Note) {
     latest.asr_model_id = note.asr_model_id;
     latest.asr_provider_label = note.asr_provider_label;
     latest.transcribe_pending = note.transcribe_pending;
-    latest.updated_at = note.updated_at;
+    if crate::sync::parse_rfc3339_millis(&note.updated_at)
+        > crate::sync::parse_rfc3339_millis(&latest.updated_at)
+    {
+        latest.updated_at = note.updated_at;
+    }
 }
 
 #[tauri::command]
@@ -1715,7 +1899,11 @@ async fn transcribe_recording(
             "label": "音声を最適化中..."
         }),
     );
-    let (path, detected_dur_sec) = storage::normalize_media_to_16k_wav(&raw_path);
+    let norm_input = raw_path.clone();
+    let (path, detected_dur_sec) =
+        tokio::task::spawn_blocking(move || storage::normalize_media_to_16k_wav(&norm_input))
+            .await
+            .map_err(|e| format!("音声最適化タスクに失敗しました: {e}"))?;
     if detected_dur_sec == 0 {
         if let Some(ref dec) = cleanup_decrypted {
             let _ = std::fs::remove_file(dec);
@@ -1789,7 +1977,10 @@ async fn transcribe_recording(
         Ok((live_segments.clone(), false, model_name))
     } else {
         let trimmed_vad_path = if settings.silence_skip_enabled {
-            asr::trim_long_silence_wav(&path)
+            let vad_input = path.clone();
+            tokio::task::spawn_blocking(move || asr::trim_long_silence_wav(&vad_input))
+                .await
+                .unwrap_or(None)
         } else {
             None
         };
@@ -1802,11 +1993,12 @@ async fn transcribe_recording(
                 "label": "文字起こし中..."
             }),
         );
-        note.transcribe_pending = true;
         {
             let mut data = lock_data(state.inner());
-            storage::upsert_note(&mut data, note.clone());
-            let _ = storage::save_snapshot(&data);
+            if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
+                latest.transcribe_pending = true;
+                let _ = storage::save_snapshot(&data);
+            }
         }
         let res = asr::transcribe_wav_with_progress(
             transcribe_input,
@@ -1852,13 +2044,17 @@ async fn transcribe_recording(
                             let _ = std::fs::remove_file(&retain_source);
                         }
                         storage::remove_file_if_exists(&wav_path);
-                        note.audio_path = Some(retained_path);
-                        note.audio_encrypted = encrypted;
-                        note.transcribe_pending = true;
-                        note.updated_at = chrono::Utc::now().to_rfc3339();
+                        let now_ts = chrono::Utc::now().to_rfc3339();
                         let mut data = lock_data(state.inner());
-                        storage::upsert_note(&mut data, note);
-                        let _ = storage::save_snapshot(&data);
+                        if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
+                            latest.audio_path = Some(retained_path);
+                            latest.audio_encrypted = encrypted;
+                            latest.transcribe_pending = true;
+                            bump_monotonic_updated_at(&mut latest.updated_at, &now_ts);
+                            let _ = storage::save_snapshot(&data);
+                        } else {
+                            storage::remove_file_if_exists(&retained_path);
+                        }
                     }
                     Err(e) => {
                         eprintln!(
@@ -1906,22 +2102,19 @@ async fn transcribe_recording(
         note.diarization_supported = diarization_supported;
     }
 
-    if note.duration_sec == 0 && detected_dur_sec > 0 {
-        note.duration_sec = detected_dur_sec;
+    let new_segments = segments;
+    let computed_duration_sec = if note.duration_sec == 0 && detected_dur_sec > 0 {
+        detected_dur_sec
     } else if note.duration_sec == 0 {
-        if let Some(last) = segments.last() {
-            note.duration_sec = (last.end_ms / 1000).max(1);
-        }
-    }
-    if segments.is_empty() && !note.segments.is_empty() {
-        // Fallback returned empty; keep existing segments to avoid wiping realtime-confirmed text.
-    } else if append_audio && !note.segments.is_empty() && !segments.is_empty() {
-        let mut merged = note.segments.clone();
-        merged.extend(segments);
-        note.segments = merged;
+        new_segments
+            .last()
+            .map(|last| (last.end_ms / 1000).max(1))
+            .unwrap_or(0)
     } else {
-        note.segments = segments;
-    }
+        note.duration_sec
+    };
+    let mut newly_retained_path: Option<String> = None;
+    let mut retained_audio_update: Option<(Option<String>, bool)> = None;
     note.asr_model_id = settings.active_asr_model_id.clone();
     note.asr_provider_label = model_name;
     note.updated_at = chrono::Utc::now().to_rfc3339();
@@ -1946,8 +2139,8 @@ async fn transcribe_recording(
                     let _ = std::fs::remove_file(&retain_source);
                 }
                 storage::remove_file_if_exists(&wav_path);
-                note.audio_path = Some(retained_path);
-                note.audio_encrypted = encrypted;
+                newly_retained_path = Some(retained_path.clone());
+                retained_audio_update = Some((Some(retained_path), encrypted));
             }
             Err(e) => {
                 eprintln!(
@@ -1959,11 +2152,13 @@ async fn transcribe_recording(
     }
 
     if settings.delete_audio_after_transcribe {
-        if let Some(ref p) = note.audio_path {
+        if let Some((Some(ref p), _)) = retained_audio_update {
+            storage::remove_file_if_exists(p);
+        } else if let Some(ref p) = note.audio_path {
             storage::remove_file_if_exists(p);
         }
-        note.audio_path = None;
-        note.audio_encrypted = false;
+        newly_retained_path = None;
+        retained_audio_update = Some((None, false));
     }
 
     let _ = app.emit(
@@ -1975,16 +2170,51 @@ async fn transcribe_recording(
         }),
     );
 
-    let mut data = lock_data(state.inner());
-    let final_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    let (final_note, should_sync) = {
+        let mut data = lock_data(state.inner());
+        let sync_on = sync_configured(&data.settings);
+        let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) else {
+            if let Some(ref p) = newly_retained_path {
+                storage::remove_file_if_exists(p);
+            }
+            return Err("対象ノートは文字起こし中に削除されました。".to_string());
+        };
+        if let Some((new_audio_path, new_enc)) = retained_audio_update {
+            note.audio_path = new_audio_path;
+            note.audio_encrypted = new_enc;
+        } else {
+            note.audio_path = latest.audio_path.clone();
+            note.audio_encrypted = latest.audio_encrypted;
+        }
+        if new_segments.is_empty() && !latest.segments.is_empty() {
+            note.segments = latest.segments.clone();
+        } else if append_audio && !latest.segments.is_empty() && !new_segments.is_empty() {
+            let mut merged = latest.segments.clone();
+            merged.extend(new_segments);
+            note.segments = merged;
+        } else {
+            note.segments = new_segments;
+        }
+        note.duration_sec = computed_duration_sec;
         apply_transcription_result_to_note(latest, note);
-        latest.clone()
-    } else {
-        storage::upsert_note(&mut data, note.clone());
-        note
+        bump_monotonic_updated_at(&mut latest.updated_at, &now_ts);
+        if sync_on {
+            mark_sync_pending(latest);
+        } else if latest.sync.status == "synced" {
+            latest.sync.status = "local".to_string();
+            clear_sync_retry(latest);
+        } else {
+            clear_sync_retry(latest);
+        }
+        let cloned = latest.clone();
+        storage::append_audit(&mut data, "transcribed", &format!("note_id={}", cloned.id));
+        storage::save_snapshot(&data)?;
+        (cloned, sync_on)
     };
-    storage::append_audit(&mut data, "transcribed", &format!("note_id={}", final_note.id));
-    storage::save_snapshot(&data)?;
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
     api_usage::record_asr_request(u32::try_from(final_note.duration_sec).unwrap_or(u32::MAX));
     Ok(final_note)
 }
@@ -2056,6 +2286,7 @@ fn merge_live_segments(
 
 #[tauri::command]
 async fn summarize_note_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     note_id: String,
     template_id: Option<String>,
@@ -2102,8 +2333,9 @@ async fn summarize_note_cmd(
         None
     };
 
-    let note = {
+    let (note, should_sync) = {
         let mut data = lock_data(state.inner());
+        let sync_on = sync_configured(&data.settings);
         let note = {
             let latest = data
                 .notes
@@ -2119,8 +2351,11 @@ async fn summarize_note_cmd(
                 generated_title,
                 &format!("{}:{}", settings.llm_provider, settings.llm_model),
             );
-            if latest.sync.status == "synced" {
+            if sync_on {
                 mark_sync_pending(latest);
+            } else if latest.sync.status == "synced" {
+                latest.sync.status = "local".to_string();
+                clear_sync_retry(latest);
             } else {
                 clear_sync_retry(latest);
             }
@@ -2132,8 +2367,11 @@ async fn summarize_note_cmd(
             }
         }
         storage::save_snapshot(&data)?;
-        note
+        (note, sync_on)
     };
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
 
     if settings
         .auto_share_slack_folder_ids
@@ -2170,7 +2408,11 @@ async fn live_assist_cmd(
 }
 
 #[tauri::command]
-async fn draft_followup_cmd(state: State<'_, AppState>, note_id: String) -> Result<Note, String> {
+async fn draft_followup_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<Note, String> {
     let (settings, note) = {
         let data = lock_data(state.inner());
         let n = data
@@ -2182,16 +2424,31 @@ async fn draft_followup_cmd(state: State<'_, AppState>, note_id: String) -> Resu
         (data.settings.clone(), n)
     };
     let draft = llm::draft_followup_email(&settings, &note).await?;
-    let mut data = lock_data(state.inner());
-    let latest = data
-        .notes
-        .iter_mut()
-        .find(|n| n.id == note_id)
-        .ok_or_else(|| "ノートが見つかりません".to_string())?;
-    apply_follow_up_draft(latest, &note, draft);
-    let note = latest.clone();
-    storage::save_snapshot(&data)?;
-    Ok(note)
+    let (updated_note, should_sync) = {
+        let mut data = lock_data(state.inner());
+        let sync_on = sync_configured(&data.settings);
+        let latest = data
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id)
+            .ok_or_else(|| "ノートが見つかりません".to_string())?;
+        apply_follow_up_draft(latest, &note, draft);
+        if sync_on {
+            mark_sync_pending(latest);
+        } else if latest.sync.status == "synced" {
+            latest.sync.status = "local".to_string();
+            clear_sync_retry(latest);
+        } else {
+            clear_sync_retry(latest);
+        }
+        let cloned = latest.clone();
+        storage::save_snapshot(&data)?;
+        (cloned, sync_on)
+    };
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
+    Ok(updated_note)
 }
 
 #[tauri::command]
@@ -2475,6 +2732,7 @@ fn cancel_chat_cmd(state: State<AppState>) {
 /// ユーザーが承認した提案アクションのみを実行する。
 #[tauri::command]
 fn apply_chat_action_proposals_cmd(
+    app: tauri::AppHandle,
     state: State<AppState>,
     proposals: Vec<models::ChatActionProposal>,
 ) -> Result<serde_json::Value, String> {
@@ -2489,9 +2747,16 @@ fn apply_chat_action_proposals_cmd(
     }
     let mut data = lock_data(state.inner());
     let results = chat_actions::apply_chat_actions(&mut data, &specs, None);
+    let should_sync = sync_configured(&data.settings) && results.iter().any(|r| r.success);
     storage::save_snapshot(&data)?;
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
     Ok(serde_json::json!({
-        "snapshot": data.clone(),
+        "snapshot": snap,
         "results": results,
     }))
 }
@@ -2608,6 +2873,7 @@ async fn sync_test_connection(state: State<'_, AppState>) -> Result<(), String> 
 #[tauri::command]
 async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
     let data = Arc::clone(&state.data);
+    let active_rec = Arc::clone(&state.active_recording_note_id);
     let (device_id, device_name) = {
         let mut guard = lock_data(state.inner());
         (
@@ -2615,7 +2881,31 @@ async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<A
             local_device_name(),
         )
     };
-    run_sync_and_emit(app, data, device_id, device_name).await
+    run_sync_and_emit(app, data, Some(active_rec), device_id, device_name).await
+}
+
+fn merge_fetched_cloud_note(existing: &Note, mut remote: Note) -> Note {
+    let existing_newer = crate::sync::parse_rfc3339_millis(&existing.updated_at)
+        > crate::sync::parse_rfc3339_millis(&remote.updated_at);
+    let keep_local_title = existing.sync.status == "pending"
+        || existing_newer
+        || (remote.title.trim().is_empty() && !existing.title.trim().is_empty());
+    if keep_local_title {
+        remote.title = existing.title.clone();
+    }
+    remote.folder_id = existing.folder_id.clone();
+    remote.pinned = existing.pinned;
+    if existing.sync.status == "pending" || existing_newer {
+        remote.tags = existing.tags.clone();
+        remote.participants = existing.participants.clone();
+        if !existing.manual_notes.trim().is_empty() {
+            remote.manual_notes = existing.manual_notes.clone();
+        }
+        remote.updated_at = existing.updated_at.clone();
+    }
+    remote.imported_notion_page_id = existing.imported_notion_page_id.clone();
+    remote.sync = existing.sync.clone();
+    remote
 }
 
 #[tauri::command]
@@ -2633,18 +2923,21 @@ async fn fetch_cloud_note_content(
             .ok_or_else(|| "ノートが見つかりません".to_string())?;
         (data.settings.clone(), existing)
     };
-    let (mut note, chats) = fetch_cloud_note(&note_id, &settings).await?;
-    if note.title.trim().is_empty() && !existing.title.trim().is_empty() {
-        note.title = existing.title;
-    }
-    note.folder_id = existing.folder_id;
-    note.pinned = existing.pinned;
-    note.imported_notion_page_id = existing.imported_notion_page_id;
-    note.sync = existing.sync.clone();
-    let mut data = lock_data(state.inner());
-    if merge_note_chat_sessions(&mut data.popup_chat_sessions, &note_id, chats) {
-        storage::save_snapshot(&data)?;
-    }
+    let (remote, chats) = fetch_cloud_note(&note_id, &settings).await?;
+    let note = {
+        let mut data = lock_data(state.inner());
+        let current = data
+            .notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .cloned()
+            .unwrap_or(existing);
+        let merged = merge_fetched_cloud_note(&current, remote);
+        if merge_note_chat_sessions(&mut data.popup_chat_sessions, &note_id, chats) {
+            storage::save_snapshot(&data)?;
+        }
+        merged
+    };
     Ok(note)
 }
 
@@ -2670,15 +2963,67 @@ async fn notion_import_run(
     target_id: String,
     target_kind: String,
 ) -> Result<NotionImportResult, String> {
-    let mut snapshot = {
+    let (before_note_updated, before_folder_ids, mut snapshot) = {
         let data = lock_data(state.inner());
-        data.clone()
+        let note_updated: std::collections::HashMap<String, String> = data
+            .notes
+            .iter()
+            .map(|n| (n.id.clone(), n.updated_at.clone()))
+            .collect();
+        let folder_ids: std::collections::HashSet<String> =
+            data.folders.iter().map(|f| f.id.clone()).collect();
+        (note_updated, folder_ids, data.clone())
     };
     let outcome = notion::import_run(&token, &target_id, &target_kind, &mut snapshot).await?;
     {
         let mut data = lock_data(state.inner());
-        *data = snapshot;
-        storage::save_snapshot(&data)?;
+        let mut touched = false;
+        for folder in snapshot.folders {
+            if !before_folder_ids.contains(&folder.id)
+                && !data.folders.iter().any(|f| f.id == folder.id)
+            {
+                data.folders.push(folder);
+                touched = true;
+            }
+        }
+        let mut merged_note_ids = Vec::new();
+        for note in snapshot.notes {
+            match before_note_updated.get(&note.id) {
+                None => {
+                    let dup_page = note.imported_notion_page_id.as_deref().is_some_and(|pid| {
+                        data.notes
+                            .iter()
+                            .any(|n| n.imported_notion_page_id.as_deref() == Some(pid))
+                    });
+                    if !dup_page {
+                        merged_note_ids.push(note.id.clone());
+                        storage::upsert_note(&mut data, note);
+                        touched = true;
+                    }
+                }
+                Some(prev_ts) if note.updated_at != *prev_ts => {
+                    if data
+                        .notes
+                        .iter()
+                        .any(|n| n.id == note.id && n.updated_at == *prev_ts)
+                    {
+                        merged_note_ids.push(note.id.clone());
+                        storage::upsert_note(&mut data, note);
+                        touched = true;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for nid in &merged_note_ids {
+            let chats = note_chat_sessions_for(&snapshot.popup_chat_sessions, nid);
+            if merge_note_chat_sessions(&mut data.popup_chat_sessions, nid, chats) {
+                touched = true;
+            }
+        }
+        if touched {
+            storage::save_snapshot(&data)?;
+        }
     }
     Ok(NotionImportResult {
         imported: outcome.imported,
@@ -2869,15 +3214,48 @@ fn share_android_export(export_path: &std::path::Path, mime_type: &str) -> Resul
 #[tauri::command]
 fn purge_all_data(state: State<AppState>) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let now = chrono::Utc::now().to_rfc3339();
+    let purged_tombstones: Vec<models::DeletedNoteRecord> = data
+        .notes
+        .iter()
+        .filter(|n| n.sync.last_synced_at.is_some() || n.sync.status == "synced")
+        .map(|n| models::DeletedNoteRecord {
+            note_id: n.id.clone(),
+            notion_page_id: n.imported_notion_page_id.clone(),
+            deleted_at: now.clone(),
+        })
+        .collect();
     for n in &data.notes {
         if let Some(ref p) = n.audio_path {
             storage::remove_file_if_exists(p);
         }
     }
+    for rec in purged_tombstones {
+        data.deleted_notes.retain(|d| d.note_id != rec.note_id);
+        data.deleted_notes.push(rec);
+    }
+    let temp_dir = storage::temp_recordings_dir();
+    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
     data.notes.clear();
     data.audit_logs.clear();
+    data.chat_history.clear();
+    data.popup_chat_sessions.clear();
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -2919,11 +3297,45 @@ fn open_storage_folder_cmd() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn compress_retained_audio_cmd(state: State<AppState>) -> Result<serde_json::Value, String> {
-    let mut data = lock_data(state.inner());
-    let (count, saved_bytes) = storage::compress_all_retained_audio(&mut data)?;
-    storage::save_snapshot(&data)?;
-    let stats = storage::compute_storage_stats();
+async fn compress_retained_audio_cmd(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let (encrypt, candidates) = {
+        let data = lock_data(state.inner());
+        let candidates: Vec<(String, String, bool)> = data
+            .notes
+            .iter()
+            .filter_map(|n| {
+                n.audio_path
+                    .as_ref()
+                    .map(|p| (n.id.clone(), p.clone(), n.audio_encrypted))
+            })
+            .collect();
+        (data.settings.encrypt_retained_audio, candidates)
+    };
+    let (updates, saved_bytes) = tokio::task::spawn_blocking(move || {
+        storage::compress_retained_audio_items(encrypt, &candidates)
+    })
+    .await
+    .map_err(|e| format!("音声圧縮タスクに失敗しました: {e}"))?;
+    let count = {
+        let mut data = lock_data(state.inner());
+        let mut applied = 0usize;
+        for upd in updates {
+            if let Some(note) = data.notes.iter_mut().find(|n| n.id == upd.note_id) {
+                if note.audio_path.as_deref() == Some(upd.original_path.as_str()) {
+                    note.audio_path = Some(upd.new_path);
+                    note.audio_encrypted = upd.new_encrypted;
+                    applied += 1;
+                }
+            }
+        }
+        if applied > 0 {
+            storage::save_snapshot(&data)?;
+        }
+        applied
+    };
+    let stats = tokio::task::spawn_blocking(storage::compute_storage_stats)
+        .await
+        .map_err(|e| format!("ストレージ統計取得に失敗しました: {e}"))?;
     Ok(serde_json::json!({
         "compressed_count": count,
         "saved_bytes": saved_bytes,
@@ -3027,10 +3439,17 @@ fn restore_backup_snapshot(
         &format!("notes={notes_count}"),
     );
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    Ok(snap)
 }
 
 fn apply_backup_snapshot(data: &mut AppDataSnapshot, snapshot: AppDataSnapshot) {
+    let restored_ids: std::collections::HashSet<String> =
+        snapshot.notes.iter().map(|n| n.id.clone()).collect();
+    data.deleted_notes
+        .retain(|d| !restored_ids.contains(&d.note_id));
     data.notes = snapshot
         .notes
         .into_iter()
@@ -3047,9 +3466,17 @@ fn apply_backup_snapshot(data: &mut AppDataSnapshot, snapshot: AppDataSnapshot) 
             note
         })
         .collect();
-    data.folders = snapshot.folders;
+    data.folders = if snapshot.folders.is_empty() {
+        storage::default_folders()
+    } else {
+        snapshot.folders
+    };
     data.dictionary = snapshot.dictionary;
-    data.recipes = snapshot.recipes;
+    data.recipes = if snapshot.recipes.is_empty() {
+        storage::default_recipes()
+    } else {
+        snapshot.recipes
+    };
     data.popup_chat_sessions = snapshot.popup_chat_sessions;
 }
 
@@ -3193,13 +3620,22 @@ pub fn run() {
         recording_notification: std::sync::Arc::new(
             recording_notification::RecordingNotificationController::new(),
         ),
-        active_recording_note_id: Mutex::new(None),
+        active_recording_note_id: Arc::new(Mutex::new(None)),
         sync_engine: Arc::clone(&sync_engine),
         soniox_ws_tx: Mutex::new(None),
         soniox_ws_result: Mutex::new(None),
     };
 
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    let builder = builder
         .manage(app_state)
         .plugin(tauri_plugin_clipboard_manager::init());
     #[cfg(desktop)]
@@ -3253,6 +3689,7 @@ pub fn run() {
             }
             let app_handle = app.handle().clone();
             let sync_data = app.state::<AppState>().data.clone();
+            let sync_active_rec = app.state::<AppState>().active_recording_note_id.clone();
             // 省電力のため 60 秒定期ポーリングは廃止し、起動時・編集デバウンス・手動同期・画面復帰時のイベント駆動同期のみ行う。
             tauri::async_runtime::spawn({
                 let app_handle = app_handle.clone();
@@ -3266,7 +3703,14 @@ pub fn run() {
                             local_device_name(),
                         )
                     };
-                    let _ = run_sync_and_emit(app_handle, sync_data, device_id, device_name).await;
+                    let _ = run_sync_and_emit(
+                        app_handle,
+                        sync_data,
+                        Some(sync_active_rec),
+                        device_id,
+                        device_name,
+                    )
+                    .await;
                 }
             });
             #[cfg(not(desktop))]
@@ -3393,8 +3837,16 @@ pub fn run() {
                     }
                     tauri::WindowEvent::CloseRequested { .. } => {
                         let st = window.app_handle().state::<AppState>();
-                        let data = lock_data(st.inner());
-                        let _ = storage::save_snapshot(&data);
+                        {
+                            let mut audio = st.audio.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = audio.stop();
+                        }
+                        let snap = {
+                            let data = lock_data(st.inner());
+                            data.clone()
+                        };
+                        let _ = storage::save_snapshot(&snap);
+                        storage::flush_snapshot_sync();
                         window.app_handle().exit(0);
                     }
                     _ => {}
@@ -3764,18 +4216,54 @@ mod tests {
     }
 
     #[test]
-    fn sync_content_change_ignores_metadata_only_edits() {
+    fn sync_content_change_detects_all_synced_fields() {
         let previous = test_note();
-        let mut next = previous.clone();
-        next.tags.push("new-tag".to_string());
-        next.participants.push("new-participant".to_string());
-        next.pinned = true;
-        next.follow_up_draft = "changed draft".to_string();
-        next.updated_at = "later".to_string();
-        assert!(!synced_content_changed(&previous, &next));
 
-        next.summary = "new summary".to_string();
-        assert!(synced_content_changed(&previous, &next));
+        let mut tags = previous.clone();
+        tags.tags.push("new-tag".to_string());
+        assert!(synced_content_changed(&previous, &tags));
+
+        let mut participants = previous.clone();
+        participants.participants.push("new-participant".to_string());
+        assert!(synced_content_changed(&previous, &participants));
+
+        let mut pinned = previous.clone();
+        pinned.pinned = true;
+        assert!(synced_content_changed(&previous, &pinned));
+
+        let mut draft = previous.clone();
+        draft.follow_up_draft = "changed draft".to_string();
+        assert!(synced_content_changed(&previous, &draft));
+
+        let mut decisions = previous.clone();
+        decisions.decisions.push("decided".to_string());
+        assert!(synced_content_changed(&previous, &decisions));
+
+        let mut items = previous.clone();
+        items.action_items.push(models::ActionItem {
+            id: "a1".to_string(),
+            text: "do".to_string(),
+            assignee: "me".to_string(),
+            done: false,
+        });
+        assert!(synced_content_changed(&previous, &items));
+
+        let mut hist = previous.clone();
+        hist.summary_history.push(models::SummaryRevision {
+            id: "r1".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            model_label: "llm".to_string(),
+            summary: "old".to_string(),
+        });
+        assert!(synced_content_changed(&previous, &hist));
+
+        let mut dur = previous.clone();
+        dur.duration_sec = 42;
+        assert!(synced_content_changed(&previous, &dur));
+
+        let mut only_updated_at = previous.clone();
+        only_updated_at.updated_at = "later".to_string();
+        assert!(!synced_content_changed(&previous, &only_updated_at));
     }
 
     #[test]
@@ -4187,5 +4675,147 @@ mod tests {
         assert_eq!(latest.duration_sec, 12);
         assert_eq!(latest.manual_notes, "keep");
         assert_eq!(latest.segments.len(), 1);
+    }
+
+    #[test]
+    fn merge_stale_persist_note_preserves_newer_fields() {
+        let mut existing = test_note();
+        existing.title = "最新タイトル".to_string();
+        existing.manual_notes = "最新メモ".to_string();
+        existing.summary = "最新要約".to_string();
+        existing.folder_id = "meeting".to_string();
+        existing.tags = vec!["t1".to_string()];
+        existing.pinned = true;
+        existing.sync.status = "pending".to_string();
+        existing.updated_at = "2026-12-10T01:00:00.000Z".to_string();
+
+        let mut stale = existing.clone();
+        stale.title = "古いタイトル".to_string();
+        stale.manual_notes = "古いメモ".to_string();
+        stale.summary = "古い要約".to_string();
+        stale.folder_id = "personal".to_string();
+        stale.tags.clear();
+        stale.pinned = false;
+        stale.sync.status = "synced".to_string();
+        stale.updated_at = "2026-12-10T00:59:00.000Z".to_string();
+
+        merge_stale_persist_note(&existing, &mut stale);
+        assert_eq!(stale.title, "最新タイトル");
+        assert_eq!(stale.manual_notes, "最新メモ");
+        assert_eq!(stale.summary, "最新要約");
+        assert_eq!(stale.folder_id, "meeting");
+        assert_eq!(stale.tags, vec!["t1".to_string()]);
+        assert!(stale.pinned);
+        assert_eq!(stale.sync.status, "pending");
+        assert_eq!(stale.updated_at, "2026-12-10T01:00:00.000Z");
+    }
+
+    #[test]
+    fn merge_fetched_cloud_note_preserves_pending_or_newer_local_title() {
+        let mut existing = test_note();
+        existing.title = "リネーム後".to_string();
+        existing.folder_id = "meeting".to_string();
+        existing.pinned = true;
+        existing.sync.status = "pending".to_string();
+        existing.updated_at = "2026-12-10T00:50:00.000Z".to_string();
+
+        let mut remote = test_note();
+        remote.title = "クラウド旧タイトル".to_string();
+        remote.folder_id = "personal".to_string();
+        remote.pinned = false;
+        remote.summary = "クラウド要約".to_string();
+        remote.updated_at = "2026-12-10T01:00:00.000Z".to_string();
+
+        let merged = merge_fetched_cloud_note(&existing, remote.clone());
+        assert_eq!(merged.title, "リネーム後");
+        assert_eq!(merged.folder_id, "meeting");
+        assert!(merged.pinned);
+        assert_eq!(merged.summary, "クラウド要約");
+
+        let mut newer_synced = existing;
+        newer_synced.sync.status = "synced".to_string();
+        newer_synced.updated_at = "2026-12-10T02:00:00.000Z".to_string();
+        let merged2 = merge_fetched_cloud_note(&newer_synced, remote);
+        assert_eq!(merged2.title, "リネーム後");
+    }
+
+    #[test]
+    fn apply_transcription_result_to_note_keeps_monotonic_updated_at() {
+        let mut latest = test_note();
+        latest.updated_at = "2026-12-10T02:00:00.000Z".to_string();
+        let mut stale = latest.clone();
+        stale.updated_at = "2026-12-10T01:00:00.000Z".to_string();
+        stale.segments = vec![make_segment("s1", "hello")];
+
+        apply_transcription_result_to_note(&mut latest, stale);
+        assert_eq!(latest.updated_at, "2026-12-10T02:00:00.000Z");
+
+        bump_monotonic_updated_at(&mut latest.updated_at, "2026-12-10T01:00:00.000Z");
+        assert!(
+            crate::sync::parse_rfc3339_millis(&latest.updated_at)
+                > crate::sync::parse_rfc3339_millis("2026-12-10T02:00:00.000Z")
+        );
+    }
+
+    #[test]
+    fn apply_backup_snapshot_clears_tombstones_and_restores_defaults() {
+        let mut data = empty_snapshot();
+        data.deleted_notes.push(models::DeletedNoteRecord {
+            note_id: "restored-1".to_string(),
+            notion_page_id: None,
+            deleted_at: "2026-12-10T00:00:00Z".to_string(),
+        });
+        data.deleted_notes.push(models::DeletedNoteRecord {
+            note_id: "still-deleted".to_string(),
+            notion_page_id: None,
+            deleted_at: "2026-12-10T00:00:00Z".to_string(),
+        });
+
+        let mut backup = empty_snapshot();
+        let mut restored = test_note();
+        restored.id = "restored-1".to_string();
+        backup.notes.push(restored);
+        backup.folders.clear();
+        backup.recipes.clear();
+
+        apply_backup_snapshot(&mut data, backup);
+        assert!(!data.deleted_notes.iter().any(|d| d.note_id == "restored-1"));
+        assert!(data
+            .deleted_notes
+            .iter()
+            .any(|d| d.note_id == "still-deleted"));
+        assert!(!data.folders.is_empty());
+        assert!(!data.recipes.is_empty());
+    }
+
+    #[test]
+    fn note_critical_metadata_changed_tracks_metadata_and_ignores_body_edits() {
+        let base = test_note();
+        assert!(note_critical_metadata_changed(None, &base));
+        assert!(!note_critical_metadata_changed(Some(&base), &base));
+
+        let mut title = base.clone();
+        title.title = "Renamed".to_string();
+        assert!(note_critical_metadata_changed(Some(&base), &title));
+
+        let mut folder = base.clone();
+        folder.folder_id = "meeting".to_string();
+        assert!(note_critical_metadata_changed(Some(&base), &folder));
+
+        let mut pinned = base.clone();
+        pinned.pinned = true;
+        assert!(note_critical_metadata_changed(Some(&base), &pinned));
+
+        let mut storage_mode = base.clone();
+        storage_mode.storage_mode = "cloud_only".to_string();
+        assert!(note_critical_metadata_changed(Some(&base), &storage_mode));
+
+        let mut memo = base.clone();
+        memo.manual_notes = "typing memo body".to_string();
+        assert!(!note_critical_metadata_changed(Some(&base), &memo));
+
+        let mut segments = base.clone();
+        segments.segments.push(make_segment("s-1", "live transcript"));
+        assert!(!note_critical_metadata_changed(Some(&base), &segments));
     }
 }

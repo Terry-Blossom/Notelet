@@ -353,6 +353,7 @@ where
     S: FnOnce(&str),
 {
     ensure_legacy_migration();
+    let _guard = vault_lock().lock().unwrap_or_else(|e| e.into_inner());
     ensure_vault_dir_in(dir);
     {
         let caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -634,7 +635,7 @@ fn delete_secret_in<D>(dir: &Path, key: &str, entry_delete: D) -> Result<(), Str
 where
     D: FnOnce(),
 {
-    {
+    let write_res = {
         let _guard = vault_lock().lock().unwrap_or_else(|e| e.into_inner());
         let (mut vault, _) = read_vault_map_cached_in(dir);
         vault.remove(key);
@@ -649,8 +650,10 @@ where
             entry.decrypted.remove(key);
         }
         entry.generation = entry.generation.wrapping_add(1);
-    }
+        write_res
+    };
 
+    write_res?;
     entry_delete();
     Ok(())
 }
@@ -844,5 +847,23 @@ mod tests {
         assert_eq!(mtime_after_first, mtime_after_second);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_secret_in_aborts_keyring_delete_when_vault_write_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let parent = std::env::temp_dir().join(format!("notelet_del_fail_{}", uuid::Uuid::new_v4()));
+        let file_as_dir = parent.join("not_a_dir");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(&file_as_dir, b"blocker").unwrap();
+
+        let deleted = AtomicBool::new(false);
+        let res = delete_secret_in(&file_as_dir, "openai_api_key", || {
+            deleted.store(true, Ordering::SeqCst);
+        });
+        assert!(res.is_err());
+        assert!(!deleted.load(Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }

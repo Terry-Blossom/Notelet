@@ -207,7 +207,7 @@ describe('Task B-1: live transcript and manual notes incremental persistence', (
     expect(finalSaved.segments.filter((s) => s.id === 'seg-live-1')).toHaveLength(1);
   });
 
-  it('uses apiSaveNoteFast in flushLiveManualNotes instead of full snapshot apiSaveNote', () => {
+  it('routes flushLiveManualNotes through serialized save queue instead of full snapshot apiSaveNote', () => {
     type NodeFs = { readFileSync: (path: string, encoding: 'utf8') => string };
     const nodeProc = (
       globalThis as unknown as {
@@ -216,9 +216,12 @@ describe('Task B-1: live transcript and manual notes incremental persistence', (
     ).process;
     const nodeFs = nodeProc.getBuiltinModule('node:fs');
     const mainAppSrc = nodeFs.readFileSync(`${nodeProc.cwd()}/src/app/MainApp.tsx`, 'utf8');
-    const match = mainAppSrc.match(/const flushLiveManualNotes = useCallback\(\(\) => \{([\s\S]*?)\}, \[\]\);/);
+    const match = mainAppSrc.match(
+      /const flushLiveManualNotes = useCallback\(\(\) => \{([\s\S]*?)\}, \[flushPendingNote, patchNote\]\);/
+    );
     expect(match).not.toBeNull();
-    expect(match![1]).toContain('apiSaveNoteFast(updated)');
+    expect(match![1]).toContain('patchNote(targetId,');
+    expect(match![1]).toContain('flushPendingNote(targetId)');
     expect(match![1]).not.toContain('apiSaveNote(');
   });
 });

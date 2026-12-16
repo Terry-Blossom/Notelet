@@ -18,13 +18,16 @@ pub const RECORDING_STATUS_PROP: &str = "Notelet Recording";
 pub const RECORDING_STALE_SECS: i64 = 180;
 
 fn build_http_client(base_url: &str) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30));
     if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
-        reqwest::Client::builder()
+        builder
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     } else {
-        reqwest::Client::new()
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
     }
 }
 

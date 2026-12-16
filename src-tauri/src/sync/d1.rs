@@ -351,6 +351,29 @@ impl SyncProvider for D1Provider {
 
     fn push_notes<'a>(&'a self, notes: &'a [RemoteNote]) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            let outcome = self.push_notes_partial(notes).await?;
+            if outcome.failed.is_empty() {
+                Ok(())
+            } else {
+                let summary = outcome
+                    .failed
+                    .iter()
+                    .map(|(id, err)| format!("{id}: {err}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(format!(
+                    "{} 件のノート同期に失敗しました: {summary}",
+                    outcome.failed.len()
+                ))
+            }
+        })
+    }
+
+    fn push_notes_partial<'a>(
+        &'a self,
+        notes: &'a [RemoteNote],
+    ) -> BoxFuture<'a, Result<super::PushBatchOutcome, String>> {
+        Box::pin(async move {
             let sql = "INSERT INTO notelet_notes (id, updated_at, deleted, device_id, payload) \
                        VALUES (?1, ?2, ?3, ?4, ?5) \
                        ON CONFLICT(id) DO UPDATE SET \
@@ -359,12 +382,22 @@ impl SyncProvider for D1Provider {
                            device_id = excluded.device_id, \
                            payload = excluded.payload \
                        WHERE excluded.updated_at > notelet_notes.updated_at";
+            let mut outcome = super::PushBatchOutcome::default();
             for note in notes {
                 let updated_at = normalize_utc_timestamp(&note.updated_at);
                 let deleted_int: i64 = if note.deleted { 1 } else { 0 };
-                let payload_str = serde_json::to_string(&note.payload)
-                    .map_err(|e| format!("同期ペイロードのシリアライズに失敗: {e}"))?;
-                self.transport
+                let payload_str = match serde_json::to_string(&note.payload) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        outcome.failed.push((
+                            note.id.clone(),
+                            format!("同期ペイロードのシリアライズに失敗: {e}"),
+                        ));
+                        continue;
+                    }
+                };
+                match self
+                    .transport
                     .query(
                         sql,
                         vec![
@@ -375,9 +408,19 @@ impl SyncProvider for D1Provider {
                             json!(payload_str),
                         ],
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(_) => outcome.pushed_ids.push(note.id.clone()),
+                    Err(e) if e.to_ascii_lowercase().contains("no such table") => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        eprintln!("[notelet] D1 push failed for note {}: {e}", note.id);
+                        outcome.failed.push((note.id.clone(), e));
+                    }
+                }
             }
-            Ok(())
+            Ok(outcome)
         })
     }
 
@@ -976,5 +1019,60 @@ mod tests {
         provider.push_chats(&chats).await.unwrap();
         let pulled_chats = provider.pull_chats().await.unwrap();
         assert_eq!(pulled_chats.len(), 2);
+    }
+
+    struct FailingOneNoteTransport {
+        inner: Arc<mock::SqliteMockD1Transport>,
+        fail_id: String,
+    }
+
+    impl D1Transport for FailingOneNoteTransport {
+        fn query<'a>(
+            &'a self,
+            sql: &'a str,
+            params: Vec<Value>,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            if params.first().and_then(|v| v.as_str()) == Some(self.fail_id.as_str()) {
+                return Box::pin(async move { Err("D1 payload too large".to_string()) });
+            }
+            self.inner.query(sql, params)
+        }
+    }
+
+    #[tokio::test]
+    async fn d1_push_notes_partial_isolates_failed_note_and_pushes_rest() {
+        let inner = Arc::new(mock::SqliteMockD1Transport::new());
+        let transport = Arc::new(FailingOneNoteTransport {
+            inner,
+            fail_id: "bad-note".to_string(),
+        });
+        let provider = D1Provider::with_transport(transport);
+        provider.ensure_schema().await.unwrap();
+
+        let batch = vec![
+            RemoteNote {
+                id: "bad-note".to_string(),
+                updated_at: "2026-12-01T00:00:01Z".to_string(),
+                deleted: false,
+                device_id: "dev".to_string(),
+                payload: json!({ "title": "Bad" }),
+            },
+            RemoteNote {
+                id: "good-note".to_string(),
+                updated_at: "2026-12-01T00:00:02Z".to_string(),
+                deleted: false,
+                device_id: "dev".to_string(),
+                payload: json!({ "title": "Good" }),
+            },
+        ];
+
+        let outcome = provider.push_notes_partial(&batch).await.unwrap();
+        assert_eq!(outcome.pushed_ids, vec!["good-note".to_string()]);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, "bad-note");
+
+        let (pulled, _) = provider.pull_notes_since(None).await.unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].id, "good-note");
     }
 }

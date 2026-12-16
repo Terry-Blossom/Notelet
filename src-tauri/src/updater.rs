@@ -374,6 +374,8 @@ pub async fn check_latest_release() -> Result<UpdateCheckResult, String> {
 
     let client = reqwest::Client::builder()
         .user_agent("Notelet-Updater/0.1")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTPクライアント初期化失敗: {e}"))?;
 
@@ -521,7 +523,7 @@ pub async fn download_and_launch_update(
         .user_agent("Notelet-Updater/0.1")
         .redirect(reqwest::redirect::Policy::limited(5))
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(600))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| format!("HTTPクライアント初期化失敗: {e}"))?;
     let mut req = client.get(parsed_url);

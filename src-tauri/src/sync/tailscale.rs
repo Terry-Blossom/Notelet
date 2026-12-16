@@ -2,6 +2,7 @@ use super::{
     redact_secret, BoxFuture, PresenceInfo, ProviderField, ProviderInfo, RemoteChatRecord,
     RemoteNote, SyncProvider,
 };
+use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -180,10 +181,9 @@ impl SyncProvider for TailscaleServerProvider {
                 .await
                 .map_err(|e| self.sanitize(format!("Notelet-Server 応答解析エラー: {e}")))?;
             let notes: Vec<RemoteNote> = match v.get("notes").cloned() {
-                Some(arr) => serde_json::from_value(arr).unwrap_or_else(|err| {
-                    eprintln!("[notelet] tailscale failed to deserialize notes list: {err}");
-                    Vec::new()
-                }),
+                Some(arr) => serde_json::from_value(arr).map_err(|err| {
+                    self.sanitize(format!("Notelet-Server ノート一覧解析エラー: {err}"))
+                })?,
                 None => Vec::new(),
             };
             let new_cursor = v
@@ -206,13 +206,26 @@ impl SyncProvider for TailscaleServerProvider {
                 .send()
                 .await
                 .map_err(|e| self.sanitize(format!("Notelet-Server ノート取得エラー: {e}")))?;
-            if !resp.status().is_success() {
+            if resp.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
-            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            Ok(v.get("note")
-                .cloned()
-                .and_then(|n| serde_json::from_value(n).ok()))
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(self.sanitize(format!(
+                    "Notelet-Server ノート取得エラー ({status}): {body}"
+                )));
+            }
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server ノート応答解析エラー: {e}")))?;
+            match v.get("note") {
+                None | Some(Value::Null) => Ok(None),
+                Some(n) => serde_json::from_value(n.clone())
+                    .map(Some)
+                    .map_err(|e| self.sanitize(format!("Notelet-Server ノート解析エラー: {e}"))),
+            }
         })
     }
 
@@ -246,13 +259,21 @@ impl SyncProvider for TailscaleServerProvider {
                 .await
                 .map_err(|e| self.sanitize(format!("Notelet-Server チャット取得エラー: {e}")))?;
             if !resp.status().is_success() {
-                return Ok(Vec::new());
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(self.sanitize(format!(
+                    "Notelet-Server チャット取得エラー ({status}): {body}"
+                )));
             }
-            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            Ok(v.get("chats")
-                .cloned()
-                .and_then(|c| serde_json::from_value(c).ok())
-                .unwrap_or_default())
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| self.sanitize(format!("Notelet-Server チャット応答解析エラー: {e}")))?;
+            match v.get("chats") {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(c) => serde_json::from_value(c.clone())
+                    .map_err(|e| self.sanitize(format!("Notelet-Server チャット解析エラー: {e}"))),
+            }
         })
     }
 
@@ -297,13 +318,21 @@ impl SyncProvider for TailscaleServerProvider {
                 .await
                 .map_err(|e| self.sanitize(format!("プレゼンス取得エラー: {e}")))?;
             if !resp.status().is_success() {
-                return Ok(Vec::new());
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(self.sanitize(format!(
+                    "プレゼンス取得エラー ({status}): {body}"
+                )));
             }
-            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            Ok(v.get("presences")
-                .cloned()
-                .and_then(|p| serde_json::from_value(p).ok())
-                .unwrap_or_default())
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| self.sanitize(format!("プレゼンス応答解析エラー: {e}")))?;
+            match v.get("presences") {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(p) => serde_json::from_value(p.clone())
+                    .map_err(|e| self.sanitize(format!("プレゼンス解析エラー: {e}"))),
+            }
         })
     }
 }

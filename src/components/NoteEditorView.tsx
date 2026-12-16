@@ -64,7 +64,7 @@ import { NoteChatPopup } from './note-editor/NoteChatPopup';
 import { NoteMemoPanel } from './note-editor/NoteMemoPanel';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { formatSourceFallbackMessage } from '../lib/audioSourceFallback';
-import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
+import { CloudContentStatus, NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
 import { NoteTitleInput, NoteTitleEditState } from './note-editor/NoteTitleInput';
 import { SyncBadge } from './SyncBadge';
@@ -116,7 +116,10 @@ interface NoteEditorViewProps {
   onStopRecording?: () => Promise<void> | void;
   onRetranscribeNote?: (noteId: string) => Promise<void> | void;
   onUpdateNote: (note: Note) => void;
-  onFlushNote?: () => void;
+  onPatchNote?: (noteId: string, patch: Partial<Note>) => void;
+  onFlushNote?: (noteId?: string) => void;
+  onTitleDirtyChange?: (noteId: string, dirty: boolean) => void;
+  registerTitleFlush?: (noteId: string, flush: (() => void) | null) => void;
   onSelectNote?: (noteId: string) => void;
   onCreateNoteInFolder?: (folderId: string) => void;
   onSaveFolder?: (folder: Folder) => Promise<void>;
@@ -169,7 +172,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   onStopRecording,
   onRetranscribeNote,
   onUpdateNote,
+  onPatchNote,
   onFlushNote,
+  onTitleDirtyChange,
+  registerTitleFlush,
   onSelectNote,
   onCreateNoteInFolder,
   onSaveFolder,
@@ -255,8 +261,46 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const latestNoteRef = useRef(note);
   latestNoteRef.current = note;
+  const allNotesRef = useRef(notesList);
+  allNotesRef.current = notesList;
+  const onCloudNoteLoadedRef = useRef(onCloudNoteLoaded);
+  onCloudNoteLoadedRef.current = onCloudNoteLoaded;
+
+  const patchNote = useCallback(
+    (noteId: string, patch: Partial<Note>) => {
+      if (onPatchNote) {
+        onPatchNote(noteId, patch);
+        return;
+      }
+      const base =
+        latestNoteRef.current.id === noteId
+          ? latestNoteRef.current
+          : allNotesRef.current.find((n) => n.id === noteId);
+      if (!base) return;
+      onUpdateNote({
+        ...base,
+        ...patch,
+        id: base.id,
+        updated_at: patch.updated_at ?? new Date().toISOString(),
+      });
+    },
+    [onPatchNote, onUpdateNote]
+  );
+  const patchNoteRef = useRef(patchNote);
+  patchNoteRef.current = patchNote;
+
+  const handleTitleUpdate = useCallback(
+    (updated: Note) => {
+      patchNote(updated.id, {
+        title: updated.title,
+        updated_at: updated.updated_at,
+      });
+    },
+    [patchNote]
+  );
 
   const titleEditStateRef = useRef<NoteTitleEditState>({
+    noteId: note.id,
     dirty: false,
     focused: false,
     draft: note.title,
@@ -359,46 +403,80 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [mobileToolsOpen, anyPopoverOpen]);
   const [streamingChatText, setStreamingChatText] = useState<string>('');
   const [viewerNote, setViewerNote] = useState<Note | null>(null);
+  const viewerNoteRef = useRef<Note | null>(null);
+  viewerNoteRef.current = viewerNote;
+  const cloudLoadReqSeqRef = useRef(0);
   const [viewerLoading, setViewerLoading] = useState<boolean>(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const dateInputRef = useRef<HTMLInputElement>(null);
   const inNoteSearchInputRef = useRef<HTMLInputElement>(null);
 
-  const loadCloudNoteContent = async () => {
-    if (!isTauriRuntime() || note.storage_mode !== 'cloud_only') {
+  const loadCloudNoteContent = useCallback(async (targetNoteId: string) => {
+    const current = latestNoteRef.current;
+    if (!isTauriRuntime() || current.id !== targetNoteId || current.storage_mode !== 'cloud_only') {
       return;
     }
+    const reqSeq = ++cloudLoadReqSeqRef.current;
     setViewerLoading(true);
     setViewerError(null);
     try {
-      const fetched = await apiFetchCloudNoteContent(note.id);
-      setViewerNote(fetched);
-      const titleState = titleEditStateRef.current;
-      if (
-        fetched.title &&
-        fetched.title !== titleState.draft &&
-        !titleState.dirty &&
-        !titleState.focused
-      ) {
-        onUpdateNote({ ...note, title: fetched.title });
+      const fetched = await apiFetchCloudNoteContent(targetNoteId);
+      if (cloudLoadReqSeqRef.current !== reqSeq || latestNoteRef.current.id !== targetNoteId) {
+        return;
       }
-      if (onCloudNoteLoaded) {
-        await onCloudNoteLoaded(fetched);
+      const latestLocal = latestNoteRef.current;
+      const localUpdatedMs = Date.parse(latestLocal.updated_at || '');
+      const fetchedUpdatedMs = Date.parse(fetched.updated_at || '');
+      const localIsNewer =
+        Number.isFinite(localUpdatedMs) &&
+        Number.isFinite(fetchedUpdatedMs) &&
+        localUpdatedMs > fetchedUpdatedMs;
+      const titleState = titleEditStateRef.current;
+      const titleDirtyOrFocused =
+        (titleState.noteId === undefined || titleState.noteId === targetNoteId) &&
+        (titleState.dirty || titleState.focused);
+      const localIsPending = latestLocal.sync?.status === 'pending';
+      const protectLocalTitle = localIsPending || localIsNewer || titleDirtyOrFocused;
+      const canApplyFetchedTitle =
+        Boolean(fetched.title) &&
+        !protectLocalTitle &&
+        fetched.title !== titleState.draft &&
+        fetched.title !== latestLocal.title;
+
+      const nextViewer = protectLocalTitle ? { ...fetched, title: latestLocal.title } : fetched;
+      viewerNoteRef.current = nextViewer;
+      setViewerNote(nextViewer);
+      if (canApplyFetchedTitle) {
+        patchNoteRef.current(targetNoteId, { title: fetched.title });
+      }
+      const loadedCb = onCloudNoteLoadedRef.current;
+      if (loadedCb && cloudLoadReqSeqRef.current === reqSeq && latestNoteRef.current.id === targetNoteId) {
+        await loadedCb(fetched);
       }
     } catch (err) {
+      if (cloudLoadReqSeqRef.current !== reqSeq || latestNoteRef.current.id !== targetNoteId) {
+        return;
+      }
       setViewerError(sanitizeUserErrorText(err));
     } finally {
-      setViewerLoading(false);
+      if (cloudLoadReqSeqRef.current === reqSeq && latestNoteRef.current.id === targetNoteId) {
+        setViewerLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
+    viewerNoteRef.current = null;
     setViewerNote(null);
     setViewerError(null);
+    setViewerLoading(false);
     if (note.storage_mode === 'cloud_only' && isTauriRuntime()) {
-      void loadCloudNoteContent();
+      void loadCloudNoteContent(note.id);
     }
-  }, [note.id, note.storage_mode]);
+    return () => {
+      cloudLoadReqSeqRef.current += 1;
+    };
+  }, [note.id, note.storage_mode, loadCloudNoteContent]);
 
   useEffect(() => {
     if (initialSearchQuery && initialSearchQuery.trim()) {
@@ -437,6 +515,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const [chatSessions, setChatSessions] = useState<PopupChatSession[]>(() =>
     popupChatSessions && popupChatSessions.length > 0 ? popupChatSessions : loadChatSessions()
   );
+  const chatSessionsRef = useRef(chatSessions);
+  chatSessionsRef.current = chatSessions;
   const migratedPopupRef = useRef(false);
   useEffect(() => {
     if (popupChatSessions && popupChatSessions.length > 0) {
@@ -597,11 +677,40 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const saveMemoHtml = (html: string) => {
     const clean = sanitizeMemoHtml(html);
-    if (clean === note.manual_notes) return;
-    onUpdateNote({
-      ...note,
+    const current = latestNoteRef.current;
+    const hydrated =
+      current.storage_mode === 'cloud_only' &&
+      viewerNoteRef.current &&
+      viewerNoteRef.current.id === current.id
+        ? viewerNoteRef.current
+        : null;
+    if (current.storage_mode === 'cloud_only' && !hydrated) {
+      notify(t('クラウドから本文を読み込み中のため、メモの保存を保留しました'));
+      return;
+    }
+    const baseManual = hydrated ? hydrated.manual_notes : current.manual_notes;
+    if (clean === baseManual && clean === current.manual_notes) return;
+    const nowIso = new Date().toISOString();
+    if (current.storage_mode === 'cloud_only' && hydrated) {
+      const nextViewer: Note = { ...hydrated, manual_notes: clean, updated_at: nowIso };
+      viewerNoteRef.current = nextViewer;
+      setViewerNote(nextViewer);
+      const preservedCloudPatch: Partial<Note> = {
+        segments: hydrated.segments,
+        summary: hydrated.summary,
+        decisions: hydrated.decisions,
+        action_items: hydrated.action_items,
+        follow_up_draft: hydrated.follow_up_draft,
+        summary_history: hydrated.summary_history,
+        manual_notes: clean,
+        updated_at: nowIso,
+      };
+      patchNote(current.id, preservedCloudPatch);
+      return;
+    }
+    patchNote(current.id, {
       manual_notes: clean,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     });
   };
 
@@ -662,6 +771,48 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }, 2600);
   }, []);
 
+  const handleRestoreSummary = useCallback(
+    (summaryText: string) => {
+      const current = latestNoteRef.current;
+      const hydrated =
+        current.storage_mode === 'cloud_only' &&
+        viewerNoteRef.current &&
+        viewerNoteRef.current.id === current.id
+          ? viewerNoteRef.current
+          : null;
+      if (current.storage_mode === 'cloud_only' && !hydrated) {
+        notify(t('クラウドから本文を読み込み中のため、要約の復元を保留しました'));
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      if (current.storage_mode === 'cloud_only' && hydrated) {
+        const nextViewer: Note = { ...hydrated, summary: summaryText, updated_at: nowIso };
+        viewerNoteRef.current = nextViewer;
+        setViewerNote(nextViewer);
+        patchNote(current.id, {
+          segments: hydrated.segments,
+          summary: summaryText,
+          decisions: hydrated.decisions,
+          action_items: hydrated.action_items,
+          follow_up_draft: hydrated.follow_up_draft,
+          summary_history: hydrated.summary_history,
+          manual_notes: hydrated.manual_notes,
+          updated_at: nowIso,
+        });
+        setHistoryOpen(false);
+        notify(t('過去の要約を復元しました'));
+        return;
+      }
+      patchNote(current.id, {
+        summary: summaryText,
+        updated_at: nowIso,
+      });
+      setHistoryOpen(false);
+      notify(t('過去の要約を復元しました'));
+    },
+    [notify, patchNote]
+  );
+
   // Determine effective recording state (external Tauri or local fallback)
   const isExternalRecording =
     recordingStatus?.state === 'recording' || recordingStatus?.state === 'paused';
@@ -682,10 +833,19 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     prevExtRecRef.current = isExternalRecording;
   }, [isExternalRecording]);
 
-  const effectiveNote =
+  const hydratedCloudNote =
     note.storage_mode === 'cloud_only' && viewerNote && viewerNote.id === note.id
       ? viewerNote
-      : note;
+      : null;
+  const effectiveNote = hydratedCloudNote ?? note;
+  const isCloudOnlyUnhydrated = note.storage_mode === 'cloud_only' && !hydratedCloudNote;
+  const cloudContentStatus: CloudContentStatus = !isCloudOnlyUnhydrated
+    ? 'ready'
+    : viewerLoading
+      ? 'loading'
+      : viewerError
+        ? 'error'
+        : 'unavailable';
 
   const displayedSegments = useMemo(() => {
     if (isRecording) {
@@ -915,9 +1075,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     setLocalProcessing(true);
 
     setTimeout(() => {
+      const current = latestNoteRef.current;
       const baseOffsetMs =
-        note.segments.length > 0
-          ? note.segments[note.segments.length - 1].end_ms + 1000
+        current.segments.length > 0
+          ? current.segments[current.segments.length - 1].end_ms + 1000
           : 0;
       const appended: TranscriptSegment[] =
         localFallbackSegments.length > 0
@@ -932,10 +1093,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               },
             ];
 
-      onUpdateNote({
-        ...note,
-        duration_sec: note.duration_sec + elapsedSec,
-        segments: [...note.segments, ...appended],
+      patchNote(current.id, {
+        duration_sec: current.duration_sec + elapsedSec,
+        segments: [...current.segments, ...appended],
         updated_at: new Date().toISOString(),
       });
       setLocalFallbackSegments([]);
@@ -977,9 +1137,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const appendToSession = (scopeKey: string, userText: string, assistantText?: string) => {
     const now = new Date().toISOString();
     const existingId = lastSessionByScope[scopeKey];
-    const existing = chatSessions.find((s) => s.id === existingId);
+    const existing = chatSessionsRef.current.find((s) => s.id === existingId);
     if (existing) {
-      const next = chatSessions.map((s) => {
+      const next = chatSessionsRef.current.map((s) => {
         if (s.id !== existing.id) return s;
         const nextMsgs = [...s.messages];
         if (userText) {
@@ -990,6 +1150,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         }
         return { ...s, updatedAt: now, messages: nextMsgs };
       });
+      chatSessionsRef.current = next;
       setChatSessions(next);
       persistPopupSessions(next);
       return existing.id;
@@ -1002,7 +1163,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         updatedAt: now,
         messages: userText ? [{ role: 'user', text: userText, createdAt: now }] : [],
       };
-      const next = [newSession, ...chatSessions];
+      const next = [newSession, ...chatSessionsRef.current];
+      chatSessionsRef.current = next;
       setChatSessions(next);
       persistPopupSessions(next);
       setLastSessionByScope((prev) => ({ ...prev, [scopeKey]: newId }));
@@ -1061,31 +1223,31 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         thinking: res.thinking,
         createdAt: now,
       };
-      setChatSessions((prev) => {
-        const hasTarget = prev.some((s) => s.id === sid);
-        const next: PopupChatSession[] = hasTarget
-          ? prev.map((s) =>
-              s.id === sid
-                ? {
-                    ...s,
-                    updatedAt: now,
-                    messages: [...s.messages, assistantMsg],
-                  }
-                : s
-            )
-          : [
-              {
-                id: sid,
-                scopeKey,
-                title: q.slice(0, 28) || t('新しいチャット'),
-                updatedAt: now,
-                messages: [{ role: 'user', text: q, createdAt: now }, assistantMsg],
-              },
-              ...prev,
-            ];
-        persistPopupSessions(next);
-        return next;
-      });
+      const prevSessions = chatSessionsRef.current;
+      const hasTarget = prevSessions.some((s) => s.id === sid);
+      const next: PopupChatSession[] = hasTarget
+        ? prevSessions.map((s) =>
+            s.id === sid
+              ? {
+                  ...s,
+                  updatedAt: now,
+                  messages: [...s.messages, assistantMsg],
+                }
+              : s
+          )
+        : [
+            {
+              id: sid,
+              scopeKey,
+              title: q.slice(0, 28) || t('新しいチャット'),
+              updatedAt: now,
+              messages: [{ role: 'user', text: q, createdAt: now }, assistantMsg],
+            },
+            ...prevSessions,
+          ];
+      chatSessionsRef.current = next;
+      setChatSessions(next);
+      persistPopupSessions(next);
     } catch (err) {
       if (chatReqSeqRef.current !== reqSeq) return;
       const detail = sanitizeUserErrorText(err);
@@ -1256,10 +1418,10 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const handleApplySuggestedCategory = async () => {
     if (!suggestedCategory) return;
-    setDismissedSuggestByNote((prev) => ({ ...prev, [note.id]: true }));
+    const targetNoteId = latestNoteRef.current.id;
+    setDismissedSuggestByNote((prev) => ({ ...prev, [targetNoteId]: true }));
     if (suggestedCategory.id) {
-      onUpdateNote({
-        ...note,
+      patchNote(targetNoteId, {
         folder_id: suggestedCategory.id,
         updated_at: new Date().toISOString(),
       });
@@ -1272,8 +1434,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         permission: 'owner',
       };
       await onSaveFolder(created);
-      onUpdateNote({
-        ...note,
+      patchNote(targetNoteId, {
         folder_id: created.id,
         updated_at: new Date().toISOString(),
       });
@@ -1606,31 +1767,31 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   thinking: res.thinking,
                   createdAt: now,
                 };
-                setChatSessions((prev) => {
-                  const hasTarget = prev.some((s) => s.id === sid);
-                  const next: PopupChatSession[] = hasTarget
-                    ? prev.map((s) =>
-                        s.id === sid
-                          ? {
-                              ...s,
-                              updatedAt: now,
-                              messages: [...s.messages, assistantMsg],
-                            }
-                          : s
-                      )
-                    : [
-                        {
-                          id: sid,
-                          scopeKey,
-                          title: prompt.slice(0, 28) || t('新しいチャット'),
-                          updatedAt: now,
-                          messages: [{ role: 'user', text: prompt, createdAt: now }, assistantMsg],
-                        },
-                        ...prev,
-                      ];
-                  persistPopupSessions(next);
-                  return next;
-                });
+                const prevSessions = chatSessionsRef.current;
+                const hasTarget = prevSessions.some((s) => s.id === sid);
+                const next: PopupChatSession[] = hasTarget
+                  ? prevSessions.map((s) =>
+                      s.id === sid
+                        ? {
+                            ...s,
+                            updatedAt: now,
+                            messages: [...s.messages, assistantMsg],
+                          }
+                        : s
+                    )
+                  : [
+                      {
+                        id: sid,
+                        scopeKey,
+                        title: prompt.slice(0, 28) || t('新しいチャット'),
+                        updatedAt: now,
+                        messages: [{ role: 'user', text: prompt, createdAt: now }, assistantMsg],
+                      },
+                      ...prevSessions,
+                    ];
+                chatSessionsRef.current = next;
+                setChatSessions(next);
+                persistPopupSessions(next);
               } catch (err) {
                 if (chatReqSeqRef.current !== reqSeq) return;
                 const detail = sanitizeUserErrorText(err);
@@ -2144,11 +2305,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         {/* Header */}
         <header className="note-header">
           <NoteTitleInput
+            key={note.id}
             note={note}
             openNoteSeq={openNoteSeq}
             editStateRef={titleEditStateRef}
-            onUpdateNote={onUpdateNote}
+            onUpdateNote={handleTitleUpdate}
             onFlushNote={onFlushNote}
+            onDirtyChange={onTitleDirtyChange}
+            registerFlush={registerTitleFlush}
           />
 
           {/* Metadata Pills */}
@@ -2178,9 +2342,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 value={note.created_at ? note.created_at.slice(0, 10) : ''}
                 onChange={(e) => {
                   if (!e.target.value) return;
-                  const timePart = note.created_at.slice(10) || 'T00:00:00.000Z';
-                  onUpdateNote({
-                    ...note,
+                  const current = latestNoteRef.current;
+                  const timePart = current.created_at.slice(10) || 'T00:00:00.000Z';
+                  patchNote(current.id, {
                     created_at: `${e.target.value}${timePart}`,
                     updated_at: new Date().toISOString(),
                   });
@@ -2222,8 +2386,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                       type="button"
                       className={`note-sidebar-item ${f.id === note.folder_id ? 'selected' : ''}`}
                       onClick={() => {
-                        onUpdateNote({
-                          ...note,
+                        patchNote(latestNoteRef.current.id, {
                           folder_id: f.id,
                           updated_at: new Date().toISOString(),
                         });
@@ -2254,6 +2417,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                         onKeyDown={async (e) => {
                           if (e.key === 'Enter' && dropdownNewSpaceName.trim()) {
                             e.preventDefault();
+                            const targetNoteId = latestNoteRef.current.id;
                             const created: Folder = {
                               id: crypto.randomUUID(),
                               name: dropdownNewSpaceName.trim(),
@@ -2261,8 +2425,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                               permission: 'owner',
                             };
                             await onSaveFolder(created);
-                            onUpdateNote({
-                              ...note,
+                            patchNote(targetNoteId, {
                               folder_id: created.id,
                               updated_at: new Date().toISOString(),
                             });
@@ -2279,6 +2442,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                         disabled={!dropdownNewSpaceName.trim()}
                         onClick={async () => {
                           if (!dropdownNewSpaceName.trim()) return;
+                          const targetNoteId = latestNoteRef.current.id;
                           const created: Folder = {
                             id: crypto.randomUUID(),
                             name: dropdownNewSpaceName.trim(),
@@ -2286,8 +2450,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                             permission: 'owner',
                           };
                           await onSaveFolder(created);
-                          onUpdateNote({
-                            ...note,
+                          patchNote(targetNoteId, {
                             folder_id: created.id,
                             updated_at: new Date().toISOString(),
                           });
@@ -2957,6 +3120,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               <NoteSummaryPanel
                 note={note}
                 effectiveNote={effectiveNote}
+                cloudContentStatus={cloudContentStatus}
+                cloudContentError={viewerError}
                 summaryPresets={summaryPresets}
                 selectedTemplateId={selectedTemplateId}
                 setSelectedTemplateId={setSelectedTemplateId}
@@ -2969,6 +3134,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 onRunSummarize={handleRunSummarize}
                 llmConfigured={llmConfigured}
                 onUpdateNote={onUpdateNote}
+                onRestoreSummary={handleRestoreSummary}
                 onNotify={notify}
                 aiError={aiError}
                 onGoSettings={onGoSettings}
