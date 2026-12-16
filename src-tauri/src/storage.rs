@@ -817,10 +817,13 @@ fn snapshot_writer() -> &'static SnapshotWriter {
 }
 
 fn note_persistence_version(note: &Note) -> String {
-    // updated_at を変えずに更新される同期状態・storage_mode 等も差分判定に含める。
+    // updated_at を変えずに更新される同期状態・storage_mode・音声保持状態等も差分判定に含める。
     serde_json::json!([
         note.updated_at,
         note.storage_mode,
+        note.audio_path,
+        note.audio_encrypted,
+        note.transcribe_pending,
         note.sync.status,
         note.sync.last_synced_at,
         note.sync.error,
@@ -1119,6 +1122,110 @@ pub fn extract_note_id_from_temp_filename(fname: &str) -> Option<String> {
     Some(note_part.to_string())
 }
 
+const TEMP_RECOVERY_MIN_AGE: Duration = Duration::from_secs(10);
+
+fn remove_temp_file_logged(path: &Path, reason: &str) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "[storage] 一時録音ファイルの削除に失敗 ({reason}, {}): {e}",
+                path.display()
+            );
+        }
+    }
+}
+
+pub fn deterministic_recovered_note_id(fname: &str) -> String {
+    let lower = fname.to_ascii_lowercase();
+    let stem = if lower.starts_with("rec_") && lower.ends_with(".wav") && fname.len() > 8 {
+        &fname[4..fname.len() - 4]
+    } else {
+        fname
+    };
+    if Uuid::parse_str(stem).is_ok() {
+        return format!("recovered-{}", stem.to_ascii_lowercase());
+    }
+    if let Some((_, uuid_part)) = stem.rsplit_once('_') {
+        if Uuid::parse_str(uuid_part).is_ok() {
+            return format!("recovered-{}", uuid_part.to_ascii_lowercase());
+        }
+    }
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "recovered-unknown".to_string()
+    } else {
+        format!("recovered-{trimmed}")
+    }
+}
+
+fn inspect_wav_for_recovery(path: &Path) -> Option<u64> {
+    let mut reader = hound::WavReader::open(path).ok()?;
+    let spec = reader.spec();
+    let sample_rate = spec.sample_rate.max(1) as u64;
+    let frames = reader.duration() as u64;
+    if frames < sample_rate {
+        return None;
+    }
+    let has_signal = match spec.sample_format {
+        hound::SampleFormat::Float => {
+            let threshold = 16.0_f32 / 32768.0_f32;
+            reader.samples::<f32>().any(|r| {
+                r.map(|s| s.is_finite() && s.abs() > threshold)
+                    .unwrap_or(false)
+            })
+        }
+        hound::SampleFormat::Int => {
+            let threshold: u32 = match spec.bits_per_sample {
+                0..=8 => 0,
+                9..=16 => 16,
+                17..=24 => 4096,
+                _ => 1_048_576,
+            };
+            reader
+                .samples::<i32>()
+                .any(|r| r.map(|s| s.unsigned_abs() > threshold).unwrap_or(false))
+        }
+    };
+    if !has_signal {
+        return None;
+    }
+    Some(frames.div_ceil(sample_rate))
+}
+
+pub fn cleanup_temp_recordings_for_note_in(temp_dir: &Path, note_id: &str) {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("rec_")
+            || !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if extract_note_id_from_temp_filename(fname).as_deref() == Some(note_id) {
+            remove_temp_file_logged(&path, "ノート削除");
+        }
+    }
+}
+
 pub fn recover_startup_temp_recordings_in(
     temp_dir: &Path,
     dest_audio_dir: &Path,
@@ -1148,26 +1255,54 @@ pub fn recover_startup_temp_recordings_in(
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if meta.len() <= 44 {
-            let _ = fs::remove_file(&path);
+        let Ok(mtime) = meta.modified() else {
             continue;
-        }
-        if repair_unfinalized_wav(&path).is_err() {
-            continue;
-        }
-        let has_samples = hound::WavReader::open(&path)
-            .map(|r| r.len() > 0)
-            .unwrap_or(false);
-        if !has_samples {
-            let _ = fs::remove_file(&path);
+        };
+        if std::time::SystemTime::now()
+            .duration_since(mtime)
+            .map(|age| age < TEMP_RECOVERY_MIN_AGE)
+            .unwrap_or(true)
+        {
             continue;
         }
 
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let matched_note_id = extract_note_id_from_temp_filename(fname);
+        if let Some(ref nid) = matched_note_id {
+            if snapshot.deleted_notes.iter().any(|d| d.note_id == *nid) {
+                remove_temp_file_logged(&path, "削除済みノート");
+                continue;
+            }
+        }
+
         let existing_idx = matched_note_id
             .as_ref()
             .and_then(|nid| snapshot.notes.iter().position(|n| n.id == *nid));
+        if existing_idx.is_none() {
+            let det_id = deterministic_recovered_note_id(fname);
+            if snapshot.notes.iter().any(|n| n.id == det_id)
+                || snapshot.deleted_notes.iter().any(|d| d.note_id == det_id)
+            {
+                remove_temp_file_logged(&path, "既に復旧済みまたは削除済み");
+                continue;
+            }
+        }
+
+        if meta.len() <= 44 {
+            remove_temp_file_logged(&path, "ヘッダのみ");
+            continue;
+        }
+        if let Err(e) = repair_unfinalized_wav(&path) {
+            eprintln!(
+                "[storage] 一時録音 WAV の修復に失敗 ({}): {e}",
+                path.display()
+            );
+            continue;
+        }
+        let Some(duration_sec) = inspect_wav_for_recovery(&path) else {
+            remove_temp_file_logged(&path, "1秒未満または無音/破損");
+            continue;
+        };
 
         if let Some(idx) = existing_idx {
             let note_id = snapshot.notes[idx].id.clone();
@@ -1177,63 +1312,78 @@ pub fn recover_startup_temp_recordings_in(
                 .map(|p| Path::new(p).exists())
                 .unwrap_or(false);
             if already_has_audio {
-                let _ = fs::remove_file(&path);
+                remove_temp_file_logged(&path, "既存ノートに音声あり");
                 continue;
             }
-            if let Ok((retained_path, enc)) =
-                retain_audio_file_to_dir(&path, dest_audio_dir, &note_id, encrypt)
-            {
-                let note = &mut snapshot.notes[idx];
-                note.audio_path = Some(retained_path);
-                note.audio_encrypted = enc;
-                note.transcribe_pending = true;
-                note.updated_at = Utc::now().to_rfc3339();
-                let _ = fs::remove_file(&path);
-                recovered += 1;
+            match retain_audio_file_to_dir(&path, dest_audio_dir, &note_id, encrypt) {
+                Ok((retained_path, enc)) => {
+                    let note = &mut snapshot.notes[idx];
+                    note.audio_path = Some(retained_path);
+                    note.audio_encrypted = enc;
+                    note.transcribe_pending = true;
+                    if note.duration_sec == 0 {
+                        note.duration_sec = duration_sec;
+                    }
+                    note.updated_at = Utc::now().to_rfc3339();
+                    remove_temp_file_logged(&path, "既存ノートへ復旧完了");
+                    recovered += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[storage] 既存ノートへの音声復旧保存に失敗 (note_id={note_id}, {}): {e}",
+                        path.display()
+                    );
+                }
             }
         } else {
-            let new_id = Uuid::new_v4().to_string();
-            if let Ok((retained_path, enc)) =
-                retain_audio_file_to_dir(&path, dest_audio_dir, &new_id, encrypt)
-            {
-                let now = Utc::now().to_rfc3339();
-                let folder_id = snapshot
-                    .folders
-                    .first()
-                    .map(|f| f.id.clone())
-                    .unwrap_or_else(|| "personal".to_string());
-                let new_note = Note {
-                    id: new_id,
-                    title: "復旧された録音ノート".to_string(),
-                    created_at: now.clone(),
-                    updated_at: now,
-                    duration_sec: 0,
-                    folder_id,
-                    tags: Vec::new(),
-                    participants: Vec::new(),
-                    manual_notes: String::new(),
-                    segments: Vec::new(),
-                    summary: String::new(),
-                    decisions: Vec::new(),
-                    action_items: Vec::new(),
-                    follow_up_draft: String::new(),
-                    asr_model_id: String::new(),
-                    asr_provider_label: String::new(),
-                    language: snapshot.settings.language.clone(),
-                    diarization_supported: false,
-                    sync: Default::default(),
-                    audio_path: Some(retained_path),
-                    audio_encrypted: enc,
-                    storage_mode: "local".to_string(),
-                    pinned: false,
-                    summary_history: Vec::new(),
-                    transcribe_pending: true,
-                    remote_recording: None,
-                    imported_notion_page_id: None,
-                };
-                upsert_note(snapshot, new_note);
-                let _ = fs::remove_file(&path);
-                recovered += 1;
+            let new_id = deterministic_recovered_note_id(fname);
+            match retain_audio_file_to_dir(&path, dest_audio_dir, &new_id, encrypt) {
+                Ok((retained_path, enc)) => {
+                    let now = Utc::now().to_rfc3339();
+                    let folder_id = snapshot
+                        .folders
+                        .first()
+                        .map(|f| f.id.clone())
+                        .unwrap_or_else(|| "personal".to_string());
+                    let new_note = Note {
+                        id: new_id,
+                        title: "復旧された録音ノート".to_string(),
+                        created_at: now.clone(),
+                        updated_at: now,
+                        duration_sec,
+                        folder_id,
+                        tags: Vec::new(),
+                        participants: Vec::new(),
+                        manual_notes: String::new(),
+                        segments: Vec::new(),
+                        summary: String::new(),
+                        decisions: Vec::new(),
+                        action_items: Vec::new(),
+                        follow_up_draft: String::new(),
+                        asr_model_id: String::new(),
+                        asr_provider_label: String::new(),
+                        language: snapshot.settings.language.clone(),
+                        diarization_supported: false,
+                        sync: Default::default(),
+                        audio_path: Some(retained_path),
+                        audio_encrypted: enc,
+                        storage_mode: "local".to_string(),
+                        pinned: false,
+                        summary_history: Vec::new(),
+                        transcribe_pending: true,
+                        remote_recording: None,
+                        imported_notion_page_id: None,
+                    };
+                    upsert_note(snapshot, new_note);
+                    remove_temp_file_logged(&path, "孤立ノートとして復旧完了");
+                    recovered += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[storage] 孤立録音ノートの音声復旧保存に失敗 (note_id={new_id}, {}): {e}",
+                        path.display()
+                    );
+                }
             }
         }
     }
@@ -1486,6 +1636,7 @@ pub fn delete_note(snapshot: &mut AppDataSnapshot, note_id: &str) -> bool {
         }
         notion_page_id = n.imported_notion_page_id.clone();
     }
+    cleanup_temp_recordings_for_note_in(&app_data_dir().join("temp_recordings"), note_id);
     snapshot.notes.retain(|n| n.id != note_id);
     if snapshot.notes.len() < before {
         let now = chrono::Utc::now().to_rfc3339();
@@ -2024,6 +2175,24 @@ mod migration_tests {
     }
 
     #[test]
+    fn audio_and_pending_changes_update_note_persistence_version() {
+        let base = sample_note("n-ver", "V", "2026-01-01T00:00:00Z");
+        let v0 = note_persistence_version(&base);
+
+        let mut with_path = base.clone();
+        with_path.audio_path = Some("/tmp/n-ver.wav".to_string());
+        assert_ne!(note_persistence_version(&with_path), v0);
+
+        let mut with_enc = base.clone();
+        with_enc.audio_encrypted = true;
+        assert_ne!(note_persistence_version(&with_enc), v0);
+
+        let mut with_pending = base;
+        with_pending.transcribe_pending = true;
+        assert_ne!(note_persistence_version(&with_pending), v0);
+    }
+
+    #[test]
     fn rewrites_legacy_paths_in_snapshot() {
         let root = std::env::temp_dir().join(format!("notelet-migration-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
@@ -2195,66 +2364,35 @@ mod migration_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn recover_startup_temp_recordings_attaches_matching_note_and_creates_orphan_note() {
-        let root = std::env::temp_dir().join(format!("notelet-recover-{}", Uuid::new_v4()));
-        let temp_dir = root.join("temp_recordings");
-        let audio_dest = root.join("audio");
-        fs::create_dir_all(&temp_dir).unwrap();
-        fs::create_dir_all(&audio_dest).unwrap();
-
-        let make_unfinalized_wav = |path: &Path| {
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: 16_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut writer = hound::WavWriter::create(path, spec).unwrap();
-            for s in 0..800i16 {
-                writer.write_sample(s).unwrap();
-            }
-            writer.flush().unwrap();
-            std::mem::forget(writer);
+    fn write_test_wav(path: &Path, sample_rate: u32, frames: usize, amplitude: i16, finalize: bool) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
         };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..frames {
+            let sample = if i % 2 == 0 { amplitude } else { -amplitude };
+            writer.write_sample(sample).unwrap();
+        }
+        writer.flush().unwrap();
+        if finalize {
+            writer.finalize().unwrap();
+        } else {
+            std::mem::forget(writer);
+        }
+    }
 
-        let matching_uuid = Uuid::new_v4();
-        let matching_wav = temp_dir.join(format!("rec_note-existing_{matching_uuid}.wav"));
-        make_unfinalized_wav(&matching_wav);
+    fn backdate_file(path: &Path, age_secs: u64) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
+    }
 
-        let orphan_wav = temp_dir.join(format!("rec_note-missing_{}.wav", Uuid::new_v4()));
-        make_unfinalized_wav(&orphan_wav);
-
-        let mut snap = AppDataSnapshot {
-            notes: vec![Note {
-                id: "note-existing".to_string(),
-                title: "既存ノート".to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-01T00:00:00Z".to_string(),
-                duration_sec: 0,
-                folder_id: "personal".to_string(),
-                tags: Vec::new(),
-                participants: Vec::new(),
-                manual_notes: String::new(),
-                segments: Vec::new(),
-                summary: String::new(),
-                decisions: Vec::new(),
-                action_items: Vec::new(),
-                follow_up_draft: String::new(),
-                asr_model_id: String::new(),
-                asr_provider_label: String::new(),
-                language: "ja".to_string(),
-                diarization_supported: false,
-                sync: Default::default(),
-                audio_path: None,
-                audio_encrypted: false,
-                storage_mode: "local".to_string(),
-                pinned: false,
-                summary_history: Vec::new(),
-                transcribe_pending: false,
-                remote_recording: None,
-                imported_notion_page_id: None,
-            }],
+    fn recovery_snapshot(notes: Vec<Note>) -> AppDataSnapshot {
+        AppDataSnapshot {
+            notes,
             folders: vec![Folder {
                 id: "personal".to_string(),
                 name: "一般".to_string(),
@@ -2271,7 +2409,32 @@ mod migration_tests {
             chat_history: Vec::new(),
             popup_chat_sessions: Vec::new(),
             deleted_notes: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn recover_startup_temp_recordings_attaches_matching_note_and_creates_orphan_note() {
+        let root = std::env::temp_dir().join(format!("notelet-recover-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let matching_uuid = Uuid::new_v4();
+        let matching_wav = temp_dir.join(format!("rec_note-existing_{matching_uuid}.wav"));
+        write_test_wav(&matching_wav, 16_000, 16_000, 1000, false);
+        backdate_file(&matching_wav, 30);
+
+        let orphan_uuid = Uuid::new_v4();
+        let orphan_wav = temp_dir.join(format!("rec_note-missing_{orphan_uuid}.wav"));
+        write_test_wav(&orphan_wav, 16_000, 24_000, 1000, false);
+        backdate_file(&orphan_wav, 30);
+
+        let mut snap = recovery_snapshot(vec![sample_note(
+            "note-existing",
+            "既存ノート",
+            "2026-01-01T00:00:00Z",
+        )]);
 
         let count = recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap);
         assert_eq!(count, 2);
@@ -2280,17 +2443,203 @@ mod migration_tests {
 
         let existing = snap.notes.iter().find(|n| n.id == "note-existing").unwrap();
         assert!(existing.transcribe_pending);
+        assert_eq!(existing.duration_sec, 1);
         assert!(existing.audio_path.as_ref().is_some_and(|p| Path::new(p).exists()));
         let reader = hound::WavReader::open(existing.audio_path.as_ref().unwrap()).unwrap();
-        assert_eq!(reader.len(), 800);
+        assert_eq!(reader.len(), 16_000);
 
         assert_eq!(snap.notes.len(), 2);
-        let orphan_note = snap.notes.iter().find(|n| n.id != "note-existing").unwrap();
+        let expected_orphan_id = format!("recovered-{}", orphan_uuid.to_string().to_ascii_lowercase());
+        let orphan_note = snap.notes.iter().find(|n| n.id == expected_orphan_id).unwrap();
         assert!(orphan_note.transcribe_pending);
         assert_eq!(orphan_note.title, "復旧された録音ノート");
+        assert_eq!(orphan_note.duration_sec, 2);
         assert!(orphan_note.audio_path.as_ref().is_some_and(|p| Path::new(p).exists()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_skips_deleted_note_temp_wav_and_removes_it() {
+        let root = std::env::temp_dir().join(format!("notelet-recover-del-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let wav = temp_dir.join(format!("rec_note-gone_{}.wav", Uuid::new_v4()));
+        write_test_wav(&wav, 16_000, 16_000, 1000, true);
+        backdate_file(&wav, 30);
+
+        let mut snap = recovery_snapshot(Vec::new());
+        snap.deleted_notes.push(DeletedNoteRecord {
+            note_id: "note-gone".to_string(),
+            notion_page_id: None,
+            deleted_at: "2026-01-01T00:00:00Z".to_string(),
+        });
+
+        let count = recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap);
+        assert_eq!(count, 0);
+        assert!(snap.notes.is_empty());
+        assert!(!wav.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_removes_short_and_silent_wavs_without_creating_notes() {
+        let root = std::env::temp_dir().join(format!("notelet-recover-noise-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let short_wav = temp_dir.join(format!("rec_{}.wav", Uuid::new_v4()));
+        write_test_wav(&short_wav, 16_000, 8_000, 1000, true);
+        backdate_file(&short_wav, 30);
+
+        let silent_wav = temp_dir.join(format!("rec_{}.wav", Uuid::new_v4()));
+        write_test_wav(&silent_wav, 16_000, 16_000, 0, true);
+        backdate_file(&silent_wav, 30);
+
+        let quiet_wav = temp_dir.join(format!("rec_{}.wav", Uuid::new_v4()));
+        write_test_wav(&quiet_wav, 16_000, 16_000, 16, true);
+        backdate_file(&quiet_wav, 30);
+
+        let mut snap = recovery_snapshot(Vec::new());
+        let count = recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap);
+        assert_eq!(count, 0);
+        assert!(snap.notes.is_empty());
+        assert!(!short_wav.exists());
+        assert!(!silent_wav.exists());
+        assert!(!quiet_wav.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_is_idempotent_and_skips_deleted_deterministic_id() {
+        let root = std::env::temp_dir().join(format!("notelet-recover-idem-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let rec_uuid = Uuid::new_v4();
+        let fname = format!("rec_orphan_{rec_uuid}.wav");
+        let wav = temp_dir.join(&fname);
+        write_test_wav(&wav, 16_000, 16_000, 500, true);
+        backdate_file(&wav, 30);
+
+        let mut snap = recovery_snapshot(Vec::new());
+        assert_eq!(recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap), 1);
+        assert_eq!(snap.notes.len(), 1);
+        let det_id = format!("recovered-{}", rec_uuid.to_string().to_ascii_lowercase());
+        assert_eq!(snap.notes[0].id, det_id);
+        assert!(!wav.exists());
+
+        // Simulate a temp file that survived deletion across restarts.
+        write_test_wav(&wav, 16_000, 16_000, 500, true);
+        backdate_file(&wav, 30);
+        assert_eq!(recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap), 0);
+        assert_eq!(snap.notes.len(), 1);
+        assert!(!wav.exists());
+
+        // Once the user deletes that recovered note, it must never be resurrected.
+        snap.notes.clear();
+        snap.deleted_notes.push(DeletedNoteRecord {
+            note_id: det_id,
+            notion_page_id: None,
+            deleted_at: "2026-01-01T00:00:00Z".to_string(),
+        });
+        write_test_wav(&wav, 16_000, 16_000, 500, true);
+        backdate_file(&wav, 30);
+        assert_eq!(recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap), 0);
+        assert!(snap.notes.is_empty());
+        assert!(!wav.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recover_is_idempotent_when_temp_file_cannot_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!("notelet-recover-lock-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let rec_uuid = Uuid::new_v4();
+        let wav = temp_dir.join(format!("rec_{rec_uuid}.wav"));
+        write_test_wav(&wav, 16_000, 16_000, 500, true);
+        backdate_file(&wav, 30);
+
+        // Hold handle with FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE).
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x01 | 0x02)
+            .open(&wav)
+            .unwrap();
+
+        let mut snap = recovery_snapshot(Vec::new());
+        assert_eq!(recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap), 1);
+        assert!(wav.exists());
+        assert_eq!(recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap), 0);
+        assert_eq!(snap.notes.len(), 1);
+
+        drop(lock_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_skips_recently_modified_temp_wav_untouched() {
+        let root = std::env::temp_dir().join(format!("notelet-recover-recent-{}", Uuid::new_v4()));
+        let temp_dir = root.join("temp_recordings");
+        let audio_dest = root.join("audio");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(&audio_dest).unwrap();
+
+        let wav = temp_dir.join(format!("rec_{}.wav", Uuid::new_v4()));
+        write_test_wav(&wav, 16_000, 16_000, 1000, false);
+        let bytes_before = fs::read(&wav).unwrap();
+
+        let mut snap = recovery_snapshot(Vec::new());
+        let count = recover_startup_temp_recordings_in(&temp_dir, &audio_dest, &mut snap);
+        assert_eq!(count, 0);
+        assert!(snap.notes.is_empty());
+        assert!(wav.exists());
+        assert_eq!(fs::read(&wav).unwrap(), bytes_before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_note_removes_matching_temp_recordings() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("notelet-delete-temp-{}", Uuid::new_v4()));
+        let temp_dir = dir.join("temp_recordings");
+        fs::create_dir_all(&temp_dir).unwrap();
+        std::env::set_var("NOTELET_DATA_DIR", &dir);
+
+        let matching = temp_dir.join(format!("rec_note-del_{}.wav", Uuid::new_v4()));
+        let other = temp_dir.join(format!("rec_note-keep_{}.wav", Uuid::new_v4()));
+        fs::write(&matching, b"match").unwrap();
+        fs::write(&other, b"keep").unwrap();
+
+        let mut snap = recovery_snapshot(vec![sample_note(
+            "note-del",
+            "消すノート",
+            "2026-01-01T00:00:00Z",
+        )]);
+        assert!(delete_note(&mut snap, "note-del"));
+        assert!(!matching.exists());
+        assert!(other.exists());
+
+        std::env::remove_var("NOTELET_DATA_DIR");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

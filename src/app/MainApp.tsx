@@ -169,7 +169,10 @@ export const MainApp: React.FC = () => {
   const finalizingNoteIdsRef = React.useRef<Set<string>>(new Set());
   const realtimeWasUsedRef = React.useRef(false);
   const pendingTranscribeKey = useMemo(
-    () => snapshot.notes.map((n) => `${n.id}:${n.transcribe_pending ? 1 : 0}`).join(','),
+    () =>
+      snapshot.notes
+        .map((n) => `${n.id}:${n.transcribe_pending ? 1 : 0}:${n.audio_path?.trim() ? 1 : 0}`)
+        .join(','),
     [snapshot.notes]
   );
   useEffect(() => {
@@ -177,16 +180,19 @@ export const MainApp: React.FC = () => {
     const resumePending = async () => {
       if (resumingPendingRef.current) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      const pending = snapshot.notes.filter((n) => n.transcribe_pending);
+      const pending = snapshot.notes.filter(
+        (n) => n.transcribe_pending && Boolean(n.audio_path?.trim())
+      );
       if (pending.length === 0) return;
       resumingPendingRef.current = true;
       try {
         for (const n of pending) {
           finalizingNoteIdsRef.current.add(n.id);
           try {
-            await apiTranscribeRecording(n.audio_path || '', n.id);
+            await apiTranscribeRecording('', n.id);
             await refreshAll();
-          } catch {
+          } catch (err) {
+            console.warn('resumePending failed:', n.id, sanitizeUserErrorText(err));
             // Retry on next online event or app startup
           } finally {
             finalizingNoteIdsRef.current.delete(n.id);
@@ -937,26 +943,28 @@ export const MainApp: React.FC = () => {
     }
   };
 
-  const handleStartRecordingInNote = async () => {
+  const handleStartRecordingInNote = async (targetNote?: Note) => {
     if (!ensureRecordingAsrReady()) return;
     voiceTypingRef.current = false;
     realtimeWasUsedRef.current = false;
     setTranscribeError(null);
     setLiveSegments([]);
-    recordingBaseManualNotesRef.current = activeNote?.manual_notes ?? '';
-    setRecordingNoteId(activeNote?.id || activeNoteId);
+    const resolvedNote = targetNote ?? activeNote;
+    const resolvedNoteId = resolvedNote?.id || activeNoteId;
+    recordingBaseManualNotesRef.current = resolvedNote?.manual_notes ?? '';
+    setRecordingNoteId(resolvedNoteId);
     if (!isTauriRuntime()) return;
     try {
       lastFallbackNoticeRef.current = null;
       const st = await apiStartRecording(
         effectiveSourceMode,
         selectedDeviceId || null,
-        activeNote?.id || activeNoteId
+        resolvedNoteId
       );
       setRecStatus(st);
       maybeShowFallbackNotice(st);
     } catch (e) {
-      setBannerMessage(String(e));
+      setBannerMessage(sanitizeUserErrorText(e), 'error');
     }
   };
 
@@ -1900,16 +1908,23 @@ export const MainApp: React.FC = () => {
                 onClick={async () => {
                   const title = meetingReminder.title;
                   setMeetingReminder(null);
+                  if (!ensureRecordingAsrReady()) return;
                   const note = createEmptyNote(recordingSpaceId || 'personal');
                   note.title = title;
                   if (isTauriRuntime()) {
-                    setSnapshot(await apiSaveNote(note));
+                    try {
+                      setSnapshot(await apiSaveNote(note));
+                    } catch (e) {
+                      setBannerMessage(sanitizeUserErrorText(e), 'error');
+                      return;
+                    }
                   } else {
                     setSnapshot((prev) => ({ ...prev, notes: [note, ...prev.notes] }));
                   }
                   setActiveNoteId(note.id);
                   setView('editor');
-                  await handleStartRecording();
+                  setLiveManualNotes('');
+                  await handleStartRecordingInNote(note);
                 }}
               >
                 {t('録音を開始')}

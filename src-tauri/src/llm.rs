@@ -112,7 +112,7 @@ fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
         .pool_max_idle_per_host(4)
         .gzip(true)
         .build()
-        .map_err(|e| format!("HTTPクライアント初期化失敗: {}", sanitize_error_message(&e.to_string())))
+        .map_err(|e| format_reqwest_error_sanitized("HTTPクライアント初期化失敗", &e))
 }
 
 fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
@@ -232,6 +232,121 @@ fn sanitize_error_message(raw: &str) -> String {
         truncated.push('…');
     }
     truncated
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_reqwest_error_sanitized(prefix: &str, err: &reqwest::Error) -> String {
+    let formatted = crate::asr::format_reqwest_error(prefix, err);
+    sanitize_error_message(&formatted)
+}
+
+fn strip_leading_sse_comments(raw: &str) -> &str {
+    let mut rest = raw;
+    let mut stripped_any = false;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with(':') {
+            stripped_any = true;
+            match trimmed.find('\n') {
+                Some(idx) => rest = &trimmed[idx + 1..],
+                None => return "",
+            }
+        } else {
+            return if stripped_any { trimmed } else { raw };
+        }
+    }
+}
+
+async fn read_json_response(resp: reqwest::Response, provider_label: &str) -> Result<Value, String> {
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ct_display = if content_type.is_empty() {
+        "なし"
+    } else {
+        content_type.as_str()
+    };
+
+    let bytes = resp.bytes().await.map_err(|e| {
+        format_reqwest_error_sanitized(
+            &format!("{provider_label} 応答の読み取り失敗 (HTTP {status}, Content-Type: {ct_display})"),
+            &e,
+        )
+    })?;
+    let text = String::from_utf8_lossy(&bytes);
+    let after_ws = text.trim_start();
+    let trimmed = after_ws.strip_prefix('\u{feff}').unwrap_or(after_ws).trim();
+
+    if !status.is_success() {
+        if status.as_u16() == 401 && provider_label == "OpenAI 互換 API" {
+            return Err("OpenAI 互換 API の認証エラー (401): APIキーが未設定か無効です。設定＞AI・LLMで「OpenAI互換 API Key」を入力し「保存」を押してください。".to_string());
+        }
+        let snippet = truncate_chars(&sanitize_error_message(trimmed), 240);
+        if snippet.is_empty() {
+            return Err(format!("{provider_label} エラー ({status})"));
+        }
+        return Err(format!("{provider_label} エラー ({status}): {snippet}"));
+    }
+
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{provider_label} から空の応答が返されました (HTTP {status}, Content-Type: {ct_display})。"
+        ));
+    }
+
+    let candidate = strip_leading_sse_comments(trimmed);
+    if candidate.is_empty() {
+        return Err(format!(
+            "{provider_label} から空の応答が返されました (HTTP {status}, Content-Type: {ct_display})。"
+        ));
+    }
+
+    let parsed = match serde_json::from_str::<Value>(candidate) {
+        Ok(val) => val,
+        Err(parse_err) => {
+            let snippet = truncate_chars(&sanitize_error_message(candidate), 240);
+            if content_type.contains("text/event-stream") || candidate.starts_with("data:") {
+                return Err(format!(
+                    "{provider_label} から非対応のストリーミング応答 (SSE) が返されました (HTTP {status}, Content-Type: {ct_display}); body={snippet}"
+                ));
+            }
+            if content_type.contains("text/html") || candidate.starts_with('<') {
+                return Err(format!(
+                    "{provider_label} から JSON ではなく HTML 応答が返されました (HTTP {status}, Content-Type: {ct_display})。プロキシ・認証画面・エンドポイントURLを確認してください; body={snippet}"
+                ));
+            }
+            return Err(format!(
+                "{provider_label} 応答解析失敗 (HTTP {status}, Content-Type: {ct_display}): {parse_err}; body={snippet}"
+            ));
+        }
+    };
+
+    if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+        let raw_err = err_val
+            .as_str()
+            .or_else(|| err_val.get("message").and_then(|m| m.as_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let clean_err = sanitize_error_message(&raw_err);
+        return Err(format!(
+            "{provider_label} API エラー (HTTP {status}): {clean_err}"
+        ));
+    }
+
+    Ok(parsed)
 }
 
 fn extract_openai_message_text(v: &Value) -> String {
@@ -362,6 +477,7 @@ async fn call_openai_compatible_endpoint(
 
     let mut body = json!({
         "model": model,
+        "stream": false,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
@@ -373,6 +489,7 @@ async fn call_openai_compatible_endpoint(
     }
     let mut req = client
         .post(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
         .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
         .header("X-Title", "Notelet")
         .json(&body);
@@ -382,19 +499,8 @@ async fn call_openai_compatible_endpoint(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("OpenAI 互換 API 通信エラー ({url}): {}", sanitize_error_message(&e.to_string())))?;
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-        if s.as_u16() == 401 {
-            return Err("OpenAI 互換 API の認証エラー (401): APIキーが未設定か無効です。設定＞AI・LLMで「OpenAI互換 API Key」を入力し「保存」を押してください。".to_string());
-        }
-        return Err(format!("OpenAI 互換 API エラー ({s}): {b}"));
-    }
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+        .map_err(|e| format_reqwest_error_sanitized(&format!("OpenAI 互換 API 通信エラー ({url})"), &e))?;
+    let v = read_json_response(resp, "OpenAI 互換 API").await?;
     Ok(extract_openai_message_text(&v))
 }
 
@@ -473,6 +579,7 @@ async fn call_llm_with_config(
             let model = resolve_provider_model("openai", &settings.llm_model);
             let mut body = json!({
                 "model": model,
+                "stream": false,
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt }
@@ -484,20 +591,13 @@ async fn call_llm_with_config(
             }
             let resp = client
                 .post(&endpoints.openai)
+                .header(reqwest::header::ACCEPT, "application/json")
                 .bearer_auth(key)
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| format!("OpenAI 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("OpenAI API エラー ({s}): {b}"));
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized("OpenAI 通信エラー", &e))?;
+            let v = read_json_response(resp, "OpenAI API").await?;
             Ok(extract_openai_message_text(&v))
         }
         "openai_compatible" => {
@@ -526,26 +626,20 @@ async fn call_llm_with_config(
             let model = resolve_provider_model("anthropic", &settings.llm_model);
             let resp = client
                 .post(&endpoints.anthropic)
+                .header(reqwest::header::ACCEPT, "application/json")
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
                     "model": model,
+                    "stream": false,
                     "max_tokens": max_tokens.unwrap_or(2048),
                     "system": system_prompt,
                     "messages": [{ "role": "user", "content": user_prompt }]
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Anthropic 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("Anthropic API エラー ({s}): {b}"));
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized("Anthropic 通信エラー", &e))?;
+            let v = read_json_response(resp, "Anthropic API").await?;
             Ok(extract_anthropic_text(&v))
         }
         "gemini" => {
@@ -560,6 +654,7 @@ async fn call_llm_with_config(
             let url = format!("{base}/{model}:generateContent");
             let resp = client
                 .post(&url)
+                .header(reqwest::header::ACCEPT, "application/json")
                 .header("x-goog-api-key", &key)
                 .json(&json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
@@ -570,16 +665,8 @@ async fn call_llm_with_config(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Gemini 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("Gemini API エラー ({s}): {b}"));
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized("Gemini 通信エラー", &e))?;
+            let v = read_json_response(resp, "Gemini API").await?;
             Ok(extract_gemini_text(&v))
         }
         "ollama" => {
@@ -643,6 +730,7 @@ async fn call_llm_with_config(
             let mut model = resolve_provider_model("ollama", &settings.llm_model);
             let resp = client
                 .post(format!("{endpoint}/api/chat"))
+                .header(reqwest::header::ACCEPT, "application/json")
                 .json(&json!({
                     "model": model,
                     "stream": false,
@@ -653,12 +741,17 @@ async fn call_llm_with_config(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("ローカル Ollama への接続に失敗しました ({endpoint}): {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized(&format!("ローカル Ollama への接続に失敗しました ({endpoint})"), &e))?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 // Model may not exist in local Ollama (e.g. "gpt-4o-mini"); query /api/tags for installed models
-                if let Ok(tags_resp) = client.get(format!("{endpoint}/api/tags")).send().await {
-                    if let Ok(tags_json) = tags_resp.json::<Value>().await {
+                if let Ok(tags_resp) = client
+                    .get(format!("{endpoint}/api/tags"))
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .send()
+                    .await
+                {
+                    if let Ok(tags_json) = read_json_response(tags_resp, "Ollama").await {
                         if let Some(first_model) = tags_json["models"]
                             .as_array()
                             .and_then(|arr| arr.first())
@@ -667,6 +760,7 @@ async fn call_llm_with_config(
                             model = first_model.to_string();
                             let retry = client
                                 .post(format!("{endpoint}/api/chat"))
+                                .header(reqwest::header::ACCEPT, "application/json")
                                 .json(&json!({
                                     "model": model,
                                     "stream": false,
@@ -677,9 +771,9 @@ async fn call_llm_with_config(
                                 }))
                                 .send()
                                 .await
-                                .map_err(|e| format!("Ollama 再試行通信エラー: {}", sanitize_error_message(&e.to_string())))?;
+                                .map_err(|e| format_reqwest_error_sanitized("Ollama 再試行通信エラー", &e))?;
                             if retry.status().is_success() {
-                                let v: Value = retry.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
+                                let v = read_json_response(retry, "Ollama").await?;
                                 return Ok(v["message"]["content"]
                                     .as_str()
                                     .unwrap_or("")
@@ -705,12 +799,7 @@ async fn call_llm_with_config(
                 }
             }
 
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("Ollama エラー ({s}): {b}"));
-            }
-            let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
+            let v = read_json_response(resp, "Ollama").await?;
             Ok(v["message"]["content"]
                 .as_str()
                 .unwrap_or("")
@@ -1659,28 +1748,46 @@ pub async fn test_llm_connection(settings: &AppSettings) -> Result<String, Strin
 }
 
 pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>, String> {
+    list_available_models_with_key(settings, None).await
+}
+
+async fn list_available_models_with_key(
+    settings: &AppSettings,
+    key_override: Option<&str>,
+) -> Result<Vec<String>, String> {
     if !is_llm_provider_configured(settings) {
         return Ok(Vec::new());
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
+        .gzip(true)
         .build()
-        .map_err(|e| format!("HTTP client: {e}"))?;
+        .map_err(|e| format_reqwest_error_sanitized("HTTPクライアント初期化失敗", &e))?;
     match settings.llm_provider.as_str() {
         "openai" => {
-            let key = match secrets::get_secret("llm_openai_api_key")? {
-                Some(k) => Some(k),
-                None => secrets::get_secret("openai_api_key")?,
-            }
-            .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?;
+            let key = match key_override {
+                Some(k) if !clean_bearer_key(k).is_empty() => clean_bearer_key(k),
+                Some(_) => return Err("OpenAI APIキーが未設定です。".to_string()),
+                None => match secrets::get_secret("llm_openai_api_key")? {
+                    Some(k) => Some(k),
+                    None => secrets::get_secret("openai_api_key")?,
+                }
+                .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?,
+            };
             let base = settings.llm_endpoint.trim();
             let url = if base.is_empty() {
                 "https://api.openai.com/v1/models".to_string()
             } else {
                 format!("{}/models", base.trim_end_matches('/'))
             };
-            let resp = client.get(url).bearer_auth(key.trim()).send().await.map_err(|e| format!("{e}"))?;
-            let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+            let resp = client
+                .get(url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .bearer_auth(key.trim())
+                .send()
+                .await
+                .map_err(|e| format_reqwest_error_sanitized("OpenAI モデル一覧通信エラー", &e))?;
+            let v = read_json_response(resp, "OpenAI API").await?;
             let mut models: Vec<String> = v["data"]
                 .as_array()
                 .map(|arr| {
@@ -1704,10 +1811,11 @@ pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>
                 };
                 let resp = client
                     .get(format!("{endpoint}/api/tags"))
+                    .header(reqwest::header::ACCEPT, "application/json")
                     .send()
                     .await
-                    .map_err(|e| format!("Ollama: {e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+                    .map_err(|e| format_reqwest_error_sanitized("Ollama モデル一覧通信エラー", &e))?;
+                let v = read_json_response(resp, "Ollama").await?;
                 let mut models: Vec<String> = v["models"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect())
@@ -1716,13 +1824,21 @@ pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>
                 Ok(models)
             } else {
                 let url = format!("{}/models", raw_ep.trim_end_matches('/'));
-                let key = secrets::get_secret("llm_openai_compatible_api_key")?.unwrap_or_default();
-                let mut req = client.get(url);
+                let key = match key_override {
+                    Some(k) => clean_bearer_key(k),
+                    None => secrets::get_secret("llm_openai_compatible_api_key")?.unwrap_or_default(),
+                };
+                let mut req = client
+                    .get(url)
+                    .header(reqwest::header::ACCEPT, "application/json");
                 if !key.trim().is_empty() {
                     req = req.bearer_auth(key.trim());
                 }
-                let resp = req.send().await.map_err(|e| format!("{e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format_reqwest_error_sanitized("OpenAI 互換モデル一覧通信エラー", &e))?;
+                let v = read_json_response(resp, "OpenAI 互換 API").await?;
                 let mut models: Vec<String> = v["data"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
@@ -1763,10 +1879,21 @@ mod tests {
 
     impl MockLlmServer {
         async fn spawn(status: u16, body: String) -> Self {
+            Self::spawn_raw(status, "application/json", None, body.into_bytes()).await
+        }
+
+        async fn spawn_raw(
+            status: u16,
+            content_type: &str,
+            content_encoding: Option<&str>,
+            body: Vec<u8>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
             let reqs_clone = Arc::clone(&requests);
+            let ct = content_type.to_string();
+            let ce = content_encoding.map(str::to_string);
             let handle = tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut buf = vec![0u8; 16384];
@@ -1779,12 +1906,16 @@ mod tests {
                         429 => "Too Many Requests",
                         _ => "Internal Server Error",
                     };
-                    let resp = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    let encoding_header = ce
+                        .as_deref()
+                        .map(|v| format!("Content-Encoding: {v}\r\n"))
+                        .unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\n{encoding_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len(),
-                        body
                     );
-                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
                     let _ = socket.shutdown().await;
                 }
             });
@@ -2268,6 +2399,259 @@ mod tests {
 
         assert!(ans.answer.contains("ローカル検索"));
         assert_eq!(ans.citations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn llm_handles_empty_html_sse_and_malformed_200_responses_with_redaction() {
+        // 1. Empty 200 body
+        let mock_empty = MockLlmServer::spawn_raw(200, "application/json", None, Vec::new()).await;
+        let s_empty = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_empty.addr),
+        );
+        let err_empty = call_llm_with_config(&s_empty, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_empty.stop();
+        assert!(err_empty.contains("空の応答"));
+        assert!(err_empty.contains("200"));
+        assert!(err_empty.contains("application/json"));
+        assert!(!err_empty.contains("error decoding response body"));
+
+        // 2. HTML 200 body containing secret
+        let mock_html = MockLlmServer::spawn_raw(
+            200,
+            "text/html; charset=utf-8",
+            None,
+            b"<html><body>Login required for Bearer sk-htmlsecret123456</body></html>".to_vec(),
+        )
+        .await;
+        let s_html = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_html.addr),
+        );
+        let err_html = call_llm_with_config(&s_html, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_html.stop();
+        assert!(err_html.contains("HTML"));
+        assert!(err_html.contains("200"));
+        assert!(!err_html.contains("sk-htmlsecret123456"));
+        assert!(err_html.contains("[REDACTED]"));
+
+        // 3. SSE 200 body (data: ...)
+        let mock_sse = MockLlmServer::spawn_raw(
+            200,
+            "text/event-stream",
+            None,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_vec(),
+        )
+        .await;
+        let s_sse = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_sse.addr),
+        );
+        let err_sse = call_llm_with_config(&s_sse, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_sse.stop();
+        assert!(err_sse.contains("SSE"));
+        assert!(err_sse.contains("text/event-stream"));
+
+        // 4. Truncated/malformed JSON containing secret
+        let mock_bad_json = MockLlmServer::spawn_raw(
+            200,
+            "application/json",
+            None,
+            b"{\"choices\":[{\"message\":{\"content\":\"oops sk-badjsonsecret12345".to_vec(),
+        )
+        .await;
+        let s_bad = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_bad_json.addr),
+        );
+        let err_bad = call_llm_with_config(&s_bad, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_bad_json.stop();
+        assert!(err_bad.contains("応答解析失敗"));
+        assert!(err_bad.contains("200"));
+        assert!(!err_bad.contains("sk-badjsonsecret12345"));
+        assert!(err_bad.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn llm_strips_openrouter_sse_comment_prefix_and_surfaces_200_error_object() {
+        let prefixed = b": OPENROUTER PROCESSING\n\n: keepalive\n\n{\"choices\":[{\"message\":{\"content\":\"OK from OpenRouter\"}}]}".to_vec();
+        let mock_ok = MockLlmServer::spawn_raw(200, "application/json", None, prefixed).await;
+        let s_ok = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_ok.addr),
+        );
+        let text = call_llm_with_config(&s_ok, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .expect("OpenRouter keep-alive comment prefix should parse cleanly");
+        mock_ok.stop();
+        assert_eq!(text, "OK from OpenRouter");
+
+        let mock_err = MockLlmServer::spawn(
+            200,
+            json!({ "error": { "message": "upstream overloaded" } }).to_string(),
+        )
+        .await;
+        let s_err = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_err.addr),
+        );
+        let err = call_llm_with_config(&s_err, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_err.stop();
+        assert!(err.contains("API エラー"));
+        assert!(err.contains("upstream overloaded"));
+        assert!(!err.contains("空の応答"));
+    }
+
+    #[tokio::test]
+    async fn llm_reports_decode_source_chain_for_corrupted_gzip_body() {
+        let mock = MockLlmServer::spawn_raw(
+            200,
+            "application/json",
+            Some("gzip"),
+            b"not-valid-gzip-bytes".to_vec(),
+        )
+        .await;
+        let s = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let err = call_llm_with_config(&s, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock.stop();
+        assert!(err.contains("decode"), "expected [decode] tag, got: {err}");
+        assert!(err.contains("->"), "expected source chain, got: {err}");
+        assert!(err.contains("200"));
+    }
+
+    #[tokio::test]
+    async fn llm_sends_stream_false_and_accept_json_across_providers() {
+        let openai_body = json!({ "choices": [{ "message": { "content": "hi" } }] }).to_string();
+        let mock_compat = MockLlmServer::spawn(200, openai_body.clone()).await;
+        let s_compat = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_compat.addr),
+        );
+        call_llm_with_config(&s_compat, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap();
+        let compat_req = mock_compat.requests.lock().unwrap()[0].clone();
+        mock_compat.stop();
+        assert!(compat_req.contains("\"stream\":false"));
+        assert!(compat_req.to_ascii_lowercase().contains("accept: application/json"));
+
+        let mock_openai = MockLlmServer::spawn(200, openai_body).await;
+        let s_openai = cloud_only_settings("openai", "gpt-4o-mini", "");
+        let ep_openai = LlmEndpoints {
+            openai: format!("http://{}/v1/chat/completions", mock_openai.addr),
+            ..LlmEndpoints::default()
+        };
+        call_llm_with_config(&s_openai, "sys", "usr", &ep_openai, Some("k"), None)
+            .await
+            .unwrap();
+        let openai_req = mock_openai.requests.lock().unwrap()[0].clone();
+        mock_openai.stop();
+        assert!(openai_req.contains("\"stream\":false"));
+        assert!(openai_req.to_ascii_lowercase().contains("accept: application/json"));
+
+        let mock_anthropic = MockLlmServer::spawn(
+            200,
+            json!({ "content": [{ "type": "text", "text": "hi" }] }).to_string(),
+        )
+        .await;
+        let s_anthropic = cloud_only_settings("anthropic", "claude-sonnet-5-5", "");
+        let ep_anthropic = LlmEndpoints {
+            anthropic: format!("http://{}/v1/messages", mock_anthropic.addr),
+            ..LlmEndpoints::default()
+        };
+        call_llm_with_config(&s_anthropic, "sys", "usr", &ep_anthropic, Some("k"), None)
+            .await
+            .unwrap();
+        let anthropic_req = mock_anthropic.requests.lock().unwrap()[0].clone();
+        mock_anthropic.stop();
+        assert!(anthropic_req.contains("\"stream\":false"));
+        assert!(anthropic_req.to_ascii_lowercase().contains("accept: application/json"));
+    }
+
+    #[tokio::test]
+    async fn list_available_models_returns_http_error_on_non_json_401_and_500() {
+        let mock_401 = MockLlmServer::spawn_raw(
+            401,
+            "text/html",
+            None,
+            b"<html>Unauthorized</html>".to_vec(),
+        )
+        .await;
+        let s_compat = cloud_only_settings(
+            "openai_compatible",
+            "",
+            &format!("http://{}/v1", mock_401.addr),
+        );
+        let err_401 = list_available_models_with_key(&s_compat, Some("bad-key"))
+            .await
+            .unwrap_err();
+        mock_401.stop();
+        assert!(err_401.contains("401"));
+        assert!(!err_401.contains("error decoding response body"));
+
+        let mock_500 = MockLlmServer::spawn_raw(
+            500,
+            "text/plain",
+            None,
+            b"internal failure key=AIzaModelListSecret12345".to_vec(),
+        )
+        .await;
+        let s_openai = cloud_only_settings(
+            "openai",
+            "",
+            &format!("http://{}/v1", mock_500.addr),
+        );
+        let err_500 = list_available_models_with_key(&s_openai, Some("bad-key"))
+            .await
+            .unwrap_err();
+        mock_500.stop();
+        assert!(err_500.contains("500"));
+        assert!(!err_500.contains("AIzaModelListSecret12345"));
+        assert!(err_500.contains("[REDACTED]"));
+        assert!(!err_500.contains("error decoding response body"));
+
+        let mock_ollama_500 = MockLlmServer::spawn_raw(
+            500,
+            "text/plain",
+            None,
+            b"ollama crashed".to_vec(),
+        )
+        .await;
+        let s_ollama = cloud_only_settings(
+            "ollama",
+            "",
+            &format!("http://{}", mock_ollama_500.addr),
+        );
+        let err_ollama = list_available_models_with_key(&s_ollama, None)
+            .await
+            .unwrap_err();
+        mock_ollama_500.stop();
+        assert!(err_ollama.contains("500"));
+        assert!(err_ollama.contains("ollama crashed"));
+        assert!(!err_ollama.contains("error decoding response body"));
     }
 }
 

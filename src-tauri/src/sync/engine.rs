@@ -167,7 +167,12 @@ fn should_apply_remote_note(existing: &Note, remote: &RemoteNote) -> bool {
 /// A note that already synced content must not be published again with an empty
 /// body: a transient empty state (e.g. segments cleared before re-transcription)
 /// would otherwise wipe the server copy for every device.
+/// Likewise, a note awaiting transcription with an empty body stays local until
+/// it has real content.
 fn should_push_note(note: &Note) -> bool {
+    if note.transcribe_pending && note_body_is_empty(note) {
+        return false;
+    }
     !(note_body_is_empty(note) && note.sync.last_synced_at.is_some())
 }
 
@@ -1225,6 +1230,15 @@ mod tests {
         // A brand-new note that has never synced may still go up empty.
         let fresh = test_note("2026-12-09T07:22:29.000Z");
         assert!(should_push_note(&fresh));
+
+        assert!(should_push_note(&with_content(note)));
+    }
+
+    #[test]
+    fn pending_empty_note_is_not_pushed_until_it_has_content() {
+        let mut note = test_note("2026-12-09T07:22:29.000Z");
+        note.transcribe_pending = true;
+        assert!(!should_push_note(&note));
 
         assert!(should_push_note(&with_content(note)));
     }

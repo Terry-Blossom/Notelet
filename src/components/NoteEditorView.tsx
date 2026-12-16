@@ -1632,11 +1632,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                   return next;
                 });
               } catch (err) {
+                if (chatReqSeqRef.current !== reqSeq) return;
                 const detail = sanitizeUserErrorText(err);
                 setSpaceChatError(detail || t('チャットの応答取得に失敗しました。'));
               } finally {
-                setSpaceChatBusy(false);
-                setStreamingChatText('');
+                if (chatReqSeqRef.current === reqSeq) {
+                  setSpaceChatBusy(false);
+                  setStreamingChatText('');
+                }
               }
             };
 

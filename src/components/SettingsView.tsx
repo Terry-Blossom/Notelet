@@ -51,6 +51,7 @@ import {
   isTauriRuntime,
 } from '../lib/tauri';
 import { useTauriEvent } from '../lib/tauriEvents';
+import { sanitizeUserErrorText } from '../lib/format';
 import { isAndroidRuntime, useMobileLayout } from '../lib/platform';
 import { t } from '../i18n';
 
@@ -1645,7 +1646,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             } catch (e) {
                               setTestFeedback((p) => ({
                                 ...p,
-                                llm: { ok: false, msg: e instanceof Error ? e.message : String(e) },
+                                llm: { ok: false, msg: sanitizeUserErrorText(e) },
                               }));
                             } finally {
                               setTestingProvider(null);
@@ -1665,7 +1666,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               setRemoteLlmModels(list);
                               flash(t('{0} 件の LLM モデルを取得しました', [list.length]));
                             } catch (e) {
-                              flash(e instanceof Error ? e.message : String(e));
+                              flash(sanitizeUserErrorText(e));
                             }
                           }}
                         >
