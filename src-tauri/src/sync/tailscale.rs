@@ -179,11 +179,13 @@ impl SyncProvider for TailscaleServerProvider {
                 .json()
                 .await
                 .map_err(|e| self.sanitize(format!("Notelet-Server 応答解析エラー: {e}")))?;
-            let notes: Vec<RemoteNote> = v
-                .get("notes")
-                .cloned()
-                .and_then(|arr| serde_json::from_value(arr).ok())
-                .unwrap_or_default();
+            let notes: Vec<RemoteNote> = match v.get("notes").cloned() {
+                Some(arr) => serde_json::from_value(arr).unwrap_or_else(|err| {
+                    eprintln!("[notelet] tailscale failed to deserialize notes list: {err}");
+                    Vec::new()
+                }),
+                None => Vec::new(),
+            };
             let new_cursor = v
                 .get("cursor")
                 .and_then(|c| c.as_str())

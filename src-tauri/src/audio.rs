@@ -740,6 +740,10 @@ impl AudioManager {
         note_id: Option<&str>,
     ) -> Result<RecordingStatus, String> {
         if let Some(handle) = self.worker.take() {
+            eprintln!(
+                "[audio] start_inner: 既存の録音ワーカーが稼働中のため停止して置き換えます (note_id={:?})",
+                note_id
+            );
             self.stop_flag.store(true, Ordering::SeqCst);
             let _ = handle.join();
         }

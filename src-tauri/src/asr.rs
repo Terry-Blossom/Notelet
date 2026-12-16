@@ -23,7 +23,7 @@ pub use silence::trim_long_silence_wav;
 
 pub use cloud::{list_cloud_asr_models, test_cloud_asr_connection};
 pub(crate) use stepfun::{
-    classify_live_transcribe_error, LiveChunkQueue, PendingLiveChunk,
+    classify_live_transcribe_error, format_reqwest_error, LiveChunkQueue, PendingLiveChunk,
 };
 
 static STEPFUN_USE_CN_ENDPOINT: AtomicBool = AtomicBool::new(false);

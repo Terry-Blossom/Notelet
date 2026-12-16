@@ -92,6 +92,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const normalizedProvider = (settings.llm_provider ?? '').trim();
   const llmConfigured = normalizedProvider !== '' && normalizedProvider !== 'none';
 
+  const noteCountByFolder = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const n of notes) {
+      if (n.folder_id) {
+        counts.set(n.folder_id, (counts.get(n.folder_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [notes]);
+
   const filteredHistory = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
     return chatHistory.filter((item) => {
@@ -493,18 +503,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
               className={`chip-filter ${selectedSpaceId === 'all' ? 'active' : ''}`}
               onClick={() => setSelectedSpaceId('all')}
             >
-              {t('すべて')}
+              {t('すべて ({0})', [notes.length])}
             </button>
-            {folders.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                className={`chip-filter ${selectedSpaceId === f.id ? 'active' : ''}`}
-                onClick={() => setSelectedSpaceId(f.id)}
-              >
-                {f.name}
-              </button>
-            ))}
+            {folders.map((f) => {
+              const count = noteCountByFolder.get(f.id) ?? 0;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={`chip-filter ${selectedSpaceId === f.id ? 'active' : ''}`}
+                  onClick={() => setSelectedSpaceId(f.id)}
+                >
+                  {f.name} ({count})
+                </button>
+              );
+            })}
           </div>
 
           <button

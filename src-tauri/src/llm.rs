@@ -5,6 +5,7 @@ use crate::models::{
 use crate::secrets;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 fn format_ms(ms: u64) -> String {
@@ -112,7 +113,7 @@ fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
         .pool_max_idle_per_host(4)
         .gzip(true)
         .build()
-        .map_err(|e| format!("HTTPクライアント初期化失敗: {}", sanitize_error_message(&e.to_string())))
+        .map_err(|e| format_reqwest_error_sanitized("HTTPクライアント初期化失敗", &e))
 }
 
 fn resolve_provider_model(provider: &str, raw_model: &str) -> String {
@@ -232,6 +233,121 @@ fn sanitize_error_message(raw: &str) -> String {
         truncated.push('…');
     }
     truncated
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_reqwest_error_sanitized(prefix: &str, err: &reqwest::Error) -> String {
+    let formatted = crate::asr::format_reqwest_error(prefix, err);
+    sanitize_error_message(&formatted)
+}
+
+fn strip_leading_sse_comments(raw: &str) -> &str {
+    let mut rest = raw;
+    let mut stripped_any = false;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with(':') {
+            stripped_any = true;
+            match trimmed.find('\n') {
+                Some(idx) => rest = &trimmed[idx + 1..],
+                None => return "",
+            }
+        } else {
+            return if stripped_any { trimmed } else { raw };
+        }
+    }
+}
+
+async fn read_json_response(resp: reqwest::Response, provider_label: &str) -> Result<Value, String> {
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ct_display = if content_type.is_empty() {
+        "なし"
+    } else {
+        content_type.as_str()
+    };
+
+    let bytes = resp.bytes().await.map_err(|e| {
+        format_reqwest_error_sanitized(
+            &format!("{provider_label} 応答の読み取り失敗 (HTTP {status}, Content-Type: {ct_display})"),
+            &e,
+        )
+    })?;
+    let text = String::from_utf8_lossy(&bytes);
+    let after_ws = text.trim_start();
+    let trimmed = after_ws.strip_prefix('\u{feff}').unwrap_or(after_ws).trim();
+
+    if !status.is_success() {
+        if status.as_u16() == 401 && provider_label == "OpenAI 互換 API" {
+            return Err("OpenAI 互換 API の認証エラー (401): APIキーが未設定か無効です。設定＞AI・LLMで「OpenAI互換 API Key」を入力し「保存」を押してください。".to_string());
+        }
+        let snippet = truncate_chars(&sanitize_error_message(trimmed), 240);
+        if snippet.is_empty() {
+            return Err(format!("{provider_label} エラー ({status})"));
+        }
+        return Err(format!("{provider_label} エラー ({status}): {snippet}"));
+    }
+
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{provider_label} から空の応答が返されました (HTTP {status}, Content-Type: {ct_display})。"
+        ));
+    }
+
+    let candidate = strip_leading_sse_comments(trimmed);
+    if candidate.is_empty() {
+        return Err(format!(
+            "{provider_label} から空の応答が返されました (HTTP {status}, Content-Type: {ct_display})。"
+        ));
+    }
+
+    let parsed = match serde_json::from_str::<Value>(candidate) {
+        Ok(val) => val,
+        Err(parse_err) => {
+            let snippet = truncate_chars(&sanitize_error_message(candidate), 240);
+            if content_type.contains("text/event-stream") || candidate.starts_with("data:") {
+                return Err(format!(
+                    "{provider_label} から非対応のストリーミング応答 (SSE) が返されました (HTTP {status}, Content-Type: {ct_display}); body={snippet}"
+                ));
+            }
+            if content_type.contains("text/html") || candidate.starts_with('<') {
+                return Err(format!(
+                    "{provider_label} から JSON ではなく HTML 応答が返されました (HTTP {status}, Content-Type: {ct_display})。プロキシ・認証画面・エンドポイントURLを確認してください; body={snippet}"
+                ));
+            }
+            return Err(format!(
+                "{provider_label} 応答解析失敗 (HTTP {status}, Content-Type: {ct_display}): {parse_err}; body={snippet}"
+            ));
+        }
+    };
+
+    if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+        let raw_err = err_val
+            .as_str()
+            .or_else(|| err_val.get("message").and_then(|m| m.as_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let clean_err = sanitize_error_message(&raw_err);
+        return Err(format!(
+            "{provider_label} API エラー (HTTP {status}): {clean_err}"
+        ));
+    }
+
+    Ok(parsed)
 }
 
 fn extract_openai_message_text(v: &Value) -> String {
@@ -362,6 +478,7 @@ async fn call_openai_compatible_endpoint(
 
     let mut body = json!({
         "model": model,
+        "stream": false,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
@@ -373,6 +490,7 @@ async fn call_openai_compatible_endpoint(
     }
     let mut req = client
         .post(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
         .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
         .header("X-Title", "Notelet")
         .json(&body);
@@ -382,19 +500,8 @@ async fn call_openai_compatible_endpoint(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("OpenAI 互換 API 通信エラー ({url}): {}", sanitize_error_message(&e.to_string())))?;
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-        if s.as_u16() == 401 {
-            return Err("OpenAI 互換 API の認証エラー (401): APIキーが未設定か無効です。設定＞AI・LLMで「OpenAI互換 API Key」を入力し「保存」を押してください。".to_string());
-        }
-        return Err(format!("OpenAI 互換 API エラー ({s}): {b}"));
-    }
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+        .map_err(|e| format_reqwest_error_sanitized(&format!("OpenAI 互換 API 通信エラー ({url})"), &e))?;
+    let v = read_json_response(resp, "OpenAI 互換 API").await?;
     Ok(extract_openai_message_text(&v))
 }
 
@@ -473,6 +580,7 @@ async fn call_llm_with_config(
             let model = resolve_provider_model("openai", &settings.llm_model);
             let mut body = json!({
                 "model": model,
+                "stream": false,
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt }
@@ -484,20 +592,13 @@ async fn call_llm_with_config(
             }
             let resp = client
                 .post(&endpoints.openai)
+                .header(reqwest::header::ACCEPT, "application/json")
                 .bearer_auth(key)
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| format!("OpenAI 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("OpenAI API エラー ({s}): {b}"));
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized("OpenAI 通信エラー", &e))?;
+            let v = read_json_response(resp, "OpenAI API").await?;
             Ok(extract_openai_message_text(&v))
         }
         "openai_compatible" => {
@@ -526,26 +627,20 @@ async fn call_llm_with_config(
             let model = resolve_provider_model("anthropic", &settings.llm_model);
             let resp = client
                 .post(&endpoints.anthropic)
+                .header(reqwest::header::ACCEPT, "application/json")
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
                     "model": model,
+                    "stream": false,
                     "max_tokens": max_tokens.unwrap_or(2048),
                     "system": system_prompt,
                     "messages": [{ "role": "user", "content": user_prompt }]
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Anthropic 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("Anthropic API エラー ({s}): {b}"));
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized("Anthropic 通信エラー", &e))?;
+            let v = read_json_response(resp, "Anthropic API").await?;
             Ok(extract_anthropic_text(&v))
         }
         "gemini" => {
@@ -560,6 +655,7 @@ async fn call_llm_with_config(
             let url = format!("{base}/{model}:generateContent");
             let resp = client
                 .post(&url)
+                .header(reqwest::header::ACCEPT, "application/json")
                 .header("x-goog-api-key", &key)
                 .json(&json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
@@ -570,16 +666,8 @@ async fn call_llm_with_config(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Gemini 通信エラー: {}", sanitize_error_message(&e.to_string())))?;
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("Gemini API エラー ({s}): {b}"));
-            }
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("応答解析失敗: {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized("Gemini 通信エラー", &e))?;
+            let v = read_json_response(resp, "Gemini API").await?;
             Ok(extract_gemini_text(&v))
         }
         "ollama" => {
@@ -643,6 +731,7 @@ async fn call_llm_with_config(
             let mut model = resolve_provider_model("ollama", &settings.llm_model);
             let resp = client
                 .post(format!("{endpoint}/api/chat"))
+                .header(reqwest::header::ACCEPT, "application/json")
                 .json(&json!({
                     "model": model,
                     "stream": false,
@@ -653,12 +742,17 @@ async fn call_llm_with_config(
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("ローカル Ollama への接続に失敗しました ({endpoint}): {}", sanitize_error_message(&e.to_string())))?;
+                .map_err(|e| format_reqwest_error_sanitized(&format!("ローカル Ollama への接続に失敗しました ({endpoint})"), &e))?;
 
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 // Model may not exist in local Ollama (e.g. "gpt-4o-mini"); query /api/tags for installed models
-                if let Ok(tags_resp) = client.get(format!("{endpoint}/api/tags")).send().await {
-                    if let Ok(tags_json) = tags_resp.json::<Value>().await {
+                if let Ok(tags_resp) = client
+                    .get(format!("{endpoint}/api/tags"))
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .send()
+                    .await
+                {
+                    if let Ok(tags_json) = read_json_response(tags_resp, "Ollama").await {
                         if let Some(first_model) = tags_json["models"]
                             .as_array()
                             .and_then(|arr| arr.first())
@@ -667,6 +761,7 @@ async fn call_llm_with_config(
                             model = first_model.to_string();
                             let retry = client
                                 .post(format!("{endpoint}/api/chat"))
+                                .header(reqwest::header::ACCEPT, "application/json")
                                 .json(&json!({
                                     "model": model,
                                     "stream": false,
@@ -677,9 +772,9 @@ async fn call_llm_with_config(
                                 }))
                                 .send()
                                 .await
-                                .map_err(|e| format!("Ollama 再試行通信エラー: {}", sanitize_error_message(&e.to_string())))?;
+                                .map_err(|e| format_reqwest_error_sanitized("Ollama 再試行通信エラー", &e))?;
                             if retry.status().is_success() {
-                                let v: Value = retry.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
+                                let v = read_json_response(retry, "Ollama").await?;
                                 return Ok(v["message"]["content"]
                                     .as_str()
                                     .unwrap_or("")
@@ -705,12 +800,7 @@ async fn call_llm_with_config(
                 }
             }
 
-            if !resp.status().is_success() {
-                let s = resp.status();
-                let b = sanitize_error_message(&resp.text().await.unwrap_or_default());
-                return Err(format!("Ollama エラー ({s}): {b}"));
-            }
-            let v: Value = resp.json().await.map_err(|e| format!("応答解析失敗: {e}"))?;
+            let v = read_json_response(resp, "Ollama").await?;
             Ok(v["message"]["content"]
                 .as_str()
                 .unwrap_or("")
@@ -952,21 +1042,18 @@ fn strip_html_tags(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_sentence_excerpt(text: &str, query_lower: &str) -> String {
+fn extract_sentence_excerpt(text: &str, query: &str) -> String {
     let clean = strip_html_tags(text);
     let sentences: Vec<&str> = clean
         .split(['。', '！', '？', '\n'])
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let terms: Vec<&str> = query_lower
-        .split_whitespace()
-        .filter(|w| !w.is_empty())
-        .collect();
-    if !terms.is_empty() {
+    let terms = extract_query_terms(query);
+    if !terms.phrases.is_empty() || !terms.subterms.is_empty() || !terms.bigrams.is_empty() {
         for s in &sentences {
             let s_low = s.to_lowercase();
-            if terms.iter().any(|w| s_low.contains(w)) {
+            if citation_matches_text(&s_low, &terms) {
                 let mut res: String = s.chars().take(200).collect();
                 if !res.ends_with('。') {
                     res.push('。');
@@ -1231,11 +1318,588 @@ fn infer_local_chat_actions(notes: &[Note], folders: &[Folder], question: &str) 
     specs
 }
 
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    for (idx, _) in haystack_lower.match_indices(word) {
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + word.len();
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_bulk_instruction(question: &str) -> bool {
     let q = question.to_lowercase();
-    ["すべて", "全部", "全て", "一括", "全部の", "all "]
+    ["すべて", "全部", "全て", "一括", "何件", "一覧", "件数", "リスト"]
         .iter()
         .any(|needle| q.contains(needle))
+        || ["all", "count", "how many"]
+            .iter()
+            .any(|word| contains_ascii_word(&q, word))
+}
+
+const MAX_EXPANDED_NOTES: usize = 16;
+const MAX_NOTE_CONTEXT_CHARS: usize = 6_000;
+const MAX_TOTAL_CONTEXT_CHARS: usize = 48_000;
+
+struct QueryTerms {
+    phrases: Vec<String>,
+    subterms: Vec<String>,
+    bigrams: Vec<(String, bool)>,
+}
+
+fn is_hiragana(ch: char) -> bool {
+    ('\u{3040}'..='\u{309F}').contains(&ch)
+}
+
+fn is_match_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '。' | '、'
+                | '？'
+                | '?'
+                | '！'
+                | '!'
+                | '・'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '/'
+                | '\\'
+                | ','
+                | ':'
+                | '：'
+                | ';'
+                | '；'
+                | '"'
+                | '\''
+                | '`'
+        )
+}
+
+fn is_jp_particle(ch: char) -> bool {
+    matches!(
+        ch,
+        'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'も' | 'へ' | 'や' | 'か'
+    )
+}
+
+fn extract_query_terms(question: &str) -> QueryTerms {
+    let mut phrase_set = HashSet::new();
+    let mut subterm_set = HashSet::new();
+    let mut bigram_set = HashSet::new();
+
+    let q_lower = question.to_lowercase();
+    for raw_chunk in q_lower.split(is_match_delimiter) {
+        let chunk = raw_chunk.trim();
+        if chunk.is_empty() {
+            continue;
+        }
+        if chunk.chars().count() >= 2 {
+            phrase_set.insert(chunk.to_string());
+        }
+        for part in chunk.split(is_jp_particle) {
+            let p = part.trim();
+            if p.chars().count() >= 2 && !phrase_set.contains(p) {
+                subterm_set.insert(p.to_string());
+            }
+        }
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                if i - start >= 2 {
+                    let ascii_run: String = chars[start..i].iter().collect();
+                    if !phrase_set.contains(&ascii_run) {
+                        subterm_set.insert(ascii_run);
+                    }
+                }
+            } else if chars[i].is_alphanumeric() {
+                let start = i;
+                while i < chars.len() && chars[i].is_alphanumeric() && !chars[i].is_ascii() {
+                    i += 1;
+                }
+                for win in chars[start..i].windows(2) {
+                    let bg: String = win.iter().collect();
+                    let has_non_hiragana = win.iter().any(|c| !is_hiragana(*c));
+                    bigram_set.insert((bg, has_non_hiragana));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    QueryTerms {
+        phrases: phrase_set.into_iter().collect(),
+        subterms: subterm_set.into_iter().collect(),
+        bigrams: bigram_set.into_iter().collect(),
+    }
+}
+
+fn score_field(
+    text_lower: &str,
+    terms: &QueryTerms,
+    phrase_w: usize,
+    sub_w: usize,
+    bg_w: usize,
+) -> usize {
+    if text_lower.is_empty() {
+        return 0;
+    }
+    let mut score = 0usize;
+    for p in &terms.phrases {
+        if text_lower.contains(p.as_str()) {
+            score += phrase_w;
+        }
+    }
+    for s in &terms.subterms {
+        if text_lower.contains(s.as_str()) {
+            score += sub_w;
+        }
+    }
+    for (bg, has_non_hiragana) in &terms.bigrams {
+        if text_lower.contains(bg.as_str()) {
+            score += if *has_non_hiragana { bg_w } else { 1 };
+        }
+    }
+    score
+}
+
+fn citation_matches_text(text_lower: &str, terms: &QueryTerms) -> bool {
+    if text_lower.is_empty() {
+        return false;
+    }
+    terms.phrases.iter().any(|p| text_lower.contains(p.as_str()))
+        || terms.subterms.iter().any(|s| text_lower.contains(s.as_str()))
+        || terms
+            .bigrams
+            .iter()
+            .any(|(bg, has_non_hiragana)| *has_non_hiragana && text_lower.contains(bg.as_str()))
+}
+
+pub(crate) fn rank_notes_for_question(notes: &[Note], question: &str) -> Vec<usize> {
+    let terms = extract_query_terms(question);
+    let has_terms =
+        !terms.phrases.is_empty() || !terms.subterms.is_empty() || !terms.bigrams.is_empty();
+    let mut scored: Vec<(usize, usize)> = notes
+        .iter()
+        .enumerate()
+        .map(|(idx, note)| {
+            if !has_terms {
+                return (idx, 0);
+            }
+            let mut score = 0usize;
+            score += score_field(&note.title.to_lowercase(), &terms, 10, 6, 3);
+            if !note.tags.is_empty() {
+                score += score_field(&note.tags.join(" ").to_lowercase(), &terms, 8, 5, 2);
+            }
+            if !note.decisions.is_empty() {
+                score += score_field(&note.decisions.join(" ").to_lowercase(), &terms, 7, 4, 2);
+            }
+            if !note.action_items.is_empty() {
+                let actions_text = note
+                    .action_items
+                    .iter()
+                    .map(|a| format!("{} {}", a.text, a.assignee))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+                score += score_field(&actions_text, &terms, 7, 4, 2);
+            }
+            score += score_field(&note.summary.to_lowercase(), &terms, 6, 3, 2);
+            if !note.manual_notes.trim().is_empty() {
+                let memo = strip_html_tags(&note.manual_notes).to_lowercase();
+                score += score_field(&memo, &terms, 5, 3, 1);
+            }
+            if !note.segments.is_empty() {
+                let transcript = note
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+                score += score_field(&transcript, &terms, 4, 2, 1);
+            }
+            (idx, score)
+        })
+        .collect();
+    scored.sort_by(|&(idx_a, score_a), &(idx_b, score_b)| {
+        score_b
+            .cmp(&score_a)
+            .then_with(|| notes[idx_b].created_at.cmp(&notes[idx_a].created_at))
+            .then_with(|| notes[idx_b].updated_at.cmp(&notes[idx_a].updated_at))
+            .then_with(|| idx_a.cmp(&idx_b))
+    });
+    scored.into_iter().map(|(idx, _)| idx).collect()
+}
+
+fn note_timestamp_prefix(created_at: &str) -> String {
+    let trimmed = created_at.trim();
+    if trimmed.is_empty() {
+        return "日時不明".to_string();
+    }
+    if trimmed.len() >= 16
+        && trimmed.as_bytes().get(10) == Some(&b'T')
+        && trimmed.is_char_boundary(10)
+        && trimmed.is_char_boundary(16)
+    {
+        return format!("{} {}", &trimmed[..10], &trimmed[11..16]);
+    }
+    trimmed.chars().take(19).collect()
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("\n…（以下省略）\n");
+    out
+}
+
+pub(crate) struct ChatPromptBundle {
+    pub(crate) system: String,
+    pub(crate) user: String,
+    pub(crate) citations: Vec<ChatCitation>,
+}
+
+pub(crate) fn build_chat_prompts(
+    notes: &[Note],
+    folders: &[Folder],
+    question: &str,
+    unhydrated_ids: &HashSet<String>,
+) -> ChatPromptBundle {
+    let mut citations = Vec::new();
+    let mut context = String::new();
+    let trivial_query = is_greeting_or_trivial_query(question);
+    let terms = extract_query_terms(question);
+    let ranked_indices = rank_notes_for_question(notes, question);
+    let bulk = is_bulk_instruction(question);
+
+    let mut total_context_chars = 0usize;
+    let mut expanded_loaded_count = 0usize;
+    let mut expanded_order: Vec<usize> = Vec::new();
+
+    for &idx in ranked_indices.iter().take(MAX_EXPANDED_NOTES) {
+        let remaining = MAX_TOTAL_CONTEXT_CHARS.saturating_sub(total_context_chars);
+        if remaining < 200 {
+            break;
+        }
+        let note = &notes[idx];
+        let unhydrated = unhydrated_ids.contains(&note.id);
+        let note_title = if note.title.trim().is_empty() {
+            "無題のノート".to_string()
+        } else {
+            note.title.clone()
+        };
+        let folder_name = folders
+            .iter()
+            .find(|f| f.id == note.folder_id)
+            .map(|f| f.name.as_str())
+            .unwrap_or("一般");
+        let created_display = if note.created_at.trim().is_empty() {
+            "日時不明"
+        } else {
+            note.created_at.trim()
+        };
+        let mut block = format!(
+            "\n=== ノート: {} (ref:{}, カテゴリ: {}, 作成日時: {}) ===\n",
+            note_title, note.id, folder_name, created_display
+        );
+        if unhydrated {
+            block.push_str("[クラウド未取得・取得失敗のため本文・要約・文字起こしを確認できません]\n");
+        }
+        if !note.tags.is_empty() {
+            block.push_str(&format!("[タグ] {}\n", note.tags.join(", ")));
+        }
+        if !note.participants.is_empty() {
+            block.push_str(&format!("[参加者] {}\n", note.participants.join(", ")));
+        }
+        if !note.summary.trim().is_empty() {
+            let summary_trimmed = note.summary.trim();
+            block.push_str(&format!("[要約] {summary_trimmed}\n"));
+            if !trivial_query
+                && citations.len() < 8
+                && citation_matches_text(&summary_trimmed.to_lowercase(), &terms)
+            {
+                citations.push(ChatCitation {
+                    note_id: note.id.clone(),
+                    note_title: note_title.clone(),
+                    timestamp: "要約".to_string(),
+                    excerpt: extract_sentence_excerpt(summary_trimmed, question),
+                });
+            }
+        }
+        if !note.decisions.is_empty() {
+            block.push_str("[決定事項]\n");
+            for d in &note.decisions {
+                let d_trimmed = d.trim();
+                if !d_trimmed.is_empty() {
+                    block.push_str(&format!("- {d_trimmed}\n"));
+                }
+            }
+        }
+        if !note.action_items.is_empty() {
+            block.push_str("[アクション項目]\n");
+            for a in &note.action_items {
+                let status = if a.done { "完了" } else { "未完了" };
+                if a.assignee.trim().is_empty() {
+                    block.push_str(&format!("- {}（{status}）\n", a.text.trim()));
+                } else {
+                    block.push_str(&format!(
+                        "- {}（担当: {} / {status}）\n",
+                        a.text.trim(),
+                        a.assignee.trim()
+                    ));
+                }
+            }
+        }
+        if !note.manual_notes.trim().is_empty() {
+            let clean_memo = strip_html_tags(&note.manual_notes);
+            if !clean_memo.is_empty() {
+                block.push_str(&format!("[メモ] {clean_memo}\n"));
+                if !trivial_query
+                    && citations.len() < 8
+                    && (citation_matches_text(&clean_memo.to_lowercase(), &terms)
+                        || note.segments.is_empty())
+                {
+                    citations.push(ChatCitation {
+                        note_id: note.id.clone(),
+                        note_title: note_title.clone(),
+                        timestamp: "メモ".to_string(),
+                        excerpt: extract_sentence_excerpt(&clean_memo, question),
+                    });
+                }
+            }
+        }
+        if !note.follow_up_draft.trim().is_empty() {
+            block.push_str(&format!(
+                "[フォローアップ下書き] {}\n",
+                note.follow_up_draft.trim()
+            ));
+        }
+        for seg in &note.segments {
+            let ts = format_ms(seg.start_ms);
+            block.push_str(&format!("[{ts}] {}: {}\n", seg.speaker, seg.text));
+            if !trivial_query
+                && citations.len() < 8
+                && (citation_matches_text(&seg.text.to_lowercase(), &terms)
+                    || note.segments.len() <= 3)
+            {
+                citations.push(ChatCitation {
+                    note_id: note.id.clone(),
+                    note_title: note_title.clone(),
+                    timestamp: ts,
+                    excerpt: extract_sentence_excerpt(&seg.text, question),
+                });
+            }
+        }
+        let per_note_budget = remaining.min(MAX_NOTE_CONTEXT_CHARS);
+        let final_block = truncate_with_ellipsis(&block, per_note_budget);
+        total_context_chars += final_block.chars().count();
+        context.push_str(&final_block);
+        expanded_order.push(idx);
+        if !unhydrated {
+            expanded_loaded_count += 1;
+        }
+    }
+
+    if citations.is_empty() && !trivial_query {
+        for &idx in expanded_order.iter().take(4) {
+            let note = &notes[idx];
+            let note_title = if note.title.trim().is_empty() {
+                "無題のノート".to_string()
+            } else {
+                note.title.clone()
+            };
+            if let Some(seg) = note.segments.first() {
+                citations.push(ChatCitation {
+                    note_id: note.id.clone(),
+                    note_title,
+                    timestamp: format_ms(seg.start_ms),
+                    excerpt: extract_sentence_excerpt(&seg.text, question),
+                });
+            } else if !note.summary.trim().is_empty() {
+                citations.push(ChatCitation {
+                    note_id: note.id.clone(),
+                    note_title,
+                    timestamp: "要約".to_string(),
+                    excerpt: extract_sentence_excerpt(&note.summary, question),
+                });
+            } else if !note.manual_notes.trim().is_empty() {
+                citations.push(ChatCitation {
+                    note_id: note.id.clone(),
+                    note_title,
+                    timestamp: "メモ".to_string(),
+                    excerpt: extract_sentence_excerpt(&note.manual_notes, question),
+                });
+            }
+        }
+    }
+
+    let summary_limit = if bulk || notes.len() <= 20 { 240 } else { 120 };
+    let all_notes_index = notes
+        .iter()
+        .map(|note| {
+            let ts = note_timestamp_prefix(&note.created_at);
+            let title = if note.title.trim().is_empty() {
+                "無題のノート"
+            } else {
+                note.title.trim()
+            };
+            let folder_name = folders
+                .iter()
+                .find(|f| f.id == note.folder_id)
+                .map(|f| f.name.as_str())
+                .unwrap_or("一般");
+            let unhydrated = unhydrated_ids.contains(&note.id);
+            let mut meta_parts: Vec<String> = Vec::new();
+            if unhydrated {
+                meta_parts.push("[クラウド未取得/取得失敗]".to_string());
+            }
+            let summary_trimmed = note.summary.trim();
+            if !summary_trimmed.is_empty() {
+                let summary_len = summary_trimmed.chars().count();
+                let flat: String = summary_trimmed
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let snippet = if flat.chars().count() > summary_limit {
+                    let mut s: String = flat.chars().take(summary_limit).collect();
+                    s.push('…');
+                    s
+                } else {
+                    flat
+                };
+                meta_parts.push(format!("要約あり({summary_len}文字): {snippet}"));
+            } else if !unhydrated {
+                meta_parts.push("要約なし".to_string());
+            }
+            if !note.segments.is_empty() {
+                meta_parts.push(format!("文字起こしあり({}件)", note.segments.len()));
+            } else if !unhydrated {
+                meta_parts.push("文字起こしなし".to_string());
+            }
+            if !strip_html_tags(&note.manual_notes).is_empty() {
+                meta_parts.push("メモあり".to_string());
+            }
+            if !note.decisions.is_empty() {
+                meta_parts.push(format!("決定事項{}件", note.decisions.len()));
+            }
+            if !note.action_items.is_empty() {
+                meta_parts.push(format!("アクション{}件", note.action_items.len()));
+            }
+            format!(
+                "- [{ts}] {title} (ref:{}, カテゴリ:{folder_name}, {})",
+                note.id,
+                meta_parts.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let unhydrated_count = notes
+        .iter()
+        .filter(|n| unhydrated_ids.contains(&n.id))
+        .count();
+    let omitted_count = notes
+        .len()
+        .saturating_sub(expanded_loaded_count + unhydrated_count);
+    let header = format!(
+        "対象ノート総数: {}件（本文展開: {}件 / 本文未展開: {}件 / クラウド未取得・取得失敗: {}件）",
+        notes.len(),
+        expanded_loaded_count,
+        omitted_count,
+        unhydrated_count
+    );
+
+    let folder_list = folders
+        .iter()
+        .map(|f| format!("- {} (ref:{})", f.name, f.id))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let citation_list = if citations.is_empty() {
+        "（引用候補なし）".to_string()
+    } else {
+        citations
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("[{}] {} ({}): {}", i + 1, c.note_title, c.timestamp, c.excerpt))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let sys = r#"あなたは Notelet の検索・編集エージェントアシスタントです。
+以下のルールを厳密に守ってください：
+
+1. **思考プロセスの出力**:
+   回答の先頭に `<think>...</think>` タグを置き、その中に簡潔な思考プロセス（どのノート・情報を見てどう判断したか）を日本語で書いてください。その後にユーザー向けの回答を書いてください。
+
+2. **内部IDを回答に出力しない**:
+   回答本文や思考プロセスの中で、`ID: personal`、`フォルダID: personal`、`note-...`、`folder-...`、`ref:...` のようなシステム内部IDを絶対にユーザーに見せないでください。必ず人間が読むノートタイトルやカテゴリ名（例：「一般」「会議」）のみを使ってください。
+
+3. **インライン引用印の付与（必要な場合のみ）**:
+   ノートの具体的な事実・発言を引用して回答する場合のみ、根拠となった引用番号（`[1]`, `[2]` 等）を該当する文章や箇条書きの文末に付けてください。挨拶・一般的な会話・操作完了報告など、ノートの引用が不要な回答には `[1]` 等を一切付けないでください。
+
+4. **件数・一覧は「対象ノート総数」「全ノート一覧」を基準に答える**:
+   ノートの件数・有無・一覧を尋ねられた場合は、必ず `対象ノート総数` と `全ノート一覧` に基づいて正確に数えて回答してください。`参照ノート` に本文展開された件数だけを総数として答えてはいけません。
+
+5. **未取得・取得失敗・未展開ノートを「存在しない」と断定しない**:
+   `[クラウド未取得/取得失敗]`・`未取得`・`取得失敗`・`未展開` と示されているノートについて、「要約がない」「文字起こしがない」「内容が空」と絶対に断定しないでください。取得・展開できていないため確認できない旨を正確に伝えてください。
+
+6. **Notelet データ操作アクション**:
+   ユーザーからノートのタイトル訂正・カテゴリ（フォルダ）の作成/変更/移動/削除・要約/メモの書き換え・話者名変更・アクション項目追加・ノート作成/削除などの操作依頼があった場合は、回答の最後に次のコードブロック形式で JSON アクション配列を出力してください（操作依頼がない場合は出力不要です）：
+```notelet-actions
+[
+  {"type": "rename_note", "note_id": "対象ref", "title": "新しいタイトル"},
+  {"type": "move_note_folder", "note_id": "対象ref", "folder_name": "カテゴリ名"},
+  {"type": "create_folder", "name": "新しいカテゴリ名"},
+  {"type": "rename_folder", "folder_id": "対象ref", "name": "新しいカテゴリ名"},
+  {"type": "delete_folder", "folder_id": "対象ref"},
+  {"type": "update_summary", "note_id": "対象ref", "summary": "新しい要約"},
+  {"type": "update_manual_notes", "note_id": "対象ref", "manual_notes": "新しいメモ"},
+  {"type": "rename_speaker", "note_id": "対象ref", "from_speaker": "旧話者名", "to_speaker": "新話者名"},
+  {"type": "add_action_item", "note_id": "対象ref", "text": "タスク内容", "assignee": "担当者"},
+  {"type": "create_note", "title": "新規タイトル", "folder_name": "カテゴリ名", "summary": "要約"},
+  {"type": "delete_note", "note_id": "対象ref"}
+]
+```
+
+7. **一括操作は全件出力（最重要）**:
+   「すべて」「全部」「一括」「全て」などの指示では、下の「全ノート一覧」を必ず最初から最後まで確認し、条件に合うノートを1件も省略せず、ノートごとにアクションを出力してください。該当が10件なら10件、30件なら30件です。「代表例のみ」「いくつか」は禁止です。タイトルだけで判断せず、要約も読んで関連性を判断してください。該当ノートが既に移動先に入っている場合はそのノートのアクションを出さないでください。
+
+8. **フォルダ作成を伴う一括移動**:
+   移動先のカテゴリが存在しない場合は、最初に create_folder を1つ出力し、その後に該当ノートすべての move_note_folder を続けてください。"#
+        .to_string();
+
+    let user = format!(
+        "質問・指示: {question}\n\n{header}\n\n利用可能なカテゴリ:\n{folder_list}\n\n引用候補番号:\n{citation_list}\n\n全ノート一覧（省略禁止。一括操作・件数確認では全件を確認）:\n{all_notes_index}\n\n参照ノート（本文・要約・メタデータ、関連度順・上限{MAX_EXPANDED_NOTES}件）:\n{context}"
+    );
+
+    ChatPromptBundle {
+        system: sys,
+        user,
+        citations,
+    }
 }
 
 fn is_greeting_or_trivial_query(question: &str) -> bool {
@@ -1333,17 +1997,31 @@ pub async fn chat_with_notes_and_actions(
     folders: &[Folder],
     question: &str,
 ) -> Result<(ChatAnswer, Vec<ChatActionSpec>), String> {
-    chat_with_notes_and_actions_with_config(
+    let empty_unhydrated = HashSet::new();
+    chat_with_notes_and_actions_with_hydration(settings, notes, folders, question, &empty_unhydrated)
+        .await
+}
+
+pub async fn chat_with_notes_and_actions_with_hydration(
+    settings: &AppSettings,
+    notes: &[Note],
+    folders: &[Folder],
+    question: &str,
+    unhydrated_ids: &HashSet<String>,
+) -> Result<(ChatAnswer, Vec<ChatActionSpec>), String> {
+    chat_with_notes_and_actions_with_config_and_hydration(
         settings,
         notes,
         folders,
         question,
         &LlmEndpoints::default(),
         None,
+        unhydrated_ids,
     )
     .await
 }
 
+#[cfg(test)]
 async fn chat_with_notes_and_actions_with_config(
     settings: &AppSettings,
     notes: &[Note],
@@ -1352,151 +2030,31 @@ async fn chat_with_notes_and_actions_with_config(
     endpoints: &LlmEndpoints,
     key_override: Option<&str>,
 ) -> Result<(ChatAnswer, Vec<ChatActionSpec>), String> {
-    let mut citations = Vec::new();
-    let mut context = String::new();
-    let q_lower = question.to_lowercase();
+    let empty_unhydrated = HashSet::new();
+    chat_with_notes_and_actions_with_config_and_hydration(
+        settings,
+        notes,
+        folders,
+        question,
+        endpoints,
+        key_override,
+        &empty_unhydrated,
+    )
+    .await
+}
+
+async fn chat_with_notes_and_actions_with_config_and_hydration(
+    settings: &AppSettings,
+    notes: &[Note],
+    folders: &[Folder],
+    question: &str,
+    endpoints: &LlmEndpoints,
+    key_override: Option<&str>,
+    unhydrated_ids: &HashSet<String>,
+) -> Result<(ChatAnswer, Vec<ChatActionSpec>), String> {
     let trivial_query = is_greeting_or_trivial_query(question);
-
-    for note in notes.iter().take(16) {
-        let note_title = if note.title.trim().is_empty() {
-            "無題のノート".to_string()
-        } else {
-            note.title.clone()
-        };
-        let folder_name = folders
-            .iter()
-            .find(|f| f.id == note.folder_id)
-            .map(|f| f.name.as_str())
-            .unwrap_or("一般");
-        context.push_str(&format!(
-            "\n=== ノート: {} (ref:{}, カテゴリ: {}) ===\n",
-            note_title,
-            note.id,
-            folder_name
-        ));
-        if !note.summary.trim().is_empty() {
-            context.push_str(&format!("[要約] {}\n", note.summary.trim()));
-            if !trivial_query
-                && citations.len() < 8
-                && q_lower
-                    .split_whitespace()
-                    .any(|w| !w.is_empty() && note.summary.to_lowercase().contains(w))
-            {
-                citations.push(ChatCitation {
-                    note_id: note.id.clone(),
-                    note_title: note_title.clone(),
-                    timestamp: "要約".to_string(),
-                    excerpt: extract_sentence_excerpt(&note.summary, &q_lower),
-                });
-            }
-        }
-        if !note.manual_notes.trim().is_empty() {
-            let clean_memo = strip_html_tags(&note.manual_notes);
-            context.push_str(&format!("[メモ] {}\n", clean_memo));
-            if !trivial_query
-                && citations.len() < 8
-                && (q_lower
-                    .split_whitespace()
-                    .any(|w| !w.is_empty() && clean_memo.to_lowercase().contains(w))
-                    || note.segments.is_empty())
-            {
-                citations.push(ChatCitation {
-                    note_id: note.id.clone(),
-                    note_title: note_title.clone(),
-                    timestamp: "メモ".to_string(),
-                    excerpt: extract_sentence_excerpt(&clean_memo, &q_lower),
-                });
-            }
-        }
-        for seg in &note.segments {
-            let ts = format_ms(seg.start_ms);
-            context.push_str(&format!("[{ts}] {}: {}\n", seg.speaker, seg.text));
-            if !trivial_query
-                && citations.len() < 8
-                && (q_lower
-                    .split_whitespace()
-                    .any(|w| !w.is_empty() && seg.text.to_lowercase().contains(w))
-                    || note.segments.len() <= 3)
-            {
-                citations.push(ChatCitation {
-                    note_id: note.id.clone(),
-                    note_title: note_title.clone(),
-                    timestamp: ts,
-                    excerpt: extract_sentence_excerpt(&seg.text, &q_lower),
-                });
-            }
-        }
-    }
-
-    if citations.is_empty() && !trivial_query {
-        for note in notes.iter().take(4) {
-            let note_title = if note.title.trim().is_empty() {
-                "無題のノート".to_string()
-            } else {
-                note.title.clone()
-            };
-            if let Some(seg) = note.segments.first() {
-                citations.push(ChatCitation {
-                    note_id: note.id.clone(),
-                    note_title,
-                    timestamp: format_ms(seg.start_ms),
-                    excerpt: extract_sentence_excerpt(&seg.text, &q_lower),
-                });
-            } else if !note.summary.trim().is_empty() {
-                citations.push(ChatCitation {
-                    note_id: note.id.clone(),
-                    note_title,
-                    timestamp: "要約".to_string(),
-                    excerpt: extract_sentence_excerpt(&note.summary, &q_lower),
-                });
-            } else if !note.manual_notes.trim().is_empty() {
-                citations.push(ChatCitation {
-                    note_id: note.id.clone(),
-                    note_title,
-                    timestamp: "メモ".to_string(),
-                    excerpt: extract_sentence_excerpt(&note.manual_notes, &q_lower),
-                });
-            }
-        }
-    }
-
-    let all_notes_index = if is_bulk_instruction(question) {
-        notes
-            .iter()
-            .map(|note| {
-                let title = if note.title.trim().is_empty() {
-                    "無題のノート"
-                } else {
-                    note.title.trim()
-                };
-                let folder_name = folders
-                    .iter()
-                    .find(|f| f.id == note.folder_id)
-                    .map(|f| f.name.as_str())
-                    .unwrap_or("一般");
-                let summary: String = note
-                    .summary
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(240)
-                    .collect();
-                let summary_label = if summary.is_empty() {
-                    "要約なし".to_string()
-                } else {
-                    format!("要約: {summary}")
-                };
-                format!(
-                    "- {title} (ref:{}, カテゴリ: {folder_name}, {summary_label})",
-                    note.id
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        String::new()
-    };
+    let prompts = build_chat_prompts(notes, folders, question, unhydrated_ids);
+    let citations = prompts.citations;
 
     if !is_llm_provider_configured(settings) {
         let specs = infer_local_chat_actions(notes, folders, question);
@@ -1538,64 +2096,15 @@ async fn chat_with_notes_and_actions_with_config(
         ));
     }
 
-    let folder_list = folders
-        .iter()
-        .map(|f| format!("- {} (ref:{})", f.name, f.id))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let citation_list = if citations.is_empty() {
-        "（引用候補なし）".to_string()
-    } else {
-        citations
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("[{}] {} ({}): {}", i + 1, c.note_title, c.timestamp, c.excerpt))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let sys = r#"あなたは Notelet の検索・編集エージェントアシスタントです。
-以下のルールを厳密に守ってください：
-
-1. **思考プロセスの出力**:
-   回答の先頭に `<think>...</think>` タグを置き、その中に簡潔な思考プロセス（どのノート・情報を見てどう判断したか）を日本語で書いてください。その後にユーザー向けの回答を書いてください。
-
-2. **内部IDを回答に出力しない**:
-   回答本文や思考プロセスの中で、`ID: personal`、`フォルダID: personal`、`note-...`、`folder-...`、`ref:...` のようなシステム内部IDを絶対にユーザーに見せないでください。必ず人間が読むノートタイトルやカテゴリ名（例：「一般」「会議」）のみを使ってください。
-
-3. **インライン引用印の付与（必要な場合のみ）**:
-   ノートの具体的な事実・発言を引用して回答する場合のみ、根拠となった引用番号（`[1]`, `[2]` 等）を該当する文章や箇条書きの文末に付けてください。挨拶・一般的な会話・操作完了報告など、ノートの引用が不要な回答には `[1]` 等を一切付けないでください。
-
-4. **Notelet データ操作アクション**:
-   ユーザーからノートのタイトル訂正・カテゴリ（フォルダ）の作成/変更/移動/削除・要約/メモの書き換え・話者名変更・アクション項目追加・ノート作成/削除などの操作依頼があった場合は、回答の最後に次のコードブロック形式で JSON アクション配列を出力してください（操作依頼がない場合は出力不要です）：
-```notelet-actions
-[
-  {"type": "rename_note", "note_id": "対象ref", "title": "新しいタイトル"},
-  {"type": "move_note_folder", "note_id": "対象ref", "folder_name": "カテゴリ名"},
-  {"type": "create_folder", "name": "新しいカテゴリ名"},
-  {"type": "rename_folder", "folder_id": "対象ref", "name": "新しいカテゴリ名"},
-  {"type": "delete_folder", "folder_id": "対象ref"},
-  {"type": "update_summary", "note_id": "対象ref", "summary": "新しい要約"},
-  {"type": "update_manual_notes", "note_id": "対象ref", "manual_notes": "新しいメモ"},
-  {"type": "rename_speaker", "note_id": "対象ref", "from_speaker": "旧話者名", "to_speaker": "新話者名"},
-  {"type": "add_action_item", "note_id": "対象ref", "text": "タスク内容", "assignee": "担当者"},
-  {"type": "create_note", "title": "新規タイトル", "folder_name": "カテゴリ名", "summary": "要約"},
-  {"type": "delete_note", "note_id": "対象ref"}
-]
-```
-
-5. **一括操作は全件出力（最重要）**:
-   「すべて」「全部」「一括」「全て」などの指示では、下の「全ノート一覧」を必ず最初から最後まで確認し、条件に合うノートを1件も省略せず、ノートごとにアクションを出力してください。該当が10件なら10件、30件なら30件です。「代表例のみ」「いくつか」は禁止です。タイトルだけで判断せず、要約も読んで関連性を判断してください。該当ノートが既に移動先に入っている場合はそのノートのアクションを出さないでください。
-
-6. **フォルダ作成を伴う一括移動**:
-   移動先のカテゴリが存在しない場合は、最初に create_folder を1つ出力し、その後に該当ノートすべての move_note_folder を続けてください。
-```"#;
-
-    let user = format!(
-        "質問・指示: {question}\n\n利用可能なカテゴリ:\n{folder_list}\n\n引用候補番号:\n{citation_list}\n\n全ノート一覧（省略禁止。一括操作では全件を確認）:\n{all_notes_index}\n\n参照ノート（本文・要約）:\n{context}"
-    );
-    let raw_answer =
-        call_llm_with_config(settings, sys, &user, endpoints, key_override, Some(8192)).await?;
+    let raw_answer = call_llm_with_config(
+        settings,
+        &prompts.system,
+        &prompts.user,
+        endpoints,
+        key_override,
+        Some(8192),
+    )
+    .await?;
     if raw_answer.trim().is_empty() {
         return Err(
             "LLM から空の応答が返されました。モデル設定やプロバイダーの応答制限を確認してください。"
@@ -1659,28 +2168,46 @@ pub async fn test_llm_connection(settings: &AppSettings) -> Result<String, Strin
 }
 
 pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>, String> {
+    list_available_models_with_key(settings, None).await
+}
+
+async fn list_available_models_with_key(
+    settings: &AppSettings,
+    key_override: Option<&str>,
+) -> Result<Vec<String>, String> {
     if !is_llm_provider_configured(settings) {
         return Ok(Vec::new());
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
+        .gzip(true)
         .build()
-        .map_err(|e| format!("HTTP client: {e}"))?;
+        .map_err(|e| format_reqwest_error_sanitized("HTTPクライアント初期化失敗", &e))?;
     match settings.llm_provider.as_str() {
         "openai" => {
-            let key = match secrets::get_secret("llm_openai_api_key")? {
-                Some(k) => Some(k),
-                None => secrets::get_secret("openai_api_key")?,
-            }
-            .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?;
+            let key = match key_override {
+                Some(k) if !clean_bearer_key(k).is_empty() => clean_bearer_key(k),
+                Some(_) => return Err("OpenAI APIキーが未設定です。".to_string()),
+                None => match secrets::get_secret("llm_openai_api_key")? {
+                    Some(k) => Some(k),
+                    None => secrets::get_secret("openai_api_key")?,
+                }
+                .ok_or_else(|| "OpenAI APIキーが未設定です。".to_string())?,
+            };
             let base = settings.llm_endpoint.trim();
             let url = if base.is_empty() {
                 "https://api.openai.com/v1/models".to_string()
             } else {
                 format!("{}/models", base.trim_end_matches('/'))
             };
-            let resp = client.get(url).bearer_auth(key.trim()).send().await.map_err(|e| format!("{e}"))?;
-            let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+            let resp = client
+                .get(url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .bearer_auth(key.trim())
+                .send()
+                .await
+                .map_err(|e| format_reqwest_error_sanitized("OpenAI モデル一覧通信エラー", &e))?;
+            let v = read_json_response(resp, "OpenAI API").await?;
             let mut models: Vec<String> = v["data"]
                 .as_array()
                 .map(|arr| {
@@ -1704,10 +2231,11 @@ pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>
                 };
                 let resp = client
                     .get(format!("{endpoint}/api/tags"))
+                    .header(reqwest::header::ACCEPT, "application/json")
                     .send()
                     .await
-                    .map_err(|e| format!("Ollama: {e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+                    .map_err(|e| format_reqwest_error_sanitized("Ollama モデル一覧通信エラー", &e))?;
+                let v = read_json_response(resp, "Ollama").await?;
                 let mut models: Vec<String> = v["models"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect())
@@ -1716,13 +2244,21 @@ pub async fn list_available_models(settings: &AppSettings) -> Result<Vec<String>
                 Ok(models)
             } else {
                 let url = format!("{}/models", raw_ep.trim_end_matches('/'));
-                let key = secrets::get_secret("llm_openai_compatible_api_key")?.unwrap_or_default();
-                let mut req = client.get(url);
+                let key = match key_override {
+                    Some(k) => clean_bearer_key(k),
+                    None => secrets::get_secret("llm_openai_compatible_api_key")?.unwrap_or_default(),
+                };
+                let mut req = client
+                    .get(url)
+                    .header(reqwest::header::ACCEPT, "application/json");
                 if !key.trim().is_empty() {
                     req = req.bearer_auth(key.trim());
                 }
-                let resp = req.send().await.map_err(|e| format!("{e}"))?;
-                let v: Value = resp.json().await.map_err(|e| format!("{e}"))?;
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format_reqwest_error_sanitized("OpenAI 互換モデル一覧通信エラー", &e))?;
+                let v = read_json_response(resp, "OpenAI 互換 API").await?;
                 let mut models: Vec<String> = v["data"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
@@ -1763,10 +2299,21 @@ mod tests {
 
     impl MockLlmServer {
         async fn spawn(status: u16, body: String) -> Self {
+            Self::spawn_raw(status, "application/json", None, body.into_bytes()).await
+        }
+
+        async fn spawn_raw(
+            status: u16,
+            content_type: &str,
+            content_encoding: Option<&str>,
+            body: Vec<u8>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
             let reqs_clone = Arc::clone(&requests);
+            let ct = content_type.to_string();
+            let ce = content_encoding.map(str::to_string);
             let handle = tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut buf = vec![0u8; 16384];
@@ -1779,12 +2326,16 @@ mod tests {
                         429 => "Too Many Requests",
                         _ => "Internal Server Error",
                     };
-                    let resp = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    let encoding_header = ce
+                        .as_deref()
+                        .map(|v| format!("Content-Encoding: {v}\r\n"))
+                        .unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\n{encoding_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len(),
-                        body
                     );
-                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
                     let _ = socket.shutdown().await;
                 }
             });
@@ -2268,6 +2819,443 @@ mod tests {
 
         assert!(ans.answer.contains("ローカル検索"));
         assert_eq!(ans.citations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn llm_handles_empty_html_sse_and_malformed_200_responses_with_redaction() {
+        // 1. Empty 200 body
+        let mock_empty = MockLlmServer::spawn_raw(200, "application/json", None, Vec::new()).await;
+        let s_empty = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_empty.addr),
+        );
+        let err_empty = call_llm_with_config(&s_empty, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_empty.stop();
+        assert!(err_empty.contains("空の応答"));
+        assert!(err_empty.contains("200"));
+        assert!(err_empty.contains("application/json"));
+        assert!(!err_empty.contains("error decoding response body"));
+
+        // 2. HTML 200 body containing secret
+        let mock_html = MockLlmServer::spawn_raw(
+            200,
+            "text/html; charset=utf-8",
+            None,
+            b"<html><body>Login required for Bearer sk-htmlsecret123456</body></html>".to_vec(),
+        )
+        .await;
+        let s_html = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_html.addr),
+        );
+        let err_html = call_llm_with_config(&s_html, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_html.stop();
+        assert!(err_html.contains("HTML"));
+        assert!(err_html.contains("200"));
+        assert!(!err_html.contains("sk-htmlsecret123456"));
+        assert!(err_html.contains("[REDACTED]"));
+
+        // 3. SSE 200 body (data: ...)
+        let mock_sse = MockLlmServer::spawn_raw(
+            200,
+            "text/event-stream",
+            None,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_vec(),
+        )
+        .await;
+        let s_sse = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_sse.addr),
+        );
+        let err_sse = call_llm_with_config(&s_sse, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_sse.stop();
+        assert!(err_sse.contains("SSE"));
+        assert!(err_sse.contains("text/event-stream"));
+
+        // 4. Truncated/malformed JSON containing secret
+        let mock_bad_json = MockLlmServer::spawn_raw(
+            200,
+            "application/json",
+            None,
+            b"{\"choices\":[{\"message\":{\"content\":\"oops sk-badjsonsecret12345".to_vec(),
+        )
+        .await;
+        let s_bad = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_bad_json.addr),
+        );
+        let err_bad = call_llm_with_config(&s_bad, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_bad_json.stop();
+        assert!(err_bad.contains("応答解析失敗"));
+        assert!(err_bad.contains("200"));
+        assert!(!err_bad.contains("sk-badjsonsecret12345"));
+        assert!(err_bad.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn llm_strips_openrouter_sse_comment_prefix_and_surfaces_200_error_object() {
+        let prefixed = b": OPENROUTER PROCESSING\n\n: keepalive\n\n{\"choices\":[{\"message\":{\"content\":\"OK from OpenRouter\"}}]}".to_vec();
+        let mock_ok = MockLlmServer::spawn_raw(200, "application/json", None, prefixed).await;
+        let s_ok = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_ok.addr),
+        );
+        let text = call_llm_with_config(&s_ok, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .expect("OpenRouter keep-alive comment prefix should parse cleanly");
+        mock_ok.stop();
+        assert_eq!(text, "OK from OpenRouter");
+
+        let mock_err = MockLlmServer::spawn(
+            200,
+            json!({ "error": { "message": "upstream overloaded" } }).to_string(),
+        )
+        .await;
+        let s_err = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_err.addr),
+        );
+        let err = call_llm_with_config(&s_err, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock_err.stop();
+        assert!(err.contains("API エラー"));
+        assert!(err.contains("upstream overloaded"));
+        assert!(!err.contains("空の応答"));
+    }
+
+    #[tokio::test]
+    async fn llm_reports_decode_source_chain_for_corrupted_gzip_body() {
+        let mock = MockLlmServer::spawn_raw(
+            200,
+            "application/json",
+            Some("gzip"),
+            b"not-valid-gzip-bytes".to_vec(),
+        )
+        .await;
+        let s = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock.addr),
+        );
+        let err = call_llm_with_config(&s, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap_err();
+        mock.stop();
+        assert!(err.contains("decode"), "expected [decode] tag, got: {err}");
+        assert!(err.contains("->"), "expected source chain, got: {err}");
+        assert!(err.contains("200"));
+    }
+
+    #[tokio::test]
+    async fn llm_sends_stream_false_and_accept_json_across_providers() {
+        let openai_body = json!({ "choices": [{ "message": { "content": "hi" } }] }).to_string();
+        let mock_compat = MockLlmServer::spawn(200, openai_body.clone()).await;
+        let s_compat = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{}/v1", mock_compat.addr),
+        );
+        call_llm_with_config(&s_compat, "sys", "usr", &LlmEndpoints::default(), Some("k"), None)
+            .await
+            .unwrap();
+        let compat_req = mock_compat.requests.lock().unwrap()[0].clone();
+        mock_compat.stop();
+        assert!(compat_req.contains("\"stream\":false"));
+        assert!(compat_req.to_ascii_lowercase().contains("accept: application/json"));
+
+        let mock_openai = MockLlmServer::spawn(200, openai_body).await;
+        let s_openai = cloud_only_settings("openai", "gpt-4o-mini", "");
+        let ep_openai = LlmEndpoints {
+            openai: format!("http://{}/v1/chat/completions", mock_openai.addr),
+            ..LlmEndpoints::default()
+        };
+        call_llm_with_config(&s_openai, "sys", "usr", &ep_openai, Some("k"), None)
+            .await
+            .unwrap();
+        let openai_req = mock_openai.requests.lock().unwrap()[0].clone();
+        mock_openai.stop();
+        assert!(openai_req.contains("\"stream\":false"));
+        assert!(openai_req.to_ascii_lowercase().contains("accept: application/json"));
+
+        let mock_anthropic = MockLlmServer::spawn(
+            200,
+            json!({ "content": [{ "type": "text", "text": "hi" }] }).to_string(),
+        )
+        .await;
+        let s_anthropic = cloud_only_settings("anthropic", "claude-sonnet-5-5", "");
+        let ep_anthropic = LlmEndpoints {
+            anthropic: format!("http://{}/v1/messages", mock_anthropic.addr),
+            ..LlmEndpoints::default()
+        };
+        call_llm_with_config(&s_anthropic, "sys", "usr", &ep_anthropic, Some("k"), None)
+            .await
+            .unwrap();
+        let anthropic_req = mock_anthropic.requests.lock().unwrap()[0].clone();
+        mock_anthropic.stop();
+        assert!(anthropic_req.contains("\"stream\":false"));
+        assert!(anthropic_req.to_ascii_lowercase().contains("accept: application/json"));
+    }
+
+    #[tokio::test]
+    async fn list_available_models_returns_http_error_on_non_json_401_and_500() {
+        let mock_401 = MockLlmServer::spawn_raw(
+            401,
+            "text/html",
+            None,
+            b"<html>Unauthorized</html>".to_vec(),
+        )
+        .await;
+        let s_compat = cloud_only_settings(
+            "openai_compatible",
+            "",
+            &format!("http://{}/v1", mock_401.addr),
+        );
+        let err_401 = list_available_models_with_key(&s_compat, Some("bad-key"))
+            .await
+            .unwrap_err();
+        mock_401.stop();
+        assert!(err_401.contains("401"));
+        assert!(!err_401.contains("error decoding response body"));
+
+        let mock_500 = MockLlmServer::spawn_raw(
+            500,
+            "text/plain",
+            None,
+            b"internal failure key=AIzaModelListSecret12345".to_vec(),
+        )
+        .await;
+        let s_openai = cloud_only_settings(
+            "openai",
+            "",
+            &format!("http://{}/v1", mock_500.addr),
+        );
+        let err_500 = list_available_models_with_key(&s_openai, Some("bad-key"))
+            .await
+            .unwrap_err();
+        mock_500.stop();
+        assert!(err_500.contains("500"));
+        assert!(!err_500.contains("AIzaModelListSecret12345"));
+        assert!(err_500.contains("[REDACTED]"));
+        assert!(!err_500.contains("error decoding response body"));
+
+        let mock_ollama_500 = MockLlmServer::spawn_raw(
+            500,
+            "text/plain",
+            None,
+            b"ollama crashed".to_vec(),
+        )
+        .await;
+        let s_ollama = cloud_only_settings(
+            "ollama",
+            "",
+            &format!("http://{}", mock_ollama_500.addr),
+        );
+        let err_ollama = list_available_models_with_key(&s_ollama, None)
+            .await
+            .unwrap_err();
+        mock_ollama_500.stop();
+        assert!(err_ollama.contains("500"));
+        assert!(err_ollama.contains("ollama crashed"));
+        assert!(!err_ollama.contains("error decoding response body"));
+    }
+
+    fn make_numbered_note(idx: usize) -> Note {
+        let day = (idx % 28) + 1;
+        let month = if idx < 28 { 12 } else if idx < 56 { 11 } else { 10 };
+        Note {
+            id: format!("note-{idx:02}"),
+            title: format!("会議ノート{idx:02}"),
+            created_at: format!("2026-{month:02}-{day:02}T10:00:00Z"),
+            updated_at: format!("2026-{month:02}-{day:02}T10:00:00Z"),
+            duration_sec: 60,
+            folder_id: "personal".to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: String::new(),
+            segments: vec![TranscriptSegment {
+                id: format!("seg-{idx:02}"),
+                start_ms: 0,
+                end_ms: 5000,
+                speaker: "話者A".to_string(),
+                text: format!("定例話題{idx:02}についての進捗確認。"),
+            }],
+            summary: format!("第{idx:02}回の要約内容です。"),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: String::new(),
+            asr_provider_label: String::new(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            sync: SyncState::default(),
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+            transcribe_pending: false,
+            remote_recording: None,
+            imported_notion_page_id: None,
+        }
+    }
+
+    #[test]
+    fn is_bulk_instruction_matches_japanese_and_word_safe_english() {
+        assert!(is_bulk_instruction("何件ノートがありますか？"));
+        assert!(is_bulk_instruction("一覧を出してください"));
+        assert!(is_bulk_instruction("件数を教えて"));
+        assert!(is_bulk_instruction("リストで表示"));
+        assert!(is_bulk_instruction("全部まとめて"));
+        assert!(is_bulk_instruction("Show all notes"));
+        assert!(is_bulk_instruction("all?"));
+        assert!(is_bulk_instruction("count notes"));
+        assert!(is_bulk_instruction("how many meetings?"));
+        assert!(!is_bulk_instruction("call me later"));
+        assert!(!is_bulk_instruction("small update"));
+        assert!(!is_bulk_instruction("account settings"));
+        assert!(!is_bulk_instruction("リリース日程はいつ？"));
+    }
+
+    #[test]
+    fn build_chat_prompts_lists_all_66_notes_with_counts_and_indicators() {
+        let notes: Vec<Note> = (0..66).map(make_numbered_note).collect();
+        let folders = vec![Folder {
+            id: "personal".to_string(),
+            name: "一般".to_string(),
+            is_shared: false,
+            permission: "owner".to_string(),
+        }];
+        let prompts = build_chat_prompts(
+            &notes,
+            &folders,
+            "何件ノートがありますか？",
+            &HashSet::new(),
+        );
+
+        assert!(prompts
+            .user
+            .contains("対象ノート総数: 66件（本文展開: 16件 / 本文未展開: 50件 / クラウド未取得・取得失敗: 0件）"));
+        assert!(prompts.system.contains("対象ノート総数"));
+        assert!(prompts.system.contains("クラウド未取得/取得失敗"));
+        for idx in 0..66 {
+            let marker = format!("ref:note-{idx:02}");
+            assert!(
+                prompts.user.contains(&marker),
+                "all_notes_index must include {marker}"
+            );
+        }
+        assert!(prompts.user.contains("要約あり("));
+        assert!(prompts.user.contains("文字起こしあり(1件)"));
+    }
+
+    #[test]
+    fn build_chat_prompts_ranks_japanese_keyword_match_into_context_and_citations() {
+        let mut notes: Vec<Note> = (0..66).map(make_numbered_note).collect();
+        notes[40].created_at = "2026-01-01T00:00:00Z".to_string();
+        notes[40].title = "技術検討メモ".to_string();
+        notes[40].summary = "特に記載なし".to_string();
+        notes[40].segments = vec![TranscriptSegment {
+            id: "seg-special".to_string(),
+            start_ms: 12000,
+            end_ms: 18000,
+            speaker: "田中".to_string(),
+            text: "量子暗号ゲートウェイの導入時期を来月に決定しました。".to_string(),
+        }];
+
+        let ranked = rank_notes_for_question(&notes, "量子暗号ゲートウェイの導入時期はいつですか？");
+        assert_eq!(ranked[0], 40);
+
+        let prompts = build_chat_prompts(
+            &notes,
+            &[],
+            "量子暗号ゲートウェイの導入時期はいつですか？",
+            &HashSet::new(),
+        );
+        let ref_section = prompts
+            .user
+            .split("参照ノート（")
+            .nth(1)
+            .expect("reference notes section");
+        assert!(ref_section.contains("ref:note-40"));
+        assert!(
+            prompts.citations.iter().any(|c| c.note_id == "note-40"),
+            "expected Japanese match citation for note-40, got {:?}",
+            prompts.citations
+        );
+    }
+
+    #[test]
+    fn build_chat_prompts_marks_unhydrated_notes_and_avoids_no_summary_label() {
+        let mut note = make_numbered_note(0);
+        note.storage_mode = "cloud_only".to_string();
+        note.summary.clear();
+        note.segments.clear();
+        note.manual_notes.clear();
+
+        let mut unhydrated = HashSet::new();
+        unhydrated.insert(note.id.clone());
+
+        let prompts = build_chat_prompts(&[note], &[], "会議の内容を教えて", &unhydrated);
+        assert!(prompts
+            .user
+            .contains("対象ノート総数: 1件（本文展開: 0件 / 本文未展開: 0件 / クラウド未取得・取得失敗: 1件）"));
+        assert!(prompts.user.contains("[クラウド未取得/取得失敗]"));
+        assert!(prompts
+            .user
+            .contains("[クラウド未取得・取得失敗のため本文・要約・文字起こしを確認できません]"));
+        assert!(!prompts.user.contains("要約なし"));
+        assert!(!prompts.user.contains("文字起こしなし"));
+    }
+
+    #[test]
+    fn build_chat_prompts_includes_extended_metadata_and_truncates_huge_transcript() {
+        let mut note = make_numbered_note(0);
+        note.tags = vec!["設計".to_string(), "重要".to_string()];
+        note.participants = vec!["佐藤".to_string(), "鈴木".to_string()];
+        note.decisions = vec!["API仕様を凍結する".to_string()];
+        note.action_items = vec![ActionItem {
+            id: "act-1".to_string(),
+            text: "テスト計画を作成する".to_string(),
+            assignee: "佐藤".to_string(),
+            done: false,
+        }];
+        note.follow_up_draft = "お疲れ様です。本日の議事録を送付します。".to_string();
+        note.segments = vec![TranscriptSegment {
+            id: "seg-long".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            speaker: "佐藤".to_string(),
+            text: "あ".repeat(10_000),
+        }];
+
+        let prompts = build_chat_prompts(&[note], &[], "決定事項とアクションを教えて", &HashSet::new());
+        let ref_section = prompts
+            .user
+            .split("参照ノート（")
+            .nth(1)
+            .expect("reference notes section");
+        assert!(ref_section.contains("作成日時: 2026-12-01T10:00:00Z"));
+        assert!(ref_section.contains("[タグ] 設計, 重要"));
+        assert!(ref_section.contains("[参加者] 佐藤, 鈴木"));
+        assert!(ref_section.contains("API仕様を凍結する"));
+        assert!(ref_section.contains("テスト計画を作成する（担当: 佐藤 / 未完了）"));
+        assert!(ref_section.contains("[フォローアップ下書き] お疲れ様です。"));
+        assert!(ref_section.contains("…（以下省略）"));
     }
 }
 

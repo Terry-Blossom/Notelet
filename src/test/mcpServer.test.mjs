@@ -370,4 +370,297 @@ describe('mcp-server/index.mjs (JSON-RPC over stdio)', () => {
     expect(ids).toContain('note-old');
     expect(ids).toContain('note-shared');
   });
+
+  it('serves workspace scope on SQLite with accurate scope metadata and truncation flags', async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    writeSqliteData(dir);
+
+    const server = startServer(['--data-dir', dir, '--scope', 'workspace']);
+    servers.push(server);
+
+    const fullList = await server.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+    });
+    expect(fullList.error).toBeUndefined();
+    const fullItems = JSON.parse(fullList.result.content[0].text);
+    const fullMeta = JSON.parse(fullList.result.content[1].text);
+    expect(fullItems.map((n) => n.id)).toEqual(['note-shared', 'note-recent', 'note-old']);
+    expect(fullItems.every((n) => n.storage_mode === 'local')).toBe(true);
+    expect(fullMeta).toEqual({
+      scope: 'workspace',
+      total_in_scope: 3,
+      excluded_by_scope: 0,
+      truncated: false,
+      limit: 20,
+    });
+    expect(fullList.result._meta).toEqual(fullMeta);
+
+    const limitedList = await server.send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 2 } },
+    });
+    const limitedItems = JSON.parse(limitedList.result.content[0].text);
+    const limitedMeta = JSON.parse(limitedList.result.content[1].text);
+    expect(limitedItems).toHaveLength(2);
+    expect(limitedMeta).toEqual({
+      scope: 'workspace',
+      total_in_scope: 3,
+      excluded_by_scope: 0,
+      truncated: true,
+      limit: 2,
+    });
+    expect(limitedList.result._meta).toEqual(limitedMeta);
+  });
+
+  it('reports excluded_by_scope > 0 and scope personal_30d in metadata', async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    writeSqliteData(dir);
+
+    const server = startServer(['--data-dir', dir, '--scope', 'personal_30d']);
+    servers.push(server);
+
+    const list = await server.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+    });
+    const items = JSON.parse(list.result.content[0].text);
+    const meta = JSON.parse(list.result.content[1].text);
+    expect(items.map((n) => n.id)).toEqual(['note-recent']);
+    expect(meta).toEqual({
+      scope: 'personal_30d',
+      total_in_scope: 1,
+      excluded_by_scope: 2,
+      truncated: false,
+      limit: 20,
+    });
+    expect(list.result._meta).toEqual(meta);
+
+    const search = await server.send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'search_notes', arguments: { query: '進捗', limit: 10 } },
+    });
+    const searchMeta = JSON.parse(search.result.content[1].text);
+    expect(searchMeta).toEqual({
+      scope: 'personal_30d',
+      total_in_scope: 1,
+      total_matches: 1,
+      excluded_by_scope: 2,
+      truncated: false,
+      limit: 10,
+    });
+    expect(search.result._meta).toEqual(searchMeta);
+  });
+
+  it('surfaces cloud_only storage_mode and emits warning when local body is empty, guarding null entries', async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'notelet.db');
+    const now = new Date().toISOString();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('CREATE TABLE notes (id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT);');
+      db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      const cloudNote = {
+        id: 'note-cloud',
+        title: 'クラウド専用ノート',
+        created_at: now,
+        updated_at: now,
+        folder_id: 'personal',
+        storage_mode: 'cloud_only',
+        participants: [],
+        tags: ['cloud'],
+        summary: '',
+        decisions: [],
+        action_items: [null],
+        manual_notes: '',
+        segments: [null],
+      };
+      db.prepare('INSERT INTO notes (id, json, updated_at) VALUES (?, ?, ?)').run(
+        cloudNote.id,
+        JSON.stringify(cloudNote),
+        cloudNote.updated_at
+      );
+      db.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('folders', JSON.stringify(sampleFolders()));
+    } finally {
+      db.close();
+    }
+
+    const server = startServer(['--data-dir', dir, '--scope', 'workspace']);
+    servers.push(server);
+
+    const list = await server.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+    });
+    const listItems = JSON.parse(list.result.content[0].text);
+    expect(listItems[0].id).toBe('note-cloud');
+    expect(listItems[0].storage_mode).toBe('cloud_only');
+
+    const search = await server.send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'search_notes', arguments: { query: 'クラウド専用', limit: 10 } },
+    });
+    expect(search.error).toBeUndefined();
+    const searchItems = JSON.parse(search.result.content[0].text);
+    expect(searchItems[0].id).toBe('note-cloud');
+    expect(searchItems[0].storage_mode).toBe('cloud_only');
+
+    const get = await server.send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'get_note', arguments: { note_id: 'note-cloud' } },
+    });
+    expect(get.error).toBeUndefined();
+    expect(get.result.isError).toBeFalsy();
+    const text = get.result.content[0].text;
+    expect(text).toContain('cloud_only');
+    expect(text).toContain('ローカルに保存されていません');
+
+    const read = await server.send({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'resources/read',
+      params: { uri: 'notelet://note/note-cloud' },
+    });
+    expect(read.error).toBeUndefined();
+    expect(read.result.contents[0].text).toContain('ローカルに保存されていません');
+  });
+
+  it('invalidates SQLite cache after a live -wal write and returns -32603 on runtime errors vs -32700 on parse errors', async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const dbPath = writeSqliteData(dir);
+
+    const server = startServer(['--data-dir', dir, '--scope', 'workspace']);
+    servers.push(server);
+
+    const initial = await server.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+    });
+    const initialIds = JSON.parse(initial.result.content[0].text).map((n) => n.id);
+    expect(initialIds).not.toContain('note-live-wal');
+
+    // Keep writer connection open so the committed row stays in -wal without checkpointing on close.
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0;');
+      const liveTs = new Date().toISOString();
+      const liveNote = {
+        id: 'note-live-wal',
+        title: 'WALライブ更新ノート',
+        created_at: liveTs,
+        updated_at: liveTs,
+        folder_id: 'personal',
+        storage_mode: 'local',
+        participants: [],
+        tags: [],
+        summary: 'ライブ更新',
+        decisions: [],
+        action_items: [],
+        manual_notes: '',
+        segments: [],
+      };
+      writer
+        .prepare('INSERT INTO notes (id, json, updated_at) VALUES (?, ?, ?)')
+        .run(liveNote.id, JSON.stringify(liveNote), liveNote.updated_at);
+      expect(fs.existsSync(`${dbPath}-wal`)).toBe(true);
+
+      const updated = await server.send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+      });
+      const updatedIds = JSON.parse(updated.result.content[0].text).map((n) => n.id);
+      expect(updatedIds[0]).toBe('note-live-wal');
+    } finally {
+      writer.close();
+    }
+
+    // Verify invalid JSON returns -32700 with id: null
+    server.proc.stdin.write('{not valid json\n');
+    const parseErr = await server.send({ jsonrpc: '2.0', id: 99, method: 'ping', params: {} });
+    // First line returned is the parse error for the malformed line.
+    expect(parseErr.error.code).toBe(-32700);
+    expect(parseErr.id).toBeNull();
+  });
+
+  it('orders notes by created_at DESC, updated_at DESC, id ASC matching Rust storage and returns -32603 on DB error', async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'notelet.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('CREATE TABLE notes (id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT);');
+      db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      const rows = [
+        { id: 'note-b', title: 'B', created_at: '2026-12-01T10:00:00Z', updated_at: '2026-12-01T12:00:00Z' },
+        { id: 'note-a', title: 'A', created_at: '2026-12-01T10:00:00Z', updated_at: '2026-12-01T12:00:00Z' },
+        { id: 'note-older-created-newer-updated', title: 'OldC', created_at: '2026-11-30T10:00:00Z', updated_at: '2026-12-05T12:00:00Z' },
+        { id: 'note-same-created-older-updated', title: 'OldU', created_at: '2026-12-01T10:00:00Z', updated_at: '2026-12-01T11:00:00Z' },
+      ];
+      const ins = db.prepare('INSERT INTO notes (id, json, updated_at) VALUES (?, ?, ?)');
+      for (const r of rows) {
+        ins.run(r.id, JSON.stringify({ ...r, folder_id: 'personal', participants: [], tags: [], summary: '', decisions: [], action_items: [], manual_notes: '', segments: [] }), r.updated_at);
+      }
+      db.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('folders', JSON.stringify(sampleFolders()));
+    } finally {
+      db.close();
+    }
+
+    const server = startServer(['--data-dir', dir, '--scope', 'workspace']);
+    servers.push(server);
+
+    const list = await server.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+    });
+    expect(JSON.parse(list.result.content[0].text).map((n) => n.id)).toEqual([
+      'note-a',
+      'note-b',
+      'note-same-created-older-updated',
+      'note-older-created-newer-updated',
+    ]);
+
+    // Trigger a runtime DB error by replacing notelet.db with a corrupt file in a fresh server.
+    const corruptDir = makeTempDir();
+    tempDirs.push(corruptDir);
+    fs.writeFileSync(path.join(corruptDir, 'notelet.db'), 'not a sqlite database', 'utf8');
+    const corruptServer = startServer(['--data-dir', corruptDir, '--scope', 'workspace']);
+    servers.push(corruptServer);
+
+    const errResp = await corruptServer.send({
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'tools/call',
+      params: { name: 'list_recent_notes', arguments: { limit: 20 } },
+    });
+    expect(errResp.result).toBeUndefined();
+    expect(errResp.id).toBe(77);
+    expect(errResp.error.code).toBe(-32603);
+    expect(errResp.error.message).toContain('Internal error');
+  });
 });

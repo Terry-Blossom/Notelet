@@ -1552,6 +1552,76 @@ async fn hydrate_cloud_only_if_needed(
     Ok(())
 }
 
+fn should_decrypt_retained_audio(
+    wav_path: &str,
+    wav_exists: bool,
+    note_audio_path: Option<&str>,
+    note_audio_encrypted: bool,
+) -> bool {
+    if !note_audio_encrypted {
+        return false;
+    }
+    let trimmed = wav_path.trim();
+    let is_enc_ext = std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("enc"))
+        .unwrap_or(false);
+    trimmed.is_empty()
+        || !wav_exists
+        || is_enc_ext
+        || note_audio_path.map(str::trim) == Some(trimmed)
+}
+
+fn remove_managed_temp_recording(path_str: &str) {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(canonical) = storage::validate_managed_audio_path(trimmed) else {
+        return;
+    };
+    let Ok(temp_root) = std::fs::canonicalize(storage::app_data_dir().join("temp_recordings"))
+    else {
+        return;
+    };
+    if !storage::path_is_within(&temp_root, &canonical) {
+        return;
+    }
+    let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !fname.starts_with("rec_")
+        || !canonical
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false)
+    {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&canonical) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "[asr] 管理下の一時録音ファイル削除に失敗 ({}): {e}",
+                canonical.display()
+            );
+        }
+    }
+}
+
+fn apply_transcription_result_to_note(latest: &mut Note, note: Note) {
+    latest.segments = note.segments;
+    latest.audio_path = note.audio_path;
+    latest.audio_encrypted = note.audio_encrypted;
+    if latest.duration_sec == 0 && note.duration_sec > 0 {
+        latest.duration_sec = note.duration_sec;
+    }
+    latest.diarization_supported = note.diarization_supported;
+    latest.asr_model_id = note.asr_model_id;
+    latest.asr_provider_label = note.asr_provider_label;
+    latest.transcribe_pending = note.transcribe_pending;
+    latest.updated_at = note.updated_at;
+}
+
 #[tauri::command]
 async fn transcribe_recording(
     app: tauri::AppHandle,
@@ -1568,7 +1638,10 @@ async fn transcribe_recording(
         (data.settings.clone(), data.dictionary.clone(), note)
     };
 
-    let mut note = existing_note.ok_or_else(|| "対象ノートが見つかりません".to_string())?;
+    let Some(mut note) = existing_note else {
+        remove_managed_temp_recording(&wav_path);
+        return Err("対象ノートが見つかりません".to_string());
+    };
     let append_audio = append.unwrap_or(false);
     let existing_audio = if append_audio {
         note.audio_path.as_ref().and_then(|p| {
@@ -1599,18 +1672,35 @@ async fn transcribe_recording(
     let mut used_retained_copy = false;
     let mut cleanup_decrypted: Option<std::path::PathBuf> = None;
 
-    if wav_path.trim().is_empty() || !raw_path.exists() {
+    let raw_exists = raw_path.exists();
+    if wav_path.trim().is_empty()
+        || !raw_exists
+        || should_decrypt_retained_audio(
+            &wav_path,
+            raw_exists,
+            note.audio_path.as_deref(),
+            note.audio_encrypted,
+        )
+    {
         if let Some(ref ap) = note.audio_path {
             let ap_path = std::path::Path::new(ap);
             if ap_path.exists() {
-                if let Ok(bytes) = storage::read_retained_audio_bytes(ap, note.audio_encrypted) {
-                    let temp_dir = storage::app_data_dir().join("temp_recordings");
-                    let _ = std::fs::create_dir_all(&temp_dir);
-                    let dec_path = temp_dir.join(format!("dec_{}.wav", uuid::Uuid::new_v4()));
-                    if std::fs::write(&dec_path, &bytes).is_ok() {
-                        raw_path = dec_path.clone();
-                        used_retained_copy = true;
-                        cleanup_decrypted = Some(dec_path);
+                match storage::read_retained_audio_bytes(ap, note.audio_encrypted) {
+                    Ok(bytes) => {
+                        let temp_dir = storage::app_data_dir().join("temp_recordings");
+                        let _ = std::fs::create_dir_all(&temp_dir);
+                        let dec_path = temp_dir.join(format!("dec_{}.wav", uuid::Uuid::new_v4()));
+                        if std::fs::write(&dec_path, &bytes).is_ok() {
+                            raw_path = dec_path.clone();
+                            used_retained_copy = true;
+                            cleanup_decrypted = Some(dec_path);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[asr] 保持音声の復号・読み込みに失敗 (note_id={}): {e}",
+                            note.id
+                        );
                     }
                 }
             }
@@ -1632,6 +1722,9 @@ async fn transcribe_recording(
         }
         if used_retained_copy && path != raw_path {
             let _ = std::fs::remove_file(&path);
+        }
+        if !used_retained_copy {
+            remove_managed_temp_recording(&wav_path);
         }
         return Err("音声データが含まれていません。ファイルが破損していないか確認してください。".to_string());
     }
@@ -1752,21 +1845,27 @@ async fn transcribe_recording(
                 } else {
                     path.clone()
                 };
-                if let Ok((retained_path, encrypted)) =
-                    storage::retain_audio_file(&retain_source, &note.id, settings.encrypt_retained_audio)
-                {
-                    let _ = std::fs::remove_file(&path);
-                    if retain_source != path {
-                        let _ = std::fs::remove_file(&retain_source);
+                match storage::retain_audio_file(&retain_source, &note.id, settings.encrypt_retained_audio) {
+                    Ok((retained_path, encrypted)) => {
+                        let _ = std::fs::remove_file(&path);
+                        if retain_source != path {
+                            let _ = std::fs::remove_file(&retain_source);
+                        }
+                        storage::remove_file_if_exists(&wav_path);
+                        note.audio_path = Some(retained_path);
+                        note.audio_encrypted = encrypted;
+                        note.transcribe_pending = true;
+                        note.updated_at = chrono::Utc::now().to_rfc3339();
+                        let mut data = lock_data(state.inner());
+                        storage::upsert_note(&mut data, note);
+                        let _ = storage::save_snapshot(&data);
                     }
-                    storage::remove_file_if_exists(&wav_path);
-                    note.audio_path = Some(retained_path);
-                    note.audio_encrypted = encrypted;
-                    note.transcribe_pending = true;
-                    note.updated_at = chrono::Utc::now().to_rfc3339();
-                    let mut data = lock_data(state.inner());
-                    storage::upsert_note(&mut data, note);
-                    let _ = storage::save_snapshot(&data);
+                    Err(e) => {
+                        eprintln!(
+                            "[asr] 文字起こし失敗後の音声保持保存に失敗 (note_id={}): {e}",
+                            note.id
+                        );
+                    }
                 }
             }
             return Err(err);
@@ -1840,16 +1939,22 @@ async fn transcribe_recording(
         } else {
             path.clone()
         };
-        if let Ok((retained_path, encrypted)) =
-            storage::retain_audio_file(&retain_source, &note.id, settings.encrypt_retained_audio)
-        {
-            let _ = std::fs::remove_file(&path);
-            if retain_source != path {
-                let _ = std::fs::remove_file(&retain_source);
+        match storage::retain_audio_file(&retain_source, &note.id, settings.encrypt_retained_audio) {
+            Ok((retained_path, encrypted)) => {
+                let _ = std::fs::remove_file(&path);
+                if retain_source != path {
+                    let _ = std::fs::remove_file(&retain_source);
+                }
+                storage::remove_file_if_exists(&wav_path);
+                note.audio_path = Some(retained_path);
+                note.audio_encrypted = encrypted;
             }
-            storage::remove_file_if_exists(&wav_path);
-            note.audio_path = Some(retained_path);
-            note.audio_encrypted = encrypted;
+            Err(e) => {
+                eprintln!(
+                    "[asr] 文字起こし完了後の音声保持保存に失敗 (note_id={}): {e}",
+                    note.id
+                );
+            }
         }
     }
 
@@ -1872,16 +1977,7 @@ async fn transcribe_recording(
 
     let mut data = lock_data(state.inner());
     let final_note = if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
-        latest.segments = note.segments;
-        latest.audio_path = note.audio_path;
-        latest.audio_encrypted = note.audio_encrypted;
-        if latest.duration_sec == 0 && note.duration_sec > 0 {
-            latest.duration_sec = note.duration_sec;
-        }
-        latest.diarization_supported = note.diarization_supported;
-        latest.asr_model_id = note.asr_model_id;
-        latest.asr_provider_label = note.asr_provider_label;
-        latest.updated_at = note.updated_at;
+        apply_transcription_result_to_note(latest, note);
         latest.clone()
     } else {
         storage::upsert_note(&mut data, note.clone());
@@ -2196,19 +2292,26 @@ fn augment_bulk_move_specs(
 async fn hydrate_cloud_notes_for_chat(
     notes: &mut [Note],
     settings: &AppSettings,
+    question: &str,
     max_notes: usize,
-) {
+) -> std::collections::HashSet<String> {
+    let mut unhydrated_ids = std::collections::HashSet::new();
+    let ranked_indices = llm::rank_notes_for_question(notes, question);
     let mut pending = Vec::new();
-    for (idx, note) in notes.iter().enumerate() {
-        if pending.len() >= max_notes {
-            break;
+    let mut attempted = std::collections::HashSet::new();
+    for idx in ranked_indices {
+        let note = &notes[idx];
+        if !crate::sync::engine::cloud_only_note_needs_hydration(note) {
+            continue;
         }
-        if note.storage_mode == "cloud_only"
-            && note.summary.is_empty()
-            && note.manual_notes.is_empty()
-            && note.segments.is_empty()
-        {
+        if !attempted.insert(idx) {
+            continue;
+        }
+        if pending.len() < max_notes {
+            unhydrated_ids.insert(note.id.clone());
             pending.push((idx, note.clone()));
+        } else {
+            unhydrated_ids.insert(note.id.clone());
         }
     }
     for chunk in pending.chunks(8) {
@@ -2222,15 +2325,28 @@ async fn hydrate_cloud_notes_for_chat(
                 let result =
                     crate::sync::engine::hydrate_cloud_only_note(&mut note, &settings, &mut chats)
                         .await;
-                (idx, note, result.is_ok())
+                (idx, note, result)
             });
         }
         while let Some(joined) = set.join_next().await {
-            if let Ok((idx, note, true)) = joined {
-                notes[idx] = note;
+            match joined {
+                Ok((idx, note, Ok(()))) => {
+                    unhydrated_ids.remove(&notes[idx].id);
+                    notes[idx] = note;
+                }
+                Ok((idx, _, Err(err))) => {
+                    eprintln!(
+                        "[notelet] cloud_only hydration failed for note {}: {err}",
+                        notes[idx].id
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[notelet] cloud_only hydration task join error: {err}");
+                }
             }
         }
     }
+    unhydrated_ids
 }
 
 #[tauri::command]
@@ -2262,16 +2378,24 @@ async fn chat_notes_cmd(
         };
         (data.settings.clone(), filtered, data.folders.clone())
     };
-    if notes.len() == 1 {
+    let unhydrated_ids = if notes.len() == 1 {
         if notes[0].storage_mode == "cloud_only" {
             hydrate_cloud_only_if_needed(&state, &mut notes[0])
                 .await
                 .map_err(|e| format!("クラウドからノート本文を読み込めませんでした: {e}"))?;
         }
+        std::collections::HashSet::new()
     } else if sync_configured(&settings) {
         let bulk = llm::is_bulk_instruction(&question);
-        hydrate_cloud_notes_for_chat(&mut notes, &settings, if bulk { 80 } else { 5 }).await;
-    }
+        hydrate_cloud_notes_for_chat(&mut notes, &settings, &question, if bulk { 80 } else { 16 })
+            .await
+    } else {
+        notes
+            .iter()
+            .filter(|n| crate::sync::engine::cloud_only_note_needs_hydration(n))
+            .map(|n| n.id.clone())
+            .collect()
+    };
     if let (Some(ref target_id), Some(ref segs)) = (&live_note_id, &live_segments) {
         for note in &mut notes {
             if &note.id == target_id {
@@ -2284,8 +2408,14 @@ async fn chat_notes_cmd(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
     let default_note_id = notes.first().map(|n| n.id.clone());
-    let (mut ans, mut specs) =
-        llm::chat_with_notes_and_actions(&settings, &notes, &folders, &question).await?;
+    let (mut ans, mut specs) = llm::chat_with_notes_and_actions_with_hydration(
+        &settings,
+        &notes,
+        &folders,
+        &question,
+        &unhydrated_ids,
+    )
+    .await?;
     if state.chat_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
         return Err("チャットを中止しました".to_string());
     }
@@ -3118,6 +3248,7 @@ pub fn run() {
                 let mut guard = lock_data(st.inner());
                 if storage::recover_startup_temp_recordings(&mut guard) > 0 {
                     let _ = storage::save_snapshot(&guard);
+                    storage::flush_snapshot_sync();
                 }
             }
             let app_handle = app.handle().clone();
@@ -3966,5 +4097,95 @@ mod tests {
         let (id2, created2) = ensure_settings_device_id_with_flag(&mut settings);
         assert!(!created2);
         assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn should_decrypt_retained_audio_handles_encrypted_and_plain_paths() {
+        assert!(should_decrypt_retained_audio(
+            "/data/audio/n1.wav.enc",
+            true,
+            None,
+            true
+        ));
+        assert!(should_decrypt_retained_audio(
+            "/data/audio/n1.WAV.ENC",
+            true,
+            None,
+            true
+        ));
+        assert!(should_decrypt_retained_audio(
+            "/data/audio/n1.bin",
+            true,
+            Some("/data/audio/n1.bin"),
+            true
+        ));
+        assert!(should_decrypt_retained_audio(
+            "",
+            false,
+            Some("/data/audio/n1.wav.enc"),
+            true
+        ));
+        assert!(should_decrypt_retained_audio(
+            "/data/temp_recordings/missing.wav",
+            false,
+            Some("/data/audio/n1.wav.enc"),
+            true
+        ));
+        assert!(!should_decrypt_retained_audio(
+            "/data/temp_recordings/rec_1.wav",
+            true,
+            Some("/data/audio/n1.wav.enc"),
+            true
+        ));
+        assert!(!should_decrypt_retained_audio(
+            "/data/audio/n1.wav.enc",
+            true,
+            Some("/data/audio/n1.wav.enc"),
+            false
+        ));
+    }
+
+    #[test]
+    fn apply_transcription_result_to_note_syncs_transcribe_pending() {
+        let mut latest = Note {
+            id: "n1".to_string(),
+            title: "t".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            duration_sec: 0,
+            folder_id: "personal".to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: "keep".to_string(),
+            segments: Vec::new(),
+            summary: String::new(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: String::new(),
+            asr_provider_label: String::new(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            sync: Default::default(),
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+            transcribe_pending: true,
+            remote_recording: None,
+            imported_notion_page_id: None,
+        };
+        let mut updated = latest.clone();
+        updated.transcribe_pending = false;
+        updated.duration_sec = 12;
+        updated.segments = vec![make_segment("s1", "hello")];
+        updated.updated_at = "2026-01-01T00:05:00Z".to_string();
+
+        apply_transcription_result_to_note(&mut latest, updated);
+        assert!(!latest.transcribe_pending);
+        assert_eq!(latest.duration_sec, 12);
+        assert_eq!(latest.manual_notes, "keep");
+        assert_eq!(latest.segments.len(), 1);
     }
 }

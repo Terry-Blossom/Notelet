@@ -490,7 +490,7 @@ impl Default for AppSettings {
             slack_webhook_configured: false,
             generic_webhook_url: String::new(),
             mcp_enabled: false,
-            mcp_scope: "personal_30d".to_string(),
+            mcp_scope: "workspace".to_string(),
             active_template_id: "standard".to_string(),
             recording_overlay_x: None,
             recording_overlay_y: None,
