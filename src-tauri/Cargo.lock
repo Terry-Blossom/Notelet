@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "notelet"
-version = "0.35.4"
+version = "0.35.5"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
