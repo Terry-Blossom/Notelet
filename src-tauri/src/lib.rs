@@ -273,6 +273,18 @@ fn merge_stale_persist_note(existing: &Note, note: &mut Note) {
     }
 }
 
+fn note_critical_metadata_changed(existing: Option<&Note>, incoming: &Note) -> bool {
+    match existing {
+        None => true,
+        Some(prev) => {
+            prev.title != incoming.title
+                || prev.folder_id != incoming.folder_id
+                || prev.pinned != incoming.pinned
+                || prev.storage_mode != incoming.storage_mode
+        }
+    }
+}
+
 fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note) -> Result<Note, String> {
     let mut data = lock_data(state.inner());
     let id = note.id.clone();
@@ -332,6 +344,8 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
         mark_sync_pending(&mut note);
     }
 
+    let flush_now =
+        note_critical_metadata_changed(existing_ix.map(|ix| &data.notes[ix]), &note);
     storage::upsert_note(&mut data, note);
     storage::append_audit(&mut data, "note_saved", &format!("note_id={id}"));
     storage::save_snapshot(&data)?;
@@ -341,7 +355,10 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
         .find(|n| n.id == id)
         .cloned()
         .ok_or_else(|| "保存したノートが見つかりません".to_string())?;
-  drop(data);
+    drop(data);
+    if flush_now {
+        storage::flush_snapshot_sync();
+    }
     if sync_configured(&settings_for_sync) {
         schedule_sync_after_change(app);
     }
@@ -364,12 +381,16 @@ fn save_note_fast(app: tauri::AppHandle, state: State<AppState>, note: Note) -> 
 fn delete_note(app: tauri::AppHandle, state: State<AppState>, note_id: String) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
     let settings_for_sync = data.settings.clone();
-    if storage::delete_note(&mut data, &note_id) {
+    let deleted = storage::delete_note(&mut data, &note_id);
+    if deleted {
         storage::append_audit(&mut data, "note_deleted", &format!("note_id={note_id}"));
         storage::save_snapshot(&data)?;
     }
     let snap = data.clone();
     drop(data);
+    if deleted {
+        storage::flush_snapshot_sync();
+    }
     if sync_configured(&settings_for_sync) {
         schedule_sync_after_change(&app);
     }
@@ -458,6 +479,7 @@ fn delete_folder(
     storage::save_snapshot(&data)?;
     let snap = data.clone();
     drop(data);
+    storage::flush_snapshot_sync();
     if moved_any && sync_on {
         schedule_sync_after_change(&app);
     }
@@ -2729,6 +2751,7 @@ fn apply_chat_action_proposals_cmd(
     storage::save_snapshot(&data)?;
     let snap = data.clone();
     drop(data);
+    storage::flush_snapshot_sync();
     if should_sync {
         schedule_sync_after_change(&app);
     }
@@ -3229,7 +3252,10 @@ fn purge_all_data(state: State<AppState>) -> Result<AppDataSnapshot, String> {
     data.chat_history.clear();
     data.popup_chat_sessions.clear();
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -3413,7 +3439,10 @@ fn restore_backup_snapshot(
         &format!("notes={notes_count}"),
     );
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    Ok(snap)
 }
 
 fn apply_backup_snapshot(data: &mut AppDataSnapshot, snapshot: AppDataSnapshot) {
@@ -3597,7 +3626,16 @@ pub fn run() {
         soniox_ws_result: Mutex::new(None),
     };
 
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    let builder = builder
         .manage(app_state)
         .plugin(tauri_plugin_clipboard_manager::init());
     #[cfg(desktop)]
@@ -4748,5 +4786,36 @@ mod tests {
             .any(|d| d.note_id == "still-deleted"));
         assert!(!data.folders.is_empty());
         assert!(!data.recipes.is_empty());
+    }
+
+    #[test]
+    fn note_critical_metadata_changed_tracks_metadata_and_ignores_body_edits() {
+        let base = test_note();
+        assert!(note_critical_metadata_changed(None, &base));
+        assert!(!note_critical_metadata_changed(Some(&base), &base));
+
+        let mut title = base.clone();
+        title.title = "Renamed".to_string();
+        assert!(note_critical_metadata_changed(Some(&base), &title));
+
+        let mut folder = base.clone();
+        folder.folder_id = "meeting".to_string();
+        assert!(note_critical_metadata_changed(Some(&base), &folder));
+
+        let mut pinned = base.clone();
+        pinned.pinned = true;
+        assert!(note_critical_metadata_changed(Some(&base), &pinned));
+
+        let mut storage_mode = base.clone();
+        storage_mode.storage_mode = "cloud_only".to_string();
+        assert!(note_critical_metadata_changed(Some(&base), &storage_mode));
+
+        let mut memo = base.clone();
+        memo.manual_notes = "typing memo body".to_string();
+        assert!(!note_critical_metadata_changed(Some(&base), &memo));
+
+        let mut segments = base.clone();
+        segments.segments.push(make_segment("s-1", "live transcript"));
+        assert!(!note_critical_metadata_changed(Some(&base), &segments));
     }
 }

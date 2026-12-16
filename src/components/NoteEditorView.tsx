@@ -64,7 +64,7 @@ import { NoteChatPopup } from './note-editor/NoteChatPopup';
 import { NoteMemoPanel } from './note-editor/NoteMemoPanel';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { formatSourceFallbackMessage } from '../lib/audioSourceFallback';
-import { NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
+import { CloudContentStatus, NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
 import { NoteTitleInput, NoteTitleEditState } from './note-editor/NoteTitleInput';
 import { SyncBadge } from './SyncBadge';
@@ -796,6 +796,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           action_items: hydrated.action_items,
           follow_up_draft: hydrated.follow_up_draft,
           summary_history: hydrated.summary_history,
+          manual_notes: hydrated.manual_notes,
           updated_at: nowIso,
         });
         setHistoryOpen(false);
@@ -832,10 +833,19 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     prevExtRecRef.current = isExternalRecording;
   }, [isExternalRecording]);
 
-  const effectiveNote =
+  const hydratedCloudNote =
     note.storage_mode === 'cloud_only' && viewerNote && viewerNote.id === note.id
       ? viewerNote
-      : note;
+      : null;
+  const effectiveNote = hydratedCloudNote ?? note;
+  const isCloudOnlyUnhydrated = note.storage_mode === 'cloud_only' && !hydratedCloudNote;
+  const cloudContentStatus: CloudContentStatus = !isCloudOnlyUnhydrated
+    ? 'ready'
+    : viewerLoading
+      ? 'loading'
+      : viewerError
+        ? 'error'
+        : 'unavailable';
 
   const displayedSegments = useMemo(() => {
     if (isRecording) {
@@ -3110,6 +3120,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
               <NoteSummaryPanel
                 note={note}
                 effectiveNote={effectiveNote}
+                cloudContentStatus={cloudContentStatus}
+                cloudContentError={viewerError}
                 summaryPresets={summaryPresets}
                 selectedTemplateId={selectedTemplateId}
                 setSelectedTemplateId={setSelectedTemplateId}

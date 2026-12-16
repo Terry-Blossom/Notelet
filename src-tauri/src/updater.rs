@@ -523,7 +523,7 @@ pub async fn download_and_launch_update(
         .user_agent("Notelet-Updater/0.1")
         .redirect(reqwest::redirect::Policy::limited(5))
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(600))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| format!("HTTPクライアント初期化失敗: {e}"))?;
     let mut req = client.get(parsed_url);

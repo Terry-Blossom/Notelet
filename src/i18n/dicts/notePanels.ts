@@ -28,6 +28,11 @@ export const dict: Record<string, string> = {
   '要約はまだ生成されていません（下のボタンまたは右上から生成できます）':
     'No summary yet (generate one with the button below or at the top right)',
   '決定事項': 'Decisions',
+  'フォローアップ下書き': 'Follow-up draft',
+  'クラウドから要約・履歴を読み込み中...': 'Loading summary and history from cloud...',
+  'クラウド上の本文を読み込めませんでした。': 'Could not load note content from cloud.',
+  'クラウド上の本文を読み込めていないため、要約・履歴は表示できません。':
+    'Summary and history are unavailable because the cloud note content is not loaded.',
   'LLMが未設定です': 'LLM not configured',
   'AI要約や質問応答を使うには設定画面でプロバイダを設定してください。':
     'Set up a provider in Settings to use AI summaries and Q&A.',

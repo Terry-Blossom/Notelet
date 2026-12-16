@@ -1487,6 +1487,16 @@
   color: var(--ns-text-secondary);
 }
 
+.note-summary-status {
+  margin: 0;
+}
+
+.note-summary-followup {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 24px;
+}
+
 .note-summary-error {
   color: var(--danger);
 }

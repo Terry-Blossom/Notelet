@@ -179,8 +179,17 @@ pub fn build_mcp_config_preview(settings: &AppSettings) -> String {
     let scope_val = resolve_mcp_scope(settings);
     let server_path = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|p| p.join("mcp-server").join("index.mjs")))
-        .filter(|p| p.exists())
+        .and_then(|exe| {
+            let parent = exe.parent()?;
+            let direct = parent.join("mcp-server").join("index.mjs");
+            if direct.exists() {
+                return Some(direct);
+            }
+            parent
+                .parent()
+                .map(|p| p.join("Resources").join("mcp-server").join("index.mjs"))
+                .filter(|p| p.exists())
+        })
         .unwrap_or_else(|| std::path::PathBuf::from("mcp-server/index.mjs"));
 
     serde_json::to_string_pretty(&json!({

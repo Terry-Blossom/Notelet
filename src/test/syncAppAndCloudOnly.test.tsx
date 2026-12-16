@@ -797,4 +797,211 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
     expect(saved.follow_up_draft).toBe('お礼メール');
     expect(saved.summary_history).toEqual(hydratedPayload.summary_history);
   });
+
+  it('shows hydrated summary, history, decisions, actions, and follow-up draft for cloud_only notes and restores safely', async () => {
+    const strippedCloudNote: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-cloud-summary-hydrated',
+      title: 'クラウド要約履歴テスト',
+      storage_mode: 'cloud_only',
+      manual_notes: '',
+      segments: [],
+      summary: '',
+      decisions: [],
+      action_items: [],
+      follow_up_draft: '',
+      summary_history: [],
+      sync: { status: 'synced', last_synced_at: '2026-12-01T00:00:00.000Z', error: null },
+    };
+    const hydratedPayload: Note = {
+      ...strippedCloudNote,
+      manual_notes: '<p>クラウド手書きメモ</p>',
+      summary: 'クラウドから復元した現行要約',
+      decisions: ['クラウド決定事項A'],
+      action_items: [
+        { id: 'ai-1', text: '見積書を送付', assignee: '佐藤', done: false },
+        { id: 'ai-2', text: '日程を確定', assignee: '', done: true },
+      ],
+      follow_up_draft: '本日はありがとうございました。',
+      summary_history: [
+        {
+          id: 'rev-cloud-1',
+          created_at: '2026-12-01T09:00:00.000Z',
+          model_label: 'gpt-4o-mini',
+          summary: '復元対象の旧クラウド要約',
+        },
+        {
+          id: 'rev-cloud-2',
+          created_at: '2026-12-01T08:00:00.000Z',
+          model_label: 'claude',
+          summary: 'さらに古いクラウド要約',
+        },
+      ],
+      segments: [
+        { id: 'seg-h1', start_ms: 0, end_ms: 2500, speaker: '話者1', text: '保持すべき発話本文' },
+      ],
+    };
+
+    let resolveFetch!: (n: Note) => void;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'fetch_cloud_note_content') {
+        return new Promise<Note>((resolve) => {
+          resolveFetch = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+    const onUpdateNote = vi.fn();
+
+    render(
+      <NoteEditorView
+        note={strippedCloudNote}
+        allNotes={[strippedCloudNote]}
+        folders={[{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }]}
+        settings={makeSettings({ sync_provider: 'd1', cloud_only_mode: true, llm_provider: 'openai' })}
+        recipes={[]}
+        secretStatus={makeSecrets({ sync_configured: true, llm_openai_api_key: true })}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: '要約' }));
+    expect(screen.getByText('クラウドから要約・履歴を読み込み中...')).toBeInTheDocument();
+    expect(
+      screen.queryByText('要約はまだ生成されていません（下のボタンまたは右上から生成できます）')
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /履歴 \(/ })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveFetch(hydratedPayload);
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('クラウドから復元した現行要約')).toBeInTheDocument();
+    expect(screen.getByText('クラウド決定事項A')).toBeInTheDocument();
+    expect(screen.getByText('見積書を送付')).toBeInTheDocument();
+    expect(screen.getByText('（担当: 佐藤）')).toBeInTheDocument();
+    expect(screen.getByText('日程を確定')).toBeInTheDocument();
+    expect(screen.getByText('本日はありがとうございました。')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '履歴 (2)' }));
+    fireEvent.click(screen.getByRole('button', { name: /2026-12-01 09:00 \(gpt-4o-mini\)/ }));
+    expect(screen.getByText('復元対象の旧クラウド要約')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'このバージョンを復元' }));
+
+    expect(onUpdateNote).toHaveBeenCalledTimes(1);
+    const saved = onUpdateNote.mock.calls[0][0] as Note;
+    expect(saved.summary).toBe('復元対象の旧クラウド要約');
+    expect(saved.segments).toEqual(hydratedPayload.segments);
+    expect(saved.decisions).toEqual(hydratedPayload.decisions);
+    expect(saved.action_items).toEqual(hydratedPayload.action_items);
+    expect(saved.follow_up_draft).toBe(hydratedPayload.follow_up_draft);
+    expect(saved.summary_history).toEqual(hydratedPayload.summary_history);
+    expect(saved.manual_notes).toBe(hydratedPayload.manual_notes);
+  });
+
+  it('shows localized error or unavailable status in NoteSummaryPanel when cloud_only content is not hydrated', async () => {
+    const strippedCloudNote: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-cloud-summary-fail',
+      title: 'クラウド読み込み失敗ノート',
+      storage_mode: 'cloud_only',
+      segments: [],
+      summary: '',
+      decisions: [],
+      action_items: [],
+      follow_up_draft: '',
+      summary_history: [],
+      sync: { status: 'synced', last_synced_at: '2026-12-01T00:00:00.000Z', error: null },
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fetch_cloud_note_content') {
+        throw new Error('offline');
+      }
+      return null;
+    });
+
+    const { unmount } = render(
+      <NoteEditorView
+        note={strippedCloudNote}
+        allNotes={[strippedCloudNote]}
+        folders={[{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }]}
+        settings={makeSettings({ sync_provider: 'd1', cloud_only_mode: true })}
+        recipes={[]}
+        secretStatus={makeSecrets({ sync_configured: true })}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={vi.fn()}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: '要約' }));
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((el) => el.textContent?.includes('読み込み失敗: offline'))).toBe(true);
+    expect(
+      screen.queryByText('要約はまだ生成されていません（下のボタンまたは右上から生成できます）')
+    ).not.toBeInTheDocument();
+    unmount();
+
+    // Unavailable state outside Tauri runtime (English locale)
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    setLocale('en');
+    render(
+      <NoteEditorView
+        note={strippedCloudNote}
+        allNotes={[strippedCloudNote]}
+        folders={[{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }]}
+        settings={makeSettings({ sync_provider: 'd1', cloud_only_mode: true, ui_language: 'en' })}
+        recipes={[]}
+        secretStatus={makeSecrets({ sync_configured: true })}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={vi.fn()}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
+    expect(
+      screen.getByText('Summary and history are unavailable because the cloud note content is not loaded.')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('No summary yet (generate one with the button below or at the top right)')
+    ).not.toBeInTheDocument();
+  });
 });

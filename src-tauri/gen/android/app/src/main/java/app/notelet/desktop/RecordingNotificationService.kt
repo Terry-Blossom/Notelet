@@ -20,12 +20,26 @@ import androidx.core.content.ContextCompat
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class RecordingNotificationService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val action = intent?.action
+    val projectionRequestId = if (action == ACTION_START_MEDIA_PROJECTION) {
+      intent?.getLongExtra(EXTRA_PROJECTION_REQUEST_ID, 0L) ?: 0L
+    } else {
+      0L
+    }
+    if (action == ACTION_START_MEDIA_PROJECTION && !isCurrentProjectionRequest(projectionRequestId)) {
+      Log.w(
+        TAG,
+        "Ignoring stale mediaProjection request (requestId=$projectionRequestId, activeRequestId=$activeProjectionRequestId)",
+      )
+      return START_NOT_STICKY
+    }
+
     val state = currentState()
     val notification = buildNotification(this, state)
     val hasRecordAudio = ContextCompat.checkSelfPermission(
@@ -49,15 +63,21 @@ class RecordingNotificationService : Service() {
       includeMicrophone = wantMicrophone && hasRecordAudio,
     )
 
+    val signalRequestId = if (action == ACTION_START_MEDIA_PROJECTION) {
+      projectionRequestId
+    } else {
+      null
+    }
+
     try {
       ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
       isForeground = true
-      signalProjectionReady(wantMediaProjection)
+      signalProjectionReady(signalRequestId, wantMediaProjection)
     } catch (e: SecurityException) {
       Log.w(TAG, "Failed to start recording foreground service (action=$action, type=$fgsType, isForeground=$isForeground)", e)
-      signalProjectionReady(false)
+      signalProjectionReady(signalRequestId, false)
       if (wantMediaProjection) {
-        clearMediaProjectionFlag()
+        clearMediaProjectionFlagForRequest(signalRequestId)
       }
       if (action == ACTION_DOWNGRADE_MICROPHONE && isForeground) {
         notifyIfPermitted(this, notification)
@@ -69,9 +89,9 @@ class RecordingNotificationService : Service() {
       return START_NOT_STICKY
     } catch (e: IllegalStateException) {
       Log.w(TAG, "Foreground service start not allowed in current state (action=$action, type=$fgsType, isForeground=$isForeground)", e)
-      signalProjectionReady(false)
+      signalProjectionReady(signalRequestId, false)
       if (wantMediaProjection) {
-        clearMediaProjectionFlag()
+        clearMediaProjectionFlagForRequest(signalRequestId)
       }
       if (action == ACTION_DOWNGRADE_MICROPHONE && isForeground) {
         notifyIfPermitted(this, notification)
@@ -115,7 +135,7 @@ class RecordingNotificationService : Service() {
     val showOnLockScreen: Boolean,
   )
 
-  private class ProjectionReadySignal {
+  private class ProjectionReadySignal(val requestId: Long) {
     val latch = CountDownLatch(1)
     val ok = AtomicBoolean(false)
   }
@@ -129,10 +149,16 @@ class RecordingNotificationService : Service() {
       "app.notelet.desktop.action.START_MEDIA_PROJECTION_SERVICE"
     const val ACTION_DOWNGRADE_MICROPHONE =
       "app.notelet.desktop.action.DOWNGRADE_MICROPHONE_SERVICE"
+    const val EXTRA_PROJECTION_REQUEST_ID =
+      "app.notelet.desktop.extra.PROJECTION_REQUEST_ID"
 
     private const val FOREGROUND_READY_TIMEOUT_MS = 5_000L
 
     private val stateLock = Any()
+    private val projectionRequestSeq = AtomicLong(0L)
+
+    @Volatile
+    private var activeProjectionRequestId = 0L
 
     @Volatile
     private var active = false
@@ -165,6 +191,41 @@ class RecordingNotificationService : Service() {
       }
     }
 
+    private fun isCurrentProjectionRequest(requestId: Long): Boolean = synchronized(stateLock) {
+      requestId > 0L && activeProjectionRequestId == requestId
+    }
+
+    private fun clearMediaProjectionFlagForRequest(requestId: Long?) {
+      synchronized(stateLock) {
+        if (requestId == null || activeProjectionRequestId == requestId) {
+          mediaProjectionActive = false
+          if (requestId != null && activeProjectionRequestId == requestId) {
+            activeProjectionRequestId = 0L
+          }
+        }
+      }
+    }
+
+    private fun cancelPendingProjectionRequest(requestId: Long) {
+      val signal = synchronized(stateLock) {
+        if (activeProjectionRequestId == requestId) {
+          activeProjectionRequestId = 0L
+          mediaProjectionActive = false
+        }
+        val current = pendingProjectionReady
+        if (current != null && current.requestId == requestId) {
+          pendingProjectionReady = null
+          current
+        } else {
+          null
+        }
+      }
+      signal?.let {
+        it.ok.set(false)
+        it.latch.countDown()
+      }
+    }
+
     internal fun updateState(state: NotificationState, markActive: Boolean? = null) {
       synchronized(stateLock) {
         latestState = state
@@ -179,6 +240,7 @@ class RecordingNotificationService : Service() {
         active = false
         isForeground = false
         mediaProjectionActive = false
+        activeProjectionRequestId = 0L
         val current = pendingProjectionReady
         pendingProjectionReady = null
         current
@@ -191,11 +253,18 @@ class RecordingNotificationService : Service() {
 
     internal fun currentState(): NotificationState = synchronized(stateLock) { latestState }
 
-    private fun signalProjectionReady(success: Boolean) {
+    private fun signalProjectionReady(requestId: Long?, success: Boolean) {
       val signal = synchronized(stateLock) {
         val current = pendingProjectionReady
-        pendingProjectionReady = null
-        current
+        if (current != null && (requestId == null || current.requestId == requestId)) {
+          pendingProjectionReady = null
+          if (!success && activeProjectionRequestId == current.requestId) {
+            activeProjectionRequestId = 0L
+          }
+          current
+        } else {
+          null
+        }
       }
       if (signal != null) {
         signal.ok.set(success)
@@ -236,7 +305,8 @@ class RecordingNotificationService : Service() {
       val appContext = context.applicationContext
       MainActivity.requestNotificationPermissionIfNeeded()
 
-      val signal = ProjectionReadySignal()
+      val requestId = projectionRequestSeq.incrementAndGet()
+      val signal = ProjectionReadySignal(requestId)
       synchronized(stateLock) {
         // 既に録音通知がアクティブな場合（一時停止からの再開など）は最新状態を保つ。
         if (!active) {
@@ -251,6 +321,7 @@ class RecordingNotificationService : Service() {
         active = true
         mediaProjectionActive = true
         includeMicrophoneRequested = includeMicrophone
+        activeProjectionRequestId = requestId
         pendingProjectionReady?.let { stale ->
           stale.ok.set(false)
           stale.latch.countDown()
@@ -261,13 +332,13 @@ class RecordingNotificationService : Service() {
       ensureChannel(appContext)
       val serviceIntent = Intent(appContext, RecordingNotificationService::class.java).apply {
         action = ACTION_START_MEDIA_PROJECTION
+        putExtra(EXTRA_PROJECTION_REQUEST_ID, requestId)
       }
       try {
         ContextCompat.startForegroundService(appContext, serviceIntent)
       } catch (e: Exception) {
         Log.w(TAG, "Failed to request mediaProjection foreground service", e)
-        signalProjectionReady(false)
-        clearMediaProjectionFlag()
+        cancelPendingProjectionRequest(requestId)
         return false
       }
 
@@ -278,7 +349,13 @@ class RecordingNotificationService : Service() {
         false
       }
       if (!completed || !signal.ok.get()) {
-        clearMediaProjectionFlag()
+        if (!completed) {
+          Log.w(
+            TAG,
+            "Timed out or interrupted waiting for mediaProjection foreground service (requestId=$requestId)",
+          )
+        }
+        cancelPendingProjectionRequest(requestId)
         return false
       }
       return true
@@ -293,6 +370,7 @@ class RecordingNotificationService : Service() {
       val shouldDowngrade = synchronized(stateLock) {
         val wasProjection = mediaProjectionActive
         mediaProjectionActive = false
+        activeProjectionRequestId = 0L
         active && wasProjection
       }
       if (!shouldDowngrade) {
