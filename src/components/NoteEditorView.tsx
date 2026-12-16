@@ -66,7 +66,7 @@ import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
 import { formatSourceFallbackMessage } from '../lib/audioSourceFallback';
 import { CloudContentStatus, NoteSummaryPanel } from './note-editor/NoteSummaryPanel';
 import { NoteTranscriptPanel } from './note-editor/NoteTranscriptPanel';
-import { NoteTitleInput, NoteTitleEditState } from './note-editor/NoteTitleInput';
+import { NoteTitleInput, NoteTitleEditState, NoteTitleFlushOptions } from './note-editor/NoteTitleInput';
 import { SyncBadge } from './SyncBadge';
 import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
 import {
@@ -117,9 +117,12 @@ interface NoteEditorViewProps {
   onRetranscribeNote?: (noteId: string) => Promise<void> | void;
   onUpdateNote: (note: Note) => void;
   onPatchNote?: (noteId: string, patch: Partial<Note>) => void;
-  onFlushNote?: (noteId?: string) => void;
+  onFlushNote?: (noteId?: string) => Promise<boolean | void> | boolean | void;
   onTitleDirtyChange?: (noteId: string, dirty: boolean) => void;
-  registerTitleFlush?: (noteId: string, flush: (() => void) | null) => void;
+  registerTitleFlush?: (
+    noteId: string,
+    flush: ((options?: NoteTitleFlushOptions) => Promise<void> | void) | null
+  ) => void;
   onSelectNote?: (noteId: string) => void;
   onCreateNoteInFolder?: (folderId: string) => void;
   onSaveFolder?: (folder: Folder) => Promise<void>;
@@ -406,6 +409,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   const viewerNoteRef = useRef<Note | null>(null);
   viewerNoteRef.current = viewerNote;
   const cloudLoadReqSeqRef = useRef(0);
+  const prevHydratedNoteIdRef = useRef<string | null>(null);
+  const lastCloudPatchedAtRef = useRef<{ noteId: string; updatedAt: string } | null>(null);
   const [viewerLoading, setViewerLoading] = useState<boolean>(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const dateInputRef = useRef<HTMLInputElement>(null);
@@ -447,7 +452,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       viewerNoteRef.current = nextViewer;
       setViewerNote(nextViewer);
       if (canApplyFetchedTitle) {
-        patchNoteRef.current(targetNoteId, { title: fetched.title });
+        const patchedAt = new Date().toISOString();
+        lastCloudPatchedAtRef.current = { noteId: targetNoteId, updatedAt: patchedAt };
+        patchNoteRef.current(targetNoteId, { title: fetched.title, updated_at: patchedAt });
       }
       const loadedCb = onCloudNoteLoadedRef.current;
       if (loadedCb && cloudLoadReqSeqRef.current === reqSeq && latestNoteRef.current.id === targetNoteId) {
@@ -466,17 +473,32 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, []);
 
   useEffect(() => {
-    viewerNoteRef.current = null;
-    setViewerNote(null);
-    setViewerError(null);
-    setViewerLoading(false);
+    const switchedNote = prevHydratedNoteIdRef.current !== note.id;
+    prevHydratedNoteIdRef.current = note.id;
+    if (switchedNote) {
+      viewerNoteRef.current = null;
+      setViewerNote(null);
+      setViewerError(null);
+      setViewerLoading(false);
+    } else if (note.storage_mode !== 'cloud_only') {
+      setViewerError(null);
+      setViewerLoading(false);
+    }
     if (note.storage_mode === 'cloud_only' && isTauriRuntime()) {
-      void loadCloudNoteContent(note.id);
+      const patched = lastCloudPatchedAtRef.current;
+      const isOwnTitlePatch =
+        !switchedNote &&
+        patched?.noteId === note.id &&
+        patched.updatedAt === note.updated_at &&
+        viewerNoteRef.current?.id === note.id;
+      if (!isOwnTitlePatch) {
+        void loadCloudNoteContent(note.id);
+      }
     }
     return () => {
       cloudLoadReqSeqRef.current += 1;
     };
-  }, [note.id, note.storage_mode, loadCloudNoteContent]);
+  }, [note.id, note.storage_mode, note.updated_at, loadCloudNoteContent]);
 
   useEffect(() => {
     if (initialSearchQuery && initialSearchQuery.trim()) {
@@ -856,17 +878,17 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   }, [isRecording, externalLiveSegments, localFallbackSegments, effectiveNote.segments]);
 
   const totalDurationMs = useMemo(() => {
-    if (note.duration_sec > 0) return note.duration_sec * 1000;
-    const lastSeg = note.segments[note.segments.length - 1];
+    if (effectiveNote.duration_sec > 0) return effectiveNote.duration_sec * 1000;
+    const lastSeg = effectiveNote.segments[effectiveNote.segments.length - 1];
     return lastSeg ? lastSeg.end_ms : 0;
-  }, [note.duration_sec, note.segments]);
+  }, [effectiveNote.duration_sec, effectiveNote.segments]);
 
   const phase: NotePhase = useMemo(() => {
     if (isRecording) return 'recording';
     if (isProcessing) return 'processing';
-    if (note.segments.length > 0 || note.duration_sec > 0) return 'completed';
+    if (effectiveNote.segments.length > 0 || effectiveNote.duration_sec > 0) return 'completed';
     return 'idle';
-  }, [isRecording, isProcessing, note.segments.length, note.duration_sec]);
+  }, [isRecording, isProcessing, effectiveNote.segments.length, effectiveNote.duration_sec]);
 
   // Announce phase transitions politely
   const prevPhaseRef = useRef<NotePhase>(phase);
@@ -909,7 +931,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       notify(t('エクスポートする文字起こしがありません'));
       return;
     }
-    const baseName = (note.title.trim() || 'transcript').replace(/[\\/:*?"<>|]/g, '_');
+    const baseName = (effectiveNote.title.trim() || 'transcript').replace(/[\\/:*?"<>|]/g, '_');
     let content = '';
     if (format === 'srt') {
       content = segs
@@ -922,7 +944,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           .map((s) => `${formatSrtTime(s.start_ms, '.')} --> ${formatSrtTime(Math.max(s.end_ms, s.start_ms + 1000), '.')}\n${s.text.trim()}\n`)
           .join('\n');
     } else if (format === 'md') {
-      content = `# ${note.title.trim() || t('無題のノート')}\n\n${note.summary ? `## ${t('要約')}\n\n${note.summary}\n\n` : ''}## ${t('文字起こし')}\n\n${segs
+      content = `# ${effectiveNote.title.trim() || t('無題のノート')}\n\n${effectiveNote.summary ? `## ${t('要約')}\n\n${effectiveNote.summary}\n\n` : ''}## ${t('文字起こし')}\n\n${segs
         .map((s) => `- **[${formatNoteTimer(s.start_ms)}]** ${s.text.trim()}`)
         .join('\n')}\n`;
     } else {
@@ -949,7 +971,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
   };
 
   const suggestedPresetId = useMemo(() => {
-    const hay = `${note.title} ${displayedSegments.slice(0, 8).map((s) => s.text).join(' ')}`.toLowerCase();
+    const hay = `${effectiveNote.title} ${displayedSegments.slice(0, 8).map((s) => s.text).join(' ')}`.toLowerCase();
     if (/1on1|1対1|面談|フィードバック/.test(hay)) {
       return summaryPresets.find((p) => /1on1|面談/i.test(p.id + p.name))?.id ?? null;
     }
@@ -960,12 +982,12 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
       return summaryPresets.find((p) => /weekly|定例|標準/i.test(p.id + p.name))?.id ?? null;
     }
     return null;
-  }, [note.title, displayedSegments, summaryPresets]);
+  }, [effectiveNote.title, displayedSegments, summaryPresets]);
 
   const searchMatches = useMemo(() => {
     if (!deferredInNoteSearchQuery.trim()) return [];
-    return findNoteSearchMatches(note, deferredInNoteSearchQuery);
-  }, [note, deferredInNoteSearchQuery]);
+    return findNoteSearchMatches(effectiveNote, deferredInNoteSearchQuery);
+  }, [effectiveNote, deferredInNoteSearchQuery]);
 
   const jumpToSearchMatch = (delta: 1 | -1) => {
     if (searchMatches.length === 0) return;
@@ -1315,7 +1337,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const handleCopyMarkdown = async () => {
     try {
-      const text = formatNoteForCopy(note, settings.copy_format || 'markdown');
+      const text = formatNoteForCopy(effectiveNote, settings.copy_format || 'markdown');
       await onCopyText(text, t('ノート'));
       notify(t('Markdown形式でコピーしました'));
       setShareOpen(false);
@@ -1326,7 +1348,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const handleCopyFormat = async (fmt: 'markdown' | 'slack' | 'line', label: string) => {
     try {
-      const text = formatNoteForCopy(note, fmt);
+      const text = formatNoteForCopy(effectiveNote, fmt);
       await onCopyText(text, label);
       notify(t('{0}をコピーしました', [label]));
       setShareOpen(false);
@@ -1343,12 +1365,12 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   // Smart Category Suggestion ("もしかして：授業" etc.)
   const suggestedCategory = useMemo((): { id: string | null; name: string } | null => {
-    if (dismissedSuggestByNote[note.id]) return null;
+    if (dismissedSuggestByNote[effectiveNote.id]) return null;
     const textHaystack = [
-      note.title,
-      note.summary,
-      note.manual_notes.replace(/<[^>]*>/g, ' '),
-      ...note.segments.map((s) => s.text),
+      effectiveNote.title,
+      effectiveNote.summary,
+      effectiveNote.manual_notes.replace(/<[^>]*>/g, ' '),
+      ...effectiveNote.segments.map((s) => s.text),
     ]
       .join(' ')
       .toLowerCase();
@@ -1406,12 +1428,12 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
     return null;
   }, [
-    note.id,
+    effectiveNote.id,
     note.folder_id,
-    note.title,
-    note.summary,
-    note.manual_notes,
-    note.segments,
+    effectiveNote.title,
+    effectiveNote.summary,
+    effectiveNote.manual_notes,
+    effectiveNote.segments,
     folders,
     dismissedSuggestByNote,
   ]);
@@ -1442,18 +1464,33 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
     }
   };
 
+  const sidebarFolders = useMemo(
+    () =>
+      folders.length > 0
+        ? folders
+        : [{ id: 'personal', name: t('一般'), is_shared: false, permission: 'owner' as const }],
+    [folders]
+  );
+
+  const fallbackFolderId = useMemo(
+    () => sidebarFolders.find((f) => f.id === 'personal')?.id ?? sidebarFolders[0].id,
+    [sidebarFolders]
+  );
+
   const notesByFolder = useMemo(() => {
+    const validIds = new Set(sidebarFolders.map((f) => f.id));
     const map = new Map<string, Note[]>();
     for (const n of notesList) {
-      const list = map.get(n.folder_id);
+      const targetFolderId = validIds.has(n.folder_id) ? n.folder_id : fallbackFolderId;
+      const list = map.get(targetFolderId);
       if (list) {
         list.push(n);
       } else {
-        map.set(n.folder_id, [n]);
+        map.set(targetFolderId, [n]);
       }
     }
     return map;
-  }, [notesList]);
+  }, [notesList, sidebarFolders, fallbackFolderId]);
 
   const targetSpaceFolder = useMemo(
     () => (viewingFolderId ? folders.find((f) => f.id === viewingFolderId) || activeFolder : null),
@@ -1536,7 +1573,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         </div>
 
         <nav className="note-sidebar-list" aria-label={t('スペース一覧')}>
-          {folders.map((f) => {
+          {sidebarFolders.map((f) => {
             const childNotes = notesByFolder.get(f.id) ?? [];
             const isExpanded = expandedFolders[f.id] ?? true;
             const isFolderActive = viewingFolderId === f.id;
@@ -2533,7 +2570,9 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
             {phase !== 'recording' && phase !== 'processing' && (() => {
               const isResume =
-                phase === 'completed' || note.segments.length > 0 || Boolean(note.audio_path);
+                phase === 'completed' ||
+                effectiveNote.segments.length > 0 ||
+                Boolean(effectiveNote.audio_path);
               return (
                 <div className="note-meta-record-controls">
                   <button
@@ -2750,7 +2789,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                     className="note-sidebar-item"
                     onClick={async () => {
                       try {
-                        await onPastePrepare(formatNoteForCopy(note, settings.copy_format || 'markdown'));
+                        await onPastePrepare(formatNoteForCopy(effectiveNote, settings.copy_format || 'markdown'));
                         setShareOpen(false);
                       } catch (err) {
                         notify(err instanceof Error ? err.message : String(err));
@@ -2807,14 +2846,14 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                             className="note-sidebar-item"
                             onClick={async () => {
                               try {
-                                const firstAction = note.action_items[0]?.text;
+                                const firstAction = effectiveNote.action_items[0]?.text;
                                 const issueTitle = firstAction
-                                  ? `[${note.title || t('会議')}] ${firstAction}`
-                                  : note.title || t('無題のノート');
+                                  ? `[${effectiveNote.title || t('会議')}] ${firstAction}`
+                                  : effectiveNote.title || t('無題のノート');
                                 const issueBody = [
-                                  note.summary ? `## ${t('要約')}\n${note.summary}` : '',
-                                  note.action_items.length > 0
-                                    ? `## ${t('アクション項目')}\n${note.action_items.map((a) => `- [${a.done ? 'x' : ' '}] ${a.text}`).join('\n')}`
+                                  effectiveNote.summary ? `## ${t('要約')}\n${effectiveNote.summary}` : '',
+                                  effectiveNote.action_items.length > 0
+                                    ? `## ${t('アクション項目')}\n${effectiveNote.action_items.map((a) => `- [${a.done ? 'x' : ' '}] ${a.text}`).join('\n')}`
                                     : '',
                                 ]
                                   .filter(Boolean)
@@ -2994,7 +3033,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
           >
             <span>{transcribeError}</span>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              {note.audio_path && onRetranscribeNote && !isRecording && !isProcessing && (
+              {effectiveNote.audio_path && onRetranscribeNote && !isRecording && !isProcessing && (
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -3092,7 +3131,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                 {displayedSegments.length === 0 ? (
                   <div className="note-empty-state" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
                     <span>{isProcessing ? t('文字起こし処理中...') : t('まだ文字起こしがありません')}</span>
-                    {!isRecording && !isProcessing && note.audio_path && onRetranscribeNote && (
+                    {!isRecording && !isProcessing && effectiveNote.audio_path && onRetranscribeNote && (
                       <button
                         type="button"
                         className="btn btn-secondary"

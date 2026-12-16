@@ -120,7 +120,7 @@ pub(super) fn apply_chat_actions(
     default_note_id: Option<&str>,
 ) -> Vec<models::ChatActionResult> {
     let mut results = Vec::new();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::sync::utc_now_rfc3339();
     let sync_on = crate::sync::engine::sync_configured(&data.settings);
 
     for spec in specs {

@@ -203,6 +203,16 @@ fn validate_d1_envelope(v: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn extract_meta_changes(envelope: &Value) -> Option<i64> {
+    envelope
+        .get("result")
+        .and_then(|r| r.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("meta"))
+        .and_then(|meta| meta.get("changes"))
+        .and_then(|c| c.as_i64())
+}
+
 fn extract_rows(envelope: &Value) -> Vec<Value> {
     envelope
         .get("result")
@@ -410,7 +420,17 @@ impl SyncProvider for D1Provider {
                     )
                     .await
                 {
-                    Ok(_) => outcome.pushed_ids.push(note.id.clone()),
+                    Ok(resp) => {
+                        if extract_meta_changes(&resp) == Some(0) {
+                            outcome.conflicts.push(super::PushConflict {
+                                id: note.id.clone(),
+                                reason: "stale_timestamp".to_string(),
+                                server_note: None,
+                            });
+                        } else {
+                            outcome.pushed_ids.push(note.id.clone());
+                        }
+                    }
                     Err(e) if e.to_ascii_lowercase().contains("no such table") => {
                         return Err(e);
                     }
@@ -722,6 +742,7 @@ pub(crate) mod mock {
                     .map_err(|e| format!("mock sqlite prepare failed: {e}"))?;
                 let col_count = stmt.column_count();
                 let mut results = Vec::new();
+                let mut changes: usize = 0;
                 if col_count > 0 {
                     let col_names: Vec<String> = (0..col_count)
                         .map(|i| stmt.column_name(i).unwrap_or("").to_string())
@@ -740,14 +761,18 @@ pub(crate) mod mock {
                         results.push(row.map_err(|e| format!("mock sqlite row error: {e}"))?);
                     }
                 } else {
-                    stmt.execute(rusqlite::params_from_iter(sql_params.iter()))
+                    changes = stmt
+                        .execute(rusqlite::params_from_iter(sql_params.iter()))
                         .map_err(|e| format!("mock sqlite exec failed: {e}"))?;
                 }
                 Ok(json!({
                     "success": true,
                     "result": [{
                         "results": results,
-                        "success": true
+                        "success": true,
+                        "meta": {
+                            "changes": changes
+                        }
                     }]
                 }))
             })
@@ -1074,5 +1099,68 @@ mod tests {
         let (pulled, _) = provider.pull_notes_since(None).await.unwrap();
         assert_eq!(pulled.len(), 1);
         assert_eq!(pulled[0].id, "good-note");
+    }
+
+    #[tokio::test]
+    async fn d1_push_notes_partial_classifies_zero_changes_as_stale_conflict() {
+        let transport = Arc::new(mock::SqliteMockD1Transport::new());
+        let provider = D1Provider::with_transport(transport);
+        provider.ensure_schema().await.unwrap();
+
+        let fresh = RemoteNote {
+            id: "n1".to_string(),
+            updated_at: "2026-12-16T00:00:10.000Z".to_string(),
+            deleted: false,
+            device_id: "dev-a".to_string(),
+            payload: json!({ "title": "Newer" }),
+        };
+        let first = provider.push_notes_partial(&[fresh]).await.unwrap();
+        assert_eq!(first.pushed_ids, vec!["n1".to_string()]);
+        assert!(first.conflicts.is_empty());
+
+        let stale = RemoteNote {
+            id: "n1".to_string(),
+            updated_at: "2026-12-16T00:00:05.000Z".to_string(),
+            deleted: false,
+            device_id: "dev-b".to_string(),
+            payload: json!({ "title": "Stale" }),
+        };
+        let second = provider.push_notes_partial(&[stale]).await.unwrap();
+        assert!(second.pushed_ids.is_empty());
+        assert!(second.failed.is_empty());
+        assert_eq!(second.conflicts.len(), 1);
+        assert_eq!(second.conflicts[0].id, "n1");
+        assert_eq!(second.conflicts[0].reason, "stale_timestamp");
+        assert!(second.conflicts[0].server_note.is_none());
+
+        let stored = provider.fetch_note("n1").await.unwrap().unwrap();
+        assert_eq!(stored.payload["title"], "Newer");
+
+        // Backward compat: transport omitting meta.changes still reports pushed_ids.
+        struct NoMetaTransport;
+        impl D1Transport for NoMetaTransport {
+            fn query<'a>(
+                &'a self,
+                _sql: &'a str,
+                _params: Vec<Value>,
+            ) -> BoxFuture<'a, Result<Value, String>> {
+                Box::pin(async {
+                    Ok(json!({ "success": true, "result": [{ "results": [], "success": true }] }))
+                })
+            }
+        }
+        let compat_provider = D1Provider::with_transport(Arc::new(NoMetaTransport));
+        let compat_out = compat_provider
+            .push_notes_partial(&[RemoteNote {
+                id: "compat-1".to_string(),
+                updated_at: "2026-12-16T00:00:01.000Z".to_string(),
+                deleted: false,
+                device_id: "dev".to_string(),
+                payload: json!({}),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(compat_out.pushed_ids, vec!["compat-1".to_string()]);
+        assert!(compat_out.conflicts.is_empty());
     }
 }

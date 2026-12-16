@@ -54,10 +54,33 @@ pub struct PresenceInfo {
     pub heartbeat_at: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PushConflict {
+    pub id: String,
+    pub reason: String,
+    pub server_note: Option<RemoteNote>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PushBatchOutcome {
     pub pushed_ids: Vec<String>,
+    pub conflicts: Vec<PushConflict>,
     pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncManifestItem {
+    pub id: String,
+    pub updated_at: String,
+    pub deleted: bool,
+    pub sync_seq: i64,
+    pub seg_cnt: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncManifest {
+    pub max_sync_seq: i64,
+    pub items: Vec<SyncManifestItem>,
 }
 
 pub trait SyncProvider: Send + Sync {
@@ -73,6 +96,7 @@ pub trait SyncProvider: Send + Sync {
             self.push_notes(notes).await?;
             Ok(PushBatchOutcome {
                 pushed_ids: notes.iter().map(|n| n.id.clone()).collect(),
+                conflicts: Vec::new(),
                 failed: Vec::new(),
             })
         })
@@ -81,6 +105,9 @@ pub trait SyncProvider: Send + Sync {
         &self,
         cursor: Option<String>,
     ) -> BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>>;
+    fn pull_manifest(&self) -> BoxFuture<'_, Result<Option<SyncManifest>, String>> {
+        Box::pin(async move { Ok(None) })
+    }
     fn fetch_note<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<RemoteNote>, String>>;
     fn push_chats<'a>(&'a self, _chats: &'a [RemoteChatRecord]) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move { Ok(()) })
@@ -227,8 +254,23 @@ pub fn utc_now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub fn parse_rfc3339_millis(ts: &str) -> i64 {
+pub fn parse_rfc3339_utc(ts: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(ts.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_rfc3339_utc(a), parse_rfc3339_utc(b)) {
+        (Some(da), Some(db)) => da.cmp(&db),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.trim().cmp(b.trim()),
+    }
+}
+
+pub fn parse_rfc3339_millis(ts: &str) -> i64 {
+    parse_rfc3339_utc(ts)
         .map(|dt| dt.timestamp_millis())
         .unwrap_or(0)
 }
@@ -275,5 +317,25 @@ mod tests {
         assert_eq!(jst, "2026-01-01T00:00:01.000Z");
         assert_eq!(utc, "2026-01-01T00:00:00.000Z");
         assert!(jst > utc);
+    }
+
+    #[test]
+    fn compare_timestamps_handles_offsets_and_sub_millisecond_precision() {
+        assert_eq!(
+            compare_timestamps("2026-12-01T09:00:00+09:00", "2026-12-01T00:00:00.000Z"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_timestamps("2026-12-01T00:00:00.000500+00:00", "2026-12-01T00:00:00.000Z"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_timestamps("2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.001Z"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_timestamps("2026-12-01T00:00:00.000Z", "invalid"),
+            std::cmp::Ordering::Greater
+        );
     }
 }

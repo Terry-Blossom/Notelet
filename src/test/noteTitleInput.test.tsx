@@ -190,4 +190,104 @@ describe('NoteTitleInput draft flush on unmount and page hide', () => {
     expect(onUpdateNote).toHaveBeenCalledTimes(1);
     expect(onUpdateNote.mock.calls[0][0].title).toBe('手動フラッシュ');
   });
+
+  it('keeps dirty while async onFlushNote is pending, clears on success, and stays dirty on failure or further edits', async () => {
+    const note = { ...createEmptyNote('personal'), id: 'note-async-1', title: '初期' };
+    const onUpdateNote = vi.fn();
+    const onDirtyChange = vi.fn();
+    let resolveFlush!: (val: boolean | void) => void;
+    let rejectFlush!: (err: Error) => void;
+    let mode: 'resolve-true' | 'resolve-false' | 'reject' = 'resolve-true';
+    const onFlushNote = vi.fn(
+      () =>
+        new Promise<boolean | void>((resolve, reject) => {
+          resolveFlush = resolve;
+          rejectFlush = reject;
+          void mode;
+        })
+    );
+
+    const { rerender, unmount } = render(
+      <NoteTitleInput
+        note={note}
+        onUpdateNote={onUpdateNote}
+        onFlushNote={onFlushNote}
+        onDirtyChange={onDirtyChange}
+      />
+    );
+
+    const input = screen.getByLabelText('ノートタイトル');
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '保存待ちタイトル' } });
+    fireEvent.blur(input);
+
+    expect(onUpdateNote).toHaveBeenCalledTimes(1);
+    expect(onFlushNote).toHaveBeenCalledTimes(1);
+    // Must stay dirty while async flush is still pending (never cleared synchronously).
+    expect(onDirtyChange).toHaveBeenLastCalledWith('note-async-1', true);
+
+    // Simulate parent updating note.title optimistically while flush is still in flight.
+    rerender(
+      <NoteTitleInput
+        note={{ ...note, title: '保存待ちタイトル' }}
+        onUpdateNote={onUpdateNote}
+        onFlushNote={onFlushNote}
+        onDirtyChange={onDirtyChange}
+      />
+    );
+    expect(onDirtyChange).toHaveBeenLastCalledWith('note-async-1', true);
+
+    // Resolving false keeps dirty=true
+    mode = 'resolve-false';
+    await act(async () => {
+      resolveFlush(false);
+      await Promise.resolve();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith('note-async-1', true);
+
+    // Retry and edit again while flush is awaiting -> stays dirty even after flush resolves true
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '編集中1' } });
+    fireEvent.blur(input);
+    expect(onFlushNote).toHaveBeenCalledTimes(2);
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '編集中2' } });
+    await act(async () => {
+      resolveFlush(true);
+      await Promise.resolve();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith('note-async-1', true);
+
+    // Rejecting keeps dirty=true
+    mode = 'reject';
+    fireEvent.blur(input);
+    expect(onFlushNote).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      rejectFlush(new Error('disk full'));
+      await Promise.resolve();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith('note-async-1', true);
+
+    // Succeeding when draft unchanged clears dirty=false
+    mode = 'resolve-true';
+    fireEvent.blur(input);
+    expect(onFlushNote).toHaveBeenCalledTimes(4);
+    await act(async () => {
+      resolveFlush(true);
+      await Promise.resolve();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith('note-async-1', false);
+
+    // Unmount while an async flush is in flight does not fire duplicate onFlushNote
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'アンマウント中' } });
+    fireEvent.blur(input);
+    expect(onFlushNote).toHaveBeenCalledTimes(5);
+    unmount();
+    expect(onFlushNote).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      resolveFlush(true);
+      await Promise.resolve();
+    });
+  });
 });

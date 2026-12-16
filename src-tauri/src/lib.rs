@@ -47,6 +47,7 @@ struct AppState {
     chat_gen: std::sync::atomic::AtomicU64,
     recording_notification: std::sync::Arc<recording_notification::RecordingNotificationController>,
     active_recording_note_id: Arc<Mutex<Option<String>>>,
+    sync_protection: Arc<crate::sync::engine::SyncProtectionMap>,
     sync_engine: Arc<SyncEngine>,
     soniox_ws_tx: Mutex<Option<tokio::sync::mpsc::Sender<asr::SonioxStreamMsg>>>,
     soniox_ws_result: Mutex<Option<tokio::sync::oneshot::Receiver<asr::SonioxRealtimeSessionResult>>>,
@@ -108,6 +109,46 @@ async fn clear_recording_heartbeat_for_note(
     crate::sync::engine::clear_recording_presence(&settings, note_id, &device_id).await
 }
 
+fn clear_active_recording_if_epoch(
+    active: &Mutex<Option<String>>,
+    current_epoch: &std::sync::atomic::AtomicU64,
+    expected_epoch: u64,
+) -> Option<String> {
+    if current_epoch.load(std::sync::atomic::Ordering::SeqCst) != expected_epoch {
+        return None;
+    }
+    let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+    if current_epoch.load(std::sync::atomic::Ordering::SeqCst) != expected_epoch {
+        return None;
+    }
+    guard.take()
+}
+
+fn resolve_active_recording_for_state(
+    active: &Mutex<Option<String>>,
+    rec_state: &str,
+) -> Option<String> {
+    let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(rec_state, "recording" | "paused") {
+        guard.clone()
+    } else {
+        *guard = None;
+        None
+    }
+}
+
+fn resolve_effective_active_recording_note_id(
+    active: &Mutex<Option<String>>,
+    audio: &Mutex<AudioManager>,
+) -> Option<String> {
+    let rec_state = audio
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .status()
+        .state;
+    resolve_active_recording_for_state(active, &rec_state)
+}
+
 fn spawn_recording_sync_heartbeat(app: tauri::AppHandle, note_id: String, epoch: u64) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
@@ -126,6 +167,13 @@ fn spawn_recording_sync_heartbeat(app: tauri::AppHandle, note_id: String, epoch:
                 audio.status().state
             };
             if rec_state == "idle" || rec_state == "error" {
+                if let Some(cleared_id) = clear_active_recording_if_epoch(
+                    &st.active_recording_note_id,
+                    &st.recording_epoch,
+                    epoch,
+                ) {
+                    let _ = clear_recording_heartbeat_for_note(st.inner(), &cleared_id).await;
+                }
                 break;
             }
             if rec_state != "recording" {
@@ -140,11 +188,12 @@ fn spawn_recording_sync_heartbeat(app: tauri::AppHandle, note_id: String, epoch:
 
 fn schedule_sync_after_change(app: &tauri::AppHandle) {
     let app = app.clone();
-    let (data, active_rec, sync_engine) = {
+    let (data, active_rec, sync_protection, sync_engine) = {
         let state = app.state::<AppState>();
         (
             Arc::clone(&state.data),
             Arc::clone(&state.active_recording_note_id),
+            Arc::clone(&state.sync_protection),
             Arc::clone(&state.sync_engine),
         )
     };
@@ -152,16 +201,30 @@ fn schedule_sync_after_change(app: &tauri::AppHandle) {
         let app = app.clone();
         let data = Arc::clone(&data);
         let active_rec = Arc::clone(&active_rec);
+        let sync_protection = Arc::clone(&sync_protection);
         Box::pin(async move {
             let (device_id, device_name) = {
                 let st = app.state::<AppState>();
+                let _ = resolve_effective_active_recording_note_id(
+                    &st.active_recording_note_id,
+                    &st.audio,
+                );
                 let mut guard = lock_data(st.inner());
                 (
                     ensure_settings_device_id(&mut guard.settings),
                     local_device_name(),
                 )
             };
-            let _ = run_sync_and_emit(app, data, Some(active_rec), device_id, device_name).await;
+            let _ = run_sync_and_emit(
+                app,
+                data,
+                Some(active_rec),
+                Some(sync_protection),
+                device_id,
+                device_name,
+                false,
+            )
+            .await;
         })
     });
 }
@@ -226,42 +289,61 @@ fn save_settings(
 }
 
 fn bump_monotonic_updated_at(current: &mut String, candidate: &str) {
-    let cur_ms = crate::sync::parse_rfc3339_millis(current);
-    let cand_ms = crate::sync::parse_rfc3339_millis(candidate);
-    if cand_ms > cur_ms {
-        *current = candidate.to_string();
-    } else if cur_ms > 0 {
-        let next_ms = cur_ms.saturating_add(1);
-        if let Some(dt) = chrono::DateTime::from_timestamp_millis(next_ms) {
-            *current = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cur_dt = crate::sync::parse_rfc3339_utc(current);
+    let cand_dt = crate::sync::parse_rfc3339_utc(candidate);
+    match (cur_dt, cand_dt) {
+        (Some(c), Some(n)) if n > c => {
+            *current = crate::sync::normalize_utc_timestamp(candidate);
         }
-    } else {
-        *current = candidate.to_string();
+        (Some(c), _) => {
+            let next_ms = c.timestamp_millis().saturating_add(1);
+            if let Some(dt) = chrono::DateTime::from_timestamp_millis(next_ms) {
+                *current = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            }
+        }
+        (None, _) => {
+            *current = crate::sync::normalize_utc_timestamp(candidate);
+        }
     }
 }
 
+const STALE_PERSIST_METADATA_SKEW_MS: i64 = 5_000;
+
 fn merge_stale_persist_note(existing: &Note, note: &mut Note) {
-    let existing_ms = crate::sync::parse_rfc3339_millis(&existing.updated_at);
-    let incoming_ms = crate::sync::parse_rfc3339_millis(&note.updated_at);
+    let existing_dt = crate::sync::parse_rfc3339_utc(&existing.updated_at);
+    let incoming_dt = crate::sync::parse_rfc3339_utc(&note.updated_at);
+    let existing_is_newer = matches!((existing_dt, incoming_dt), (Some(e), Some(i)) if e > i);
     if (note.segments.is_empty() && !existing.segments.is_empty())
-        || (existing.segments.len() > note.segments.len()
-            && incoming_ms > 0
-            && existing_ms > incoming_ms)
+        || (existing.segments.len() > note.segments.len() && existing_is_newer)
     {
         note.segments = existing.segments.clone();
+    }
+    if note.duration_sec == 0 && existing.duration_sec > 0 {
+        note.duration_sec = existing.duration_sec;
     }
     if note.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
         note.summary = existing.summary.clone();
     }
-    if incoming_ms > 0 && existing_ms > incoming_ms {
-        note.title = existing.title.clone();
-        note.manual_notes = existing.manual_notes.clone();
+    if existing_is_newer {
+        let (Some(e_dt), Some(i_dt)) = (existing_dt, incoming_dt) else {
+            return;
+        };
+        let skew_ms = (e_dt - i_dt).num_milliseconds();
+        let preserve_recent_metadata_edits = skew_ms <= STALE_PERSIST_METADATA_SKEW_MS
+            && (note.title != existing.title
+                || note.folder_id != existing.folder_id
+                || note.manual_notes != existing.manual_notes
+                || note.tags != existing.tags);
+        if skew_ms > STALE_PERSIST_METADATA_SKEW_MS {
+            note.title = existing.title.clone();
+            note.manual_notes = existing.manual_notes.clone();
+            note.folder_id = existing.folder_id.clone();
+            note.tags = existing.tags.clone();
+        }
         note.summary = existing.summary.clone();
         note.decisions = existing.decisions.clone();
         note.action_items = existing.action_items.clone();
         note.follow_up_draft = existing.follow_up_draft.clone();
-        note.folder_id = existing.folder_id.clone();
-        note.tags = existing.tags.clone();
         note.participants = existing.participants.clone();
         note.pinned = existing.pinned;
         note.storage_mode = existing.storage_mode.clone();
@@ -270,6 +352,9 @@ fn merge_stale_persist_note(existing: &Note, note: &mut Note) {
         note.transcribe_pending = existing.transcribe_pending;
         note.sync = existing.sync.clone();
         note.updated_at = existing.updated_at.clone();
+        if preserve_recent_metadata_edits {
+            bump_monotonic_updated_at(&mut note.updated_at, &existing.updated_at);
+        }
     }
 }
 
@@ -458,7 +543,7 @@ fn delete_folder(
         return Err("既定のスペースは削除できません。".to_string());
     }
     let sync_on = sync_configured(&data.settings);
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::sync::utc_now_rfc3339();
     let mut moved_any = false;
     data.folders.retain(|f| f.id != folder_id);
     for note in data.notes.iter_mut() {
@@ -565,7 +650,7 @@ fn apply_popup_chat_sessions_update(
             dirty_note_ids.push(nid);
         }
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::sync::utc_now_rfc3339();
     for nid in &dirty_note_ids {
         if let Some(note) = data.notes.iter_mut().find(|n| n.id == *nid) {
             if note.sync.status == "synced" {
@@ -755,7 +840,7 @@ fn persist_live_transcript_segment(
     if let Some(note) = data.notes.iter_mut().find(|n| n.id == note_id) {
         if !note.segments.iter().any(|s| s.id == seg.id) {
             note.segments.push(seg.clone());
-            bump_monotonic_updated_at(&mut note.updated_at, &chrono::Utc::now().to_rfc3339());
+            bump_monotonic_updated_at(&mut note.updated_at, &crate::sync::utc_now_rfc3339());
             let _ = storage::save_snapshot(&data);
         }
     }
@@ -825,30 +910,70 @@ async fn start_recording(
             Err(err) => {
                 android_audio::unregister_sink();
                 android_audio::stop_system_audio_capture(false);
+                let _ = resolve_effective_active_recording_note_id(
+                    &state.active_recording_note_id,
+                    &state.audio,
+                );
                 return Err(err);
             }
         }
     };
     #[cfg(not(target_os = "android"))]
     let status = {
-        let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
-        audio.start(
-            source_mode,
-            device_id,
-            settings.mic_gain,
-            settings.system_gain,
-            note_id.as_deref(),
-        )?
+        let res = {
+            let mut audio = state.audio.lock().unwrap_or_else(|e| e.into_inner());
+            audio.start(
+                source_mode,
+                device_id,
+                settings.mic_gain,
+                settings.system_gain,
+                note_id.as_deref(),
+            )
+        };
+        match res {
+            Ok(st) => st,
+            Err(err) => {
+                let _ = resolve_effective_active_recording_note_id(
+                    &state.active_recording_note_id,
+                    &state.audio,
+                );
+                return Err(err);
+            }
+        }
     };
     state.recording_notification.on_recording_started(
         &settings.ui_language,
         settings.show_transcript_on_lock_screen,
     );
 
+    let target_note_id = note_id.clone().filter(|s| !s.trim().is_empty());
     let epoch = state
         .recording_epoch
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
+    {
+        let mut active = state
+            .active_recording_note_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = target_note_id.clone();
+    }
+    let immediate_state = state
+        .audio
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .status()
+        .state;
+    let failed_immediately = matches!(status.state.as_str(), "idle" | "error")
+        || matches!(immediate_state.as_str(), "idle" | "error");
+    if failed_immediately {
+        let _ = clear_active_recording_if_epoch(
+            &state.active_recording_note_id,
+            &state.recording_epoch,
+            epoch,
+        );
+    }
+
     let status_emitter = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -865,6 +990,17 @@ async fn start_recording(
             let _ = status_emitter.emit("recording-status", status);
             if state_name == "idle" || state_name == "error" {
                 st.recording_notification.on_recording_stopped();
+                if let Some(cleared_id) = clear_active_recording_if_epoch(
+                    &st.active_recording_note_id,
+                    &st.recording_epoch,
+                    epoch,
+                ) {
+                    let app_handle = status_emitter.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_handle.state::<AppState>();
+                        let _ = clear_recording_heartbeat_for_note(st.inner(), &cleared_id).await;
+                    });
+                }
                 break;
             }
         }
@@ -879,22 +1015,10 @@ async fn start_recording(
         let _ = overlay::show_overlay_window(&app, &win, &mut data.settings);
     }
 
-    let target_note_id = note_id.clone().filter(|s| !s.trim().is_empty());
-    if let Some(note_id) = target_note_id.clone() {
-        {
-            let mut active = state
-                .active_recording_note_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *active = Some(note_id.clone());
+    if !failed_immediately {
+        if let Some(note_id) = target_note_id.clone() {
+            spawn_recording_sync_heartbeat(app.clone(), note_id, epoch);
         }
-        spawn_recording_sync_heartbeat(app.clone(), note_id, epoch);
-    } else {
-        let mut active = state
-            .active_recording_note_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *active = None;
     }
 
     // Clear any leftover Soniox WebSocket handles from a prior recording session.
@@ -1491,11 +1615,24 @@ async fn stop_recording(
         let _ = ws_tx.try_send(asr::SonioxStreamMsg::Stop);
     }
     state.recording_notification.on_recording_stopped();
-    let note_id = state
-        .active_recording_note_id
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let note_id = {
+        let mut active = state
+            .active_recording_note_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let taken = active.take();
+        if let Some(ref id) = taken {
+            // Keep sync off this note across the handoff gap until transcribe_recording finishes
+            // (with a bounded grace timeout in case transcribe_recording is never invoked).
+            state.sync_protection.protect_temporarily(
+                id,
+                std::time::Duration::from_secs(
+                    crate::sync::engine::TRANSCRIBE_PROTECTION_GRACE_SECS,
+                ),
+            );
+        }
+        taken
+    };
     if let Some(note_id) = note_id {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1680,7 +1817,7 @@ fn apply_summary_result(
                 0,
                 models::SummaryRevision {
                     id: uuid::Uuid::new_v4().to_string(),
-                    created_at: chrono::Utc::now().to_rfc3339(),
+                    created_at: crate::sync::utc_now_rfc3339(),
                     model_label: model_label.to_string(),
                     summary: note.summary.clone(),
                 },
@@ -1701,14 +1838,14 @@ fn apply_summary_result(
         changed = true;
     }
     if changed {
-        note.updated_at = chrono::Utc::now().to_rfc3339();
+        note.updated_at = crate::sync::utc_now_rfc3339();
     }
 }
 
 fn apply_follow_up_draft(note: &mut Note, snapshot: &Note, draft: String) {
     if note.follow_up_draft == snapshot.follow_up_draft {
         note.follow_up_draft = draft;
-        note.updated_at = chrono::Utc::now().to_rfc3339();
+        note.updated_at = crate::sync::utc_now_rfc3339();
     }
 }
 
@@ -1816,6 +1953,7 @@ async fn transcribe_recording(
     live_segments: Option<Vec<models::TranscriptSegment>>,
     realtime_used: Option<bool>,
 ) -> Result<Note, String> {
+    let _sync_protect_guard = state.sync_protection.acquire_guard(note_id.clone());
     let (settings, dictionary, existing_note) = {
         let data = lock_data(state.inner());
         let note = data.notes.iter().find(|n| n.id == note_id).cloned();
@@ -2044,7 +2182,7 @@ async fn transcribe_recording(
                             let _ = std::fs::remove_file(&retain_source);
                         }
                         storage::remove_file_if_exists(&wav_path);
-                        let now_ts = chrono::Utc::now().to_rfc3339();
+                        let now_ts = crate::sync::utc_now_rfc3339();
                         let mut data = lock_data(state.inner());
                         if let Some(latest) = data.notes.iter_mut().find(|n| n.id == note.id) {
                             latest.audio_path = Some(retained_path);
@@ -2117,7 +2255,7 @@ async fn transcribe_recording(
     let mut retained_audio_update: Option<(Option<String>, bool)> = None;
     note.asr_model_id = settings.active_asr_model_id.clone();
     note.asr_provider_label = model_name;
-    note.updated_at = chrono::Utc::now().to_rfc3339();
+    note.updated_at = crate::sync::utc_now_rfc3339();
 
     if used_retained_copy {
         if let Some(ref dec) = cleanup_decrypted {
@@ -2170,7 +2308,7 @@ async fn transcribe_recording(
         }),
     );
 
-    let now_ts = chrono::Utc::now().to_rfc3339();
+    let now_ts = crate::sync::utc_now_rfc3339();
     let (final_note, should_sync) = {
         let mut data = lock_data(state.inner());
         let sync_on = sync_configured(&data.settings);
@@ -2284,6 +2422,13 @@ fn merge_live_segments(
     }
 }
 
+fn ensure_note_has_summarizable_content(note: &Note) -> Result<(), String> {
+    if note.segments.is_empty() && note.manual_notes.trim().is_empty() {
+        return Err("要約対象の文字起こしやメモがありません。".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn summarize_note_cmd(
     app: tauri::AppHandle,
@@ -2310,6 +2455,7 @@ async fn summarize_note_cmd(
     if let Some(ref segs) = live_segments {
         merge_live_segments(&mut note.segments, segs);
     }
+    ensure_note_has_summarizable_content(&note)?;
     let (summary, decisions, action_items) =
         llm::summarize_note(&settings, &note, template_id.as_deref()).await?;
     let generated_title = if note.title.trim().is_empty() {
@@ -2700,7 +2846,7 @@ async fn chat_notes_cmd(
         0,
         ChatHistoryItem {
             id: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::sync::utc_now_rfc3339(),
             space_id,
             question,
             answer: ans.answer.clone(),
@@ -2872,8 +3018,13 @@ async fn sync_test_connection(state: State<'_, AppState>) -> Result<(), String> 
 
 #[tauri::command]
 async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<AppDataSnapshot, String> {
+    let _ = resolve_effective_active_recording_note_id(
+        &state.active_recording_note_id,
+        &state.audio,
+    );
     let data = Arc::clone(&state.data);
     let active_rec = Arc::clone(&state.active_recording_note_id);
+    let sync_protection = Arc::clone(&state.sync_protection);
     let (device_id, device_name) = {
         let mut guard = lock_data(state.inner());
         (
@@ -2881,7 +3032,16 @@ async fn sync_now(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<A
             local_device_name(),
         )
     };
-    run_sync_and_emit(app, data, Some(active_rec), device_id, device_name).await
+    run_sync_and_emit(
+        app,
+        data,
+        Some(active_rec),
+        Some(sync_protection),
+        device_id,
+        device_name,
+        true,
+    )
+    .await
 }
 
 fn merge_fetched_cloud_note(existing: &Note, mut remote: Note) -> Note {
@@ -3214,7 +3374,7 @@ fn share_android_export(export_path: &std::path::Path, mime_type: &str) -> Resul
 #[tauri::command]
 fn purge_all_data(state: State<AppState>) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::sync::utc_now_rfc3339();
     let purged_tombstones: Vec<models::DeletedNoteRecord> = data
         .notes
         .iter()
@@ -3223,6 +3383,7 @@ fn purge_all_data(state: State<AppState>) -> Result<AppDataSnapshot, String> {
             note_id: n.id.clone(),
             notion_page_id: n.imported_notion_page_id.clone(),
             deleted_at: now.clone(),
+            synced: false,
         })
         .collect();
     for n in &data.notes {
@@ -3621,6 +3782,7 @@ pub fn run() {
             recording_notification::RecordingNotificationController::new(),
         ),
         active_recording_note_id: Arc::new(Mutex::new(None)),
+        sync_protection: Arc::new(crate::sync::engine::SyncProtectionMap::new()),
         sync_engine: Arc::clone(&sync_engine),
         soniox_ws_tx: Mutex::new(None),
         soniox_ws_result: Mutex::new(None),
@@ -3690,12 +3852,17 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let sync_data = app.state::<AppState>().data.clone();
             let sync_active_rec = app.state::<AppState>().active_recording_note_id.clone();
+            let sync_protection = app.state::<AppState>().sync_protection.clone();
             // 省電力のため 60 秒定期ポーリングは廃止し、起動時・編集デバウンス・手動同期・画面復帰時のイベント駆動同期のみ行う。
             tauri::async_runtime::spawn({
                 let app_handle = app_handle.clone();
                 let sync_data = Arc::clone(&sync_data);
                 async move {
                     let st = app_handle.state::<AppState>();
+                    let _ = resolve_effective_active_recording_note_id(
+                        &st.active_recording_note_id,
+                        &st.audio,
+                    );
                     let (device_id, device_name) = {
                         let mut guard = lock_data(st.inner());
                         (
@@ -3707,8 +3874,10 @@ pub fn run() {
                         app_handle,
                         sync_data,
                         Some(sync_active_rec),
+                        Some(sync_protection),
                         device_id,
                         device_name,
+                        true,
                     )
                     .await;
                 }
@@ -4764,11 +4933,13 @@ mod tests {
             note_id: "restored-1".to_string(),
             notion_page_id: None,
             deleted_at: "2026-12-10T00:00:00Z".to_string(),
+            synced: false,
         });
         data.deleted_notes.push(models::DeletedNoteRecord {
             note_id: "still-deleted".to_string(),
             notion_page_id: None,
             deleted_at: "2026-12-10T00:00:00Z".to_string(),
+            synced: false,
         });
 
         let mut backup = empty_snapshot();
@@ -4817,5 +4988,123 @@ mod tests {
         let mut segments = base.clone();
         segments.segments.push(make_segment("s-1", "live transcript"));
         assert!(!note_critical_metadata_changed(Some(&base), &segments));
+    }
+
+    #[test]
+    fn clear_active_recording_if_epoch_only_clears_matching_epoch() {
+        let active = Mutex::new(Some("rec-1".to_string()));
+        let epoch = std::sync::atomic::AtomicU64::new(5);
+
+        assert_eq!(clear_active_recording_if_epoch(&active, &epoch, 4), None);
+        assert_eq!(active.lock().unwrap().as_deref(), Some("rec-1"));
+
+        epoch.store(6, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(clear_active_recording_if_epoch(&active, &epoch, 5), None);
+        assert_eq!(active.lock().unwrap().as_deref(), Some("rec-1"));
+
+        assert_eq!(
+            clear_active_recording_if_epoch(&active, &epoch, 6),
+            Some("rec-1".to_string())
+        );
+        assert_eq!(*active.lock().unwrap(), None);
+        assert_eq!(clear_active_recording_if_epoch(&active, &epoch, 6), None);
+    }
+
+    #[test]
+    fn resolve_effective_active_recording_clears_stale_id_for_idle_and_error() {
+        let idle_audio = Mutex::new(AudioManager::new());
+        let active = Mutex::new(Some("stale-note".to_string()));
+        assert_eq!(
+            resolve_effective_active_recording_note_id(&active, &idle_audio),
+            None
+        );
+        assert_eq!(*active.lock().unwrap(), None);
+
+        let err_active = Mutex::new(Some("err-note".to_string()));
+        assert_eq!(resolve_active_recording_for_state(&err_active, "error"), None);
+        assert_eq!(*err_active.lock().unwrap(), None);
+
+        let rec_active = Mutex::new(Some("live-note".to_string()));
+        assert_eq!(
+            resolve_active_recording_for_state(&rec_active, "recording"),
+            Some("live-note".to_string())
+        );
+        assert_eq!(
+            resolve_active_recording_for_state(&rec_active, "paused"),
+            Some("live-note".to_string())
+        );
+        assert_eq!(rec_active.lock().unwrap().as_deref(), Some("live-note"));
+    }
+
+    #[test]
+    fn ensure_note_has_summarizable_content_rejects_empty_context() {
+        let mut empty = test_note();
+        empty.segments.clear();
+        empty.manual_notes = "   \n\t ".to_string();
+        assert_eq!(
+            ensure_note_has_summarizable_content(&empty),
+            Err("要約対象の文字起こしやメモがありません。".to_string())
+        );
+
+        let mut with_memo = empty.clone();
+        with_memo.manual_notes = "会議メモ".to_string();
+        assert!(ensure_note_has_summarizable_content(&with_memo).is_ok());
+
+        let mut with_seg = empty;
+        with_seg.segments.push(make_segment("s-1", "発話"));
+        assert!(ensure_note_has_summarizable_content(&with_seg).is_ok());
+    }
+
+    #[test]
+    fn merge_stale_persist_note_keeps_recent_metadata_edits_within_skew_window() {
+        let mut existing = test_note();
+        existing.title = "旧タイトル".to_string();
+        existing.folder_id = "personal".to_string();
+        existing.manual_notes = "旧メモ".to_string();
+        existing.tags = vec!["old".to_string()];
+        existing.segments = vec![make_segment("s1", "保持する発話")];
+        existing.duration_sec = 1957;
+        existing.updated_at = "2026-12-16T01:00:00.001Z".to_string();
+
+        let mut incoming = existing.clone();
+        incoming.title = "リネーム後".to_string();
+        incoming.folder_id = "meeting".to_string();
+        incoming.manual_notes = "追記メモ".to_string();
+        incoming.tags = vec!["講義".to_string()];
+        incoming.segments.clear();
+        incoming.duration_sec = 0;
+        // 1ms behind synthetic monotonic bump
+        incoming.updated_at = "2026-12-16T01:00:00.000Z".to_string();
+
+        merge_stale_persist_note(&existing, &mut incoming);
+        assert_eq!(incoming.title, "リネーム後");
+        assert_eq!(incoming.folder_id, "meeting");
+        assert_eq!(incoming.manual_notes, "追記メモ");
+        assert_eq!(incoming.tags, vec!["講義".to_string()]);
+        assert_eq!(incoming.segments.len(), 1);
+        assert_eq!(incoming.duration_sec, 1957);
+        assert!(
+            crate::sync::compare_timestamps(&incoming.updated_at, &existing.updated_at)
+                == std::cmp::Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn sync_protection_map_handles_raii_guard_and_expiry() {
+        let map = Arc::new(crate::sync::engine::SyncProtectionMap::new());
+        map.protect_temporarily("n-exp", std::time::Duration::from_millis(20));
+        assert!(map.is_protected("n-exp"));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!map.is_protected("n-exp"));
+
+        map.protect_temporarily("n-guard", std::time::Duration::from_secs(15));
+        let g1 = map.acquire_guard("n-guard".to_string());
+        let g2 = map.acquire_guard("n-guard".to_string());
+        assert!(map.is_protected("n-guard"));
+        drop(g1);
+        assert!(map.is_protected("n-guard"));
+        drop(g2);
+        // Dropping the last guard clears any remaining grace period immediately.
+        assert!(!map.is_protected("n-guard"));
     }
 }

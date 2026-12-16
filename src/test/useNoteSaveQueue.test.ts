@@ -94,7 +94,7 @@ describe('useNoteSaveQueue serialization, retry, and patch merging', () => {
     act(() => {
       result.current.queue.queueNoteUpdate({ ...note, title: 'A' });
     });
-    let flush1!: Promise<void>;
+    let flush1!: Promise<boolean>;
     act(() => {
       flush1 = result.current.queue.flushPendingNote('n-serial');
     });
@@ -104,7 +104,7 @@ describe('useNoteSaveQueue serialization, retry, and patch merging', () => {
       result.current.queue.queueNoteUpdate({ ...note, title: 'AB' });
       result.current.queue.queueNoteUpdate({ ...note, title: 'ABC' });
     });
-    let flush2!: Promise<void>;
+    let flush2!: Promise<boolean>;
     act(() => {
       flush2 = result.current.queue.flushPendingNote('n-serial');
     });
@@ -124,7 +124,9 @@ describe('useNoteSaveQueue serialization, retry, and patch merging', () => {
 
     await act(async () => {
       resolvers[1]();
-      await Promise.all([flush1, flush2]);
+      const [ok1, ok2] = await Promise.all([flush1, flush2]);
+      expect(ok1).toBe(true);
+      expect(ok2).toBe(true);
     });
 
     expect(savedOrder).toEqual(['A', 'ABC']);
@@ -150,9 +152,11 @@ describe('useNoteSaveQueue serialization, retry, and patch merging', () => {
       result.current.queue.queueNoteUpdate({ ...note, title: '保存リトライ対象' });
     });
 
+    let firstOk = true;
     await act(async () => {
-      await result.current.queue.flushPendingNote('n-retry');
+      firstOk = await result.current.queue.flushPendingNote('n-retry');
     });
+    expect(firstOk).toBe(false);
 
     expect(attempts).toBe(1);
     expect(banner).toHaveBeenCalledWith('Error: sqlite busy');

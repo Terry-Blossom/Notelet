@@ -80,6 +80,7 @@ interface SettingsViewProps {
   effectiveSourceMode?: AudioSourceMode;
   onSelectSourceMode?: (mode: AudioSourceMode) => Promise<void> | void;
   syncStatus?: SyncStatusEvent | null;
+  onBeforeSync?: () => Promise<void> | void;
   onSyncSnapshot?: (snapshot: AppDataSnapshot) => void;
   onRefreshAll?: () => Promise<void> | void;
 }
@@ -130,6 +131,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   effectiveSourceMode,
   onSelectSourceMode,
   syncStatus,
+  onBeforeSync,
   onSyncSnapshot,
   onRefreshAll,
 }) => {
@@ -2002,6 +2004,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <SyncSettingsPanel
             settings={settings}
             syncStatus={syncStatus}
+            onBeforeSync={onBeforeSync}
             onSyncSnapshot={onSyncSnapshot}
             onConfigSaved={onRefreshAll}
             onNotice={flash}

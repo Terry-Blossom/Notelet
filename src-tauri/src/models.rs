@@ -672,6 +672,8 @@ pub struct DeletedNoteRecord {
     pub note_id: String,
     pub notion_page_id: Option<String>,
     pub deleted_at: String,
+    #[serde(default)]
+    pub synced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -114,7 +114,10 @@ class RecordingNotificationService : Service() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    SystemAudioCaptureBridge.stopCaptureInternal(keepServiceAlive = false)
+    val wasCapturing = SystemAudioCaptureBridge.stopCaptureInternal(keepServiceAlive = false)
+    if (wasCapturing) {
+      SystemAudioCaptureBridge.notifyNativeCaptureStopped("service_task_removed")
+    }
     markStopped()
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     stopSelf()
@@ -122,7 +125,10 @@ class RecordingNotificationService : Service() {
   }
 
   override fun onDestroy() {
-    SystemAudioCaptureBridge.stopCaptureInternal(keepServiceAlive = false)
+    val wasCapturing = SystemAudioCaptureBridge.stopCaptureInternal(keepServiceAlive = false)
+    if (wasCapturing) {
+      SystemAudioCaptureBridge.notifyNativeCaptureStopped("service_destroyed")
+    }
     markStopped()
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     super.onDestroy()

@@ -88,19 +88,31 @@ function foldersEqual(a: Folder[], b: Folder[]): boolean {
   return true;
 }
 
+function segmentsEqual(
+  a: Note['segments'] | undefined,
+  b: Note['segments'] | undefined
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const l = left[i];
+    const r = right[i];
+    if (
+      l.id !== r.id ||
+      l.start_ms !== r.start_ms ||
+      l.end_ms !== r.end_ms ||
+      l.speaker !== r.speaker ||
+      l.text !== r.text
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function syncedContentChanged(prev: Note, next: Note): boolean {
-  const segmentsChanged =
-    prev.segments.length !== next.segments.length ||
-    prev.segments.some((seg, i) => {
-      const other = next.segments[i];
-      return (
-        seg.id !== other.id ||
-        seg.start_ms !== other.start_ms ||
-        seg.end_ms !== other.end_ms ||
-        seg.speaker !== other.speaker ||
-        seg.text !== other.text
-      );
-    });
   return (
     prev.title !== next.title ||
     prev.created_at !== next.created_at ||
@@ -115,7 +127,7 @@ export function syncedContentChanged(prev: Note, next: Note): boolean {
     (prev.follow_up_draft ?? '') !== (next.follow_up_draft ?? '') ||
     Boolean(prev.pinned) !== Boolean(next.pinned) ||
     !summaryHistoryEqual(prev.summary_history, next.summary_history) ||
-    segmentsChanged
+    !segmentsEqual(prev.segments, next.segments)
   );
 }
 
@@ -157,17 +169,7 @@ export function mergeSyncedSnapshot(
     );
     if (
       incomingUpdatedMs !== localUpdatedMs ||
-      next.title !== note.title ||
-      next.created_at !== note.created_at ||
-      next.folder_id !== note.folder_id ||
-      next.summary !== note.summary ||
-      next.manual_notes !== note.manual_notes ||
-      (next.follow_up_draft ?? '') !== (note.follow_up_draft ?? '') ||
-      Boolean(next.pinned) !== Boolean(note.pinned) ||
-      !stringArrayEqual(next.tags, note.tags) ||
-      !stringArrayEqual(next.participants, note.participants) ||
-      !stringArrayEqual(next.decisions, note.decisions) ||
-      !actionItemsEqual(next.action_items, note.action_items) ||
+      syncedContentChanged(note, next) ||
       next.storage_mode !== note.storage_mode ||
       syncChanged ||
       remoteRecordingChanged
@@ -180,7 +182,22 @@ export function mergeSyncedSnapshot(
     }
     return note;
   });
-  const notes = mapped.filter((note) => pendingNoteIds?.has(note.id) || incomingById.has(note.id));
+  const deletedById = new Map(
+    (incoming.deleted_notes ?? []).map((rec) => [rec.note_id, timestampMs(rec.deleted_at)])
+  );
+  const notes = mapped.filter((note) => {
+    if (pendingNoteIds?.has(note.id)) return true;
+    if (incomingById.has(note.id)) return true;
+    const deletedMs = deletedById.get(note.id);
+    if (deletedMs !== undefined) {
+      const localUpdatedMs = timestampMs(note.updated_at);
+      if (note.sync?.status === 'pending' && deletedMs > 0 && localUpdatedMs > deletedMs) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  });
   if (notes.length !== mapped.length) {
     changed = true;
   }

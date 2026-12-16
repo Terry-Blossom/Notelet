@@ -1,6 +1,7 @@
 use super::{
-    build, is_provider_configured, load_provider_secrets, normalize_provider_id, parse_rfc3339_millis,
-    utc_now_rfc3339, PresenceInfo, PushBatchOutcome, RemoteChatRecord, RemoteNote, SyncProvider,
+    build, compare_timestamps, is_provider_configured, load_provider_secrets,
+    normalize_provider_id, parse_rfc3339_utc, utc_now_rfc3339, PresenceInfo, PushBatchOutcome,
+    PushConflict, RemoteChatRecord, RemoteNote, SyncProvider,
 };
 use crate::models::{
     AppDataSnapshot, AppSettings, ChatHistoryItem, Note, PopupChatSession, RemoteRecordingInfo,
@@ -19,9 +20,96 @@ pub const REMOTE_RECORDING_STALE_SECS: i64 = 180;
 pub const RECORDING_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const SYNC_DEBOUNCE_SECS: u64 = 3;
 pub const SYNC_INTERVAL_SECS: u64 = 60;
+pub const TRANSCRIBE_PROTECTION_GRACE_SECS: u64 = 15;
 
 const SYNC_RETRY_BASE_MS: i64 = 5_000;
 pub const SYNC_RETRY_MAX_MS: i64 = 300_000;
+const MANIFEST_CHECK_INTERVAL_MS: u64 = 60_000;
+const MANIFEST_FETCH_CAP: usize = 20;
+const EMPTY_SEGMENTS_OVERWRITE_ERR: &str =
+    "サーバー側の文字起こし保護により空データでの上書きを防止しました";
+const STALE_CONFLICT_MERGED_ERR: &str =
+    "サーバー側に新しい更新があり保存が競合しました。最新内容を取り込みました";
+const STALE_CONFLICT_RETRY_ERR: &str =
+    "サーバー側に新しい更新があり保存が競合しました（再同期してください）";
+
+static LAST_MANIFEST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+pub struct SyncProtectionMap {
+    /// note_id -> (active_guard_count, optional_temporary_expiry)
+    entries: Mutex<HashMap<String, (usize, Option<std::time::Instant>)>>,
+}
+
+pub struct SyncProtectionGuard {
+    map: Arc<SyncProtectionMap>,
+    note_id: String,
+}
+
+impl Drop for SyncProtectionGuard {
+    fn drop(&mut self) {
+        let mut entries = self.map.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, expiry)) = entries.get_mut(&self.note_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                // Guard completion ends any grace period started by stop_recording.
+                *expiry = None;
+                entries.remove(&self.note_id);
+            }
+        }
+    }
+}
+
+impl SyncProtectionMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn protect_temporarily(&self, note_id: &str, duration: std::time::Duration) {
+        let id = note_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let target = std::time::Instant::now() + duration;
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries.entry(id.to_string()).or_insert((0, None));
+        entry.1 = Some(entry.1.map_or(target, |cur| cur.max(target)));
+    }
+
+    pub fn acquire_guard(self: &Arc<Self>, note_id: String) -> SyncProtectionGuard {
+        let trimmed = note_id.trim().to_string();
+        if !trimmed.is_empty() {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = entries.entry(trimmed.clone()).or_insert((0, None));
+            entry.0 = entry.0.saturating_add(1);
+        }
+        SyncProtectionGuard {
+            map: Arc::clone(self),
+            note_id: trimmed,
+        }
+    }
+
+    pub fn snapshot_active(&self) -> HashSet<String> {
+        let now = std::time::Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, (count, expiry)| *count > 0 || expiry.is_some_and(|exp| exp > now));
+        entries.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub fn is_protected(&self, note_id: &str) -> bool {
+        self.snapshot_active().contains(note_id)
+    }
+}
+
+fn is_note_protected(
+    note_id: &str,
+    active_recording_note_id: Option<&str>,
+    protected_note_ids: Option<&HashSet<String>>,
+) -> bool {
+    active_recording_note_id == Some(note_id)
+        || protected_note_ids.is_some_and(|set| set.contains(note_id))
+}
 
 pub fn sync_retry_delay_ms(retry_count: u32) -> i64 {
     let exponent = retry_count.saturating_sub(1).min(6);
@@ -48,7 +136,7 @@ pub fn mark_sync_failed(note: &mut Note, error: String) {
     note.sync.status = "failed".to_string();
     note.sync.error = Some(error);
     note.sync.retry_count = attempts;
-    note.sync.next_retry_at = Some(next_at.to_rfc3339());
+    note.sync.next_retry_at = Some(next_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
 }
 
 pub fn sync_retry_is_due(note: &Note) -> bool {
@@ -123,14 +211,25 @@ pub fn strip_cloud_only_local_body(note: &mut Note) {
     note.storage_mode = "cloud_only".to_string();
 }
 
-/// True when a sync payload carries no transcript/summary/manual content.
-/// Such a payload must never be allowed to erase content that already exists.
-fn payload_body_is_empty(payload: &Value) -> bool {
-    let segments_empty = payload
+fn payload_segments_empty(payload: &Value) -> bool {
+    payload
         .get("segments")
         .and_then(|v| v.as_array())
         .map(|a| a.is_empty())
-        .unwrap_or(true);
+        .unwrap_or(true)
+}
+
+fn payload_allows_clear_segments(payload: &Value) -> bool {
+    payload
+        .get("allow_clear_segments")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// True when a sync payload carries no transcript/summary/manual content.
+/// Such a payload must never be allowed to erase content that already exists.
+fn payload_body_is_empty(payload: &Value) -> bool {
+    let segments_empty = payload_segments_empty(payload);
     let summary_empty = payload
         .get("summary")
         .and_then(|v| v.as_str())
@@ -154,20 +253,27 @@ fn note_body_is_empty(note: &Note) -> bool {
 /// - A remote record that is not newer than the local one never replaces it, so
 ///   a stale device cannot roll newer content back.
 /// - On equal timestamps the local copy wins, keeping the existing display stable.
+/// - Non-empty local segments are never wiped by an empty remote segments array
+///   unless `allow_clear_segments: true` is explicitly set.
 /// - An empty remote body never erases a non-empty local body, even when the
 ///   remote timestamp is newer.
 fn should_apply_remote_note(existing: &Note, remote: &RemoteNote) -> bool {
-    let remote_ms = parse_rfc3339_millis(&remote.updated_at);
-    let local_ms = parse_rfc3339_millis(&existing.updated_at);
-    if remote_ms < local_ms {
+    let ord = compare_timestamps(&remote.updated_at, &existing.updated_at);
+    if ord == std::cmp::Ordering::Less {
         return false;
     }
-    if existing.sync.status == "pending" && remote_ms == local_ms {
+    if existing.sync.status == "pending" && ord == std::cmp::Ordering::Equal {
+        return false;
+    }
+    if !existing.segments.is_empty()
+        && payload_segments_empty(&remote.payload)
+        && !payload_allows_clear_segments(&remote.payload)
+    {
         return false;
     }
     let remote_body_empty = payload_body_is_empty(&remote.payload);
     let local_body_empty = note_body_is_empty(existing);
-    if remote_ms == local_ms {
+    if ord == std::cmp::Ordering::Equal {
         // Tie: keep the local copy unless only the remote has content.
         return local_body_empty && !remote_body_empty;
     }
@@ -179,9 +285,9 @@ fn is_stripped_cloud_only_note(note: &Note) -> bool {
     note.storage_mode == "cloud_only"
         && note.sync.last_synced_at.is_some()
         && note.segments.is_empty()
-        && note.summary.trim().is_empty()
 }
 
+#[cfg(test)]
 pub(crate) fn is_stripped_cloud_only_pending(note: &Note) -> bool {
     is_stripped_cloud_only_note(note) && note.sync.status == "pending"
 }
@@ -193,27 +299,53 @@ fn merge_local_metadata_onto_remote_cloud_only(
     folder_name: &str,
     local_chats: &[PopupChatSession],
 ) -> RemoteNote {
+    let ts_ord = compare_timestamps(&local.updated_at, &remote.updated_at);
+    let local_is_newer = ts_ord == std::cmp::Ordering::Greater;
+    let local_is_equal = ts_ord == std::cmp::Ordering::Equal;
+    let local_is_unhydrated_cloud_only = local.storage_mode == "cloud_only"
+        && local.segments.is_empty()
+        && local.summary.trim().is_empty()
+        && local.manual_notes.trim().is_empty();
     let mut merged = local.clone();
     let mut combined_chats = Vec::new();
     apply_remote_payload(&mut merged, &remote.payload, &mut combined_chats);
-    merged.title = local.title.clone();
-    merged.folder_id = local.folder_id.clone();
-    merged.pinned = local.pinned;
-    merged.tags = local.tags.clone();
-    merged.participants = local.participants.clone();
-    if !local.manual_notes.trim().is_empty() {
-        merged.manual_notes = local.manual_notes.clone();
-    }
-    if !local.summary.trim().is_empty() {
-        merged.summary = local.summary.clone();
+    if local_is_newer || local_is_equal {
+        merged.title = local.title.clone();
+        merged.folder_id = local.folder_id.clone();
+        merged.pinned = local.pinned;
+        merged.tags = local.tags.clone();
+        merged.participants = local.participants.clone();
+        if local_is_newer {
+            if !local_is_unhydrated_cloud_only {
+                // Allow intentional clearing of manual_notes when local is strictly newer.
+                merged.manual_notes = local.manual_notes.clone();
+            }
+        } else if !local.manual_notes.trim().is_empty() {
+            merged.manual_notes = local.manual_notes.clone();
+        }
+        if !local.summary.trim().is_empty() {
+            merged.summary = local.summary.clone();
+            if local_is_newer {
+                if !local.decisions.is_empty() {
+                    merged.decisions = local.decisions.clone();
+                }
+                if !local.action_items.is_empty() {
+                    merged.action_items = local.action_items.clone();
+                }
+                if !local.follow_up_draft.trim().is_empty() {
+                    merged.follow_up_draft = local.follow_up_draft.clone();
+                }
+                if !local.summary_history.is_empty() {
+                    merged.summary_history = local.summary_history.clone();
+                }
+            }
+        }
     }
     merged.updated_at = local.updated_at.clone();
-    let remote_ms = parse_rfc3339_millis(&remote.updated_at);
-    let local_ms = parse_rfc3339_millis(&local.updated_at);
-    if remote_ms >= local_ms && remote_ms > 0 {
-        let bumped = remote_ms.saturating_add(1);
-        if let Some(dt) = chrono::DateTime::from_timestamp_millis(bumped) {
-            merged.updated_at = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if ts_ord != std::cmp::Ordering::Greater {
+        if let Some(remote_dt) = parse_rfc3339_utc(&remote.updated_at) {
+            let bumped = remote_dt + chrono::Duration::milliseconds(1);
+            merged.updated_at = bumped.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         }
     }
     merge_note_chat_sessions(&mut combined_chats, &local.id, local_chats.to_vec());
@@ -223,6 +355,54 @@ fn merge_local_metadata_onto_remote_cloud_only(
         deleted: false,
         device_id: device_id.to_string(),
         payload: note_sync_payload(&merged, folder_name, &combined_chats),
+    }
+}
+
+enum StrippedCloudOnlyAction {
+    Push(RemoteNote),
+    Failed(String),
+    SkipDeleted,
+}
+
+async fn resolve_stripped_cloud_only_action(
+    schema_cache: &Mutex<HashSet<String>>,
+    schema_key: &str,
+    provider: &dyn SyncProvider,
+    note: &Note,
+    device_id: &str,
+    folder_name: &str,
+    chats: &[PopupChatSession],
+) -> StrippedCloudOnlyAction {
+    match run_with_schema_retry(schema_cache, schema_key, provider, || {
+        provider.fetch_note(&note.id)
+    })
+    .await
+    {
+        Ok(Some(remote)) if !remote.deleted => StrippedCloudOnlyAction::Push(
+            merge_local_metadata_onto_remote_cloud_only(note, &remote, device_id, folder_name, chats),
+        ),
+        Ok(Some(_)) => {
+            eprintln!(
+                "[notelet] sync skipped stripped cloud_only note {} (remote deleted); keeping status",
+                note.id
+            );
+            StrippedCloudOnlyAction::SkipDeleted
+        }
+        Ok(None) => {
+            let msg = "クラウド上にノート本文が見つかりません。".to_string();
+            eprintln!(
+                "[notelet] sync failed to fetch remote for cloud_only note {} (remote missing); marking failed",
+                note.id
+            );
+            StrippedCloudOnlyAction::Failed(msg)
+        }
+        Err(err) => {
+            eprintln!(
+                "[notelet] sync failed to fetch remote for cloud_only note {}; marking failed: {err}",
+                note.id
+            );
+            StrippedCloudOnlyAction::Failed(format!("クラウド本文の取得に失敗しました: {err}"))
+        }
     }
 }
 
@@ -239,7 +419,12 @@ fn should_push_note(note: &Note) -> bool {
     if note.transcribe_pending && note_body_is_empty(note) {
         return false;
     }
-    !(note_body_is_empty(note) && note.sync.last_synced_at.is_some())
+    // Never push empty segments directly over a previously synced note;
+    // non-empty body edits route through fetch-and-merge in `run_sync_cycle_with_options`.
+    if note.segments.is_empty() && note.sync.last_synced_at.is_some() {
+        return false;
+    }
+    true
 }
 
 fn note_sync_payload(
@@ -282,6 +467,9 @@ fn apply_remote_payload(
     // Defense in depth: even if a caller bypasses `should_apply_remote_note`,
     // an empty incoming body must not clear an existing transcript/summary.
     let protect_local_body = payload_body_is_empty(payload) && !note_body_is_empty(note);
+    let protect_local_segments = !note.segments.is_empty()
+        && payload_segments_empty(payload)
+        && !payload_allows_clear_segments(payload);
     if let Some(v) = payload.get("title").and_then(|v| v.as_str()) {
         note.title = v.to_string();
     }
@@ -292,7 +480,9 @@ fn apply_remote_payload(
         note.updated_at = v.to_string();
     }
     if let Some(v) = payload.get("duration_sec").and_then(|v| v.as_u64()) {
-        note.duration_sec = v;
+        if v > 0 || note.duration_sec == 0 {
+            note.duration_sec = v;
+        }
     }
     if let Some(v) = payload.get("folder_id").and_then(|v| v.as_str()) {
         note.folder_id = v.to_string();
@@ -313,13 +503,22 @@ fn apply_remote_payload(
         if let Some(v) = payload.get("manual_notes").and_then(|v| v.as_str()) {
             note.manual_notes = v.to_string();
         }
-        if let Some(v) = payload.get("segments") {
-            match serde_json::from_value(v.clone()) {
-                Ok(segs) => note.segments = segs,
-                Err(err) => eprintln!(
-                    "[notelet] sync failed to deserialize segments for note {}: {err}",
-                    note.id
-                ),
+        if !protect_local_segments {
+            if let Some(v) = payload.get("segments") {
+                match serde_json::from_value::<Vec<crate::models::TranscriptSegment>>(v.clone()) {
+                    Ok(segs) => {
+                        if !segs.is_empty()
+                            || note.segments.is_empty()
+                            || payload_allows_clear_segments(payload)
+                        {
+                            note.segments = segs;
+                        }
+                    }
+                    Err(err) => eprintln!(
+                        "[notelet] sync failed to deserialize segments for note {}: {err}",
+                        note.id
+                    ),
+                }
             }
         }
         if let Some(v) = payload.get("summary").and_then(|v| v.as_str()) {
@@ -449,8 +648,9 @@ pub fn merge_note_chat_sessions(
         sess.scope_key = scope_key.clone();
         if let Some(pos) = existing.iter().position(|s| s.id == sess.id) {
             let cur = &existing[pos];
-            let incoming_newer = sess.updated_at > cur.updated_at
-                || (sess.updated_at == cur.updated_at && sess.messages.len() > cur.messages.len())
+            let ord = compare_timestamps(&sess.updated_at, &cur.updated_at);
+            let incoming_newer = ord == std::cmp::Ordering::Greater
+                || (ord == std::cmp::Ordering::Equal && sess.messages.len() > cur.messages.len())
                 || cur.messages.is_empty();
             if incoming_newer {
                 existing[pos] = sess;
@@ -462,7 +662,9 @@ pub fn merge_note_chat_sessions(
         }
     }
     if changed {
-        existing.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        existing.sort_by(|a, b| {
+            compare_timestamps(&b.updated_at, &a.updated_at).then_with(|| a.id.cmp(&b.id))
+        });
         if existing.len() > 100 {
             existing.truncate(100);
         }
@@ -613,6 +815,7 @@ pub fn invalidate_schema_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    LAST_MANIFEST_CHECK_MS.store(0, Ordering::Relaxed);
 }
 
 /// ハッシュ化された非機密設定からスキーマ初期化キャッシュキーを生成する（トークン類は含めない）。
@@ -723,6 +926,7 @@ fn apply_sync_changes(
     pulled_chats: Vec<RemoteChatRecord>,
     presences: Option<Vec<PresenceInfo>>,
     active_recording_note_id: Option<&str>,
+    protected_note_ids: Option<&HashSet<String>>,
 ) -> bool {
     let mut merged_chats: HashMap<String, Vec<PopupChatSession>> = HashMap::new();
     let mut did_change = false;
@@ -733,6 +937,13 @@ fn apply_sync_changes(
         .iter()
         .map(|(id, err)| (id.as_str(), err.as_str()))
         .collect();
+    let push_conflict_map: HashMap<&str, &PushConflict> = push_outcome
+        .conflicts
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let mut deferred_stale_without_server_note: HashSet<String> = HashSet::new();
+    let mut pulled_applied_ids: HashSet<String> = HashSet::new();
 
     for note in &mut guard.notes {
         let Some(pushed_ts) = pushed_local_updated_at.get(&note.id) else {
@@ -742,8 +953,8 @@ fn apply_sync_changes(
             // Note was edited while push was in flight; keep pending and never strip its body.
             continue;
         }
-        if active_recording_note_id == Some(note.id.as_str()) {
-            // Never mark synced or strip body while this note is actively recording.
+        if is_note_protected(&note.id, active_recording_note_id, protected_note_ids) {
+            // Never mark synced or strip body while this note is actively recording or transcribing.
             continue;
         }
         let is_dirty = note.sync.status == "local"
@@ -757,12 +968,53 @@ fn apply_sync_changes(
             did_change = true;
             continue;
         }
+        if let Some(conflict) = push_conflict_map.get(note.id.as_str()) {
+            // Conflicts must NEVER mark synced or strip cloud_only body/audio.
+            if conflict.reason == "empty_segments_overwrite" {
+                if let Some(ref server_note) = conflict.server_note {
+                    if !server_note.deleted {
+                        let mut chats = Vec::new();
+                        apply_remote_payload(note, &server_note.payload, &mut chats);
+                        if !chats.is_empty() {
+                            merged_chats.insert(note.id.clone(), chats);
+                        }
+                    }
+                }
+                mark_sync_failed(note, EMPTY_SEGMENTS_OVERWRITE_ERR.to_string());
+                did_change = true;
+            } else if let Some(ref server_note) = conflict.server_note {
+                if !server_note.deleted {
+                    let mut chats = Vec::new();
+                    apply_remote_payload(note, &server_note.payload, &mut chats);
+                    if !chats.is_empty() {
+                        merged_chats.insert(note.id.clone(), chats);
+                    }
+                    mark_sync_failed(note, STALE_CONFLICT_MERGED_ERR.to_string());
+                } else {
+                    mark_sync_failed(
+                        note,
+                        "サーバー側で削除済みのノートと競合しました".to_string(),
+                    );
+                }
+                did_change = true;
+            } else if conflict.reason == "stale_timestamp" {
+                // Defer until `pulled` runs so a newer pulled copy isn't overwritten with failed.
+                deferred_stale_without_server_note.insert(note.id.clone());
+            } else {
+                mark_sync_failed(
+                    note,
+                    format!("同期競合が発生しました ({})", conflict.reason),
+                );
+                did_change = true;
+            }
+            continue;
+        }
         if let Some(pushed_remote) = push_batch
             .iter()
             .find(|r| r.id == note.id && !r.deleted && pushed_ok.contains(r.id.as_str()))
         {
-            if parse_rfc3339_millis(&pushed_remote.updated_at)
-                > parse_rfc3339_millis(&note.updated_at)
+            if compare_timestamps(&pushed_remote.updated_at, &note.updated_at)
+                == std::cmp::Ordering::Greater
             {
                 note.updated_at = pushed_remote.updated_at.clone();
             }
@@ -777,29 +1029,79 @@ fn apply_sync_changes(
         }
     }
 
+    // Mark pushed local tombstones as synced so they are not re-pushed on every cycle.
+    for deleted_rec in &mut guard.deleted_notes {
+        if deleted_rec.synced {
+            continue;
+        }
+        let pushed_match = push_batch.iter().any(|r| {
+            r.deleted
+                && r.id == deleted_rec.note_id
+                && r.updated_at == deleted_rec.deleted_at
+                && pushed_ok.contains(r.id.as_str())
+        });
+        if pushed_match {
+            deleted_rec.synced = true;
+            did_change = true;
+        }
+    }
+
     for remote in pulled {
         if remote.deleted {
-            if active_recording_note_id == Some(remote.id.as_str()) {
+            if is_note_protected(&remote.id, active_recording_note_id, protected_note_ids) {
                 continue;
             }
+            let mut removed_notion_page_id = None;
             if let Some(local) = guard.notes.iter().find(|n| n.id == remote.id) {
-                let local_ms = parse_rfc3339_millis(&local.updated_at);
-                let deleted_ms = parse_rfc3339_millis(&remote.updated_at);
-                if local.sync.status == "pending" && deleted_ms > 0 && local_ms > deleted_ms {
+                let remote_has_ts = parse_rfc3339_utc(&remote.updated_at).is_some();
+                if local.sync.status == "pending"
+                    && remote_has_ts
+                    && compare_timestamps(&local.updated_at, &remote.updated_at)
+                        == std::cmp::Ordering::Greater
+                {
                     continue;
                 }
+                removed_notion_page_id = local.imported_notion_page_id.clone();
             }
             let notes_before = guard.notes.len();
-            let deleted_before = guard.deleted_notes.len();
             guard.notes.retain(|n| n.id != remote.id);
-            guard.deleted_notes.retain(|d| d.note_id != remote.id);
-            if guard.notes.len() != notes_before || guard.deleted_notes.len() != deleted_before {
+            if guard.notes.len() != notes_before {
+                did_change = true;
+            }
+            // Keep a synced tombstone in snapshot.deleted_notes so the React UI removes
+            // remotely deleted notes immediately without causing an echo re-push loop.
+            if let Some(existing_tomb) = guard
+                .deleted_notes
+                .iter_mut()
+                .find(|d| d.note_id == remote.id)
+            {
+                let ord = compare_timestamps(&remote.updated_at, &existing_tomb.deleted_at);
+                if ord == std::cmp::Ordering::Greater
+                    || (ord == std::cmp::Ordering::Equal && !existing_tomb.synced)
+                {
+                    existing_tomb.deleted_at = remote.updated_at.clone();
+                    existing_tomb.synced = true;
+                    did_change = true;
+                }
+            } else {
+                guard.deleted_notes.push(crate::models::DeletedNoteRecord {
+                    note_id: remote.id.clone(),
+                    notion_page_id: removed_notion_page_id,
+                    deleted_at: remote.updated_at.clone(),
+                    synced: true,
+                });
                 did_change = true;
             }
             continue;
         }
         if let Some(existing) = guard.notes.iter_mut().find(|n| n.id == remote.id) {
-            if active_recording_note_id == Some(existing.id.as_str()) {
+            if is_note_protected(&existing.id, active_recording_note_id, protected_note_ids) {
+                continue;
+            }
+            let is_conflict = push_conflict_map.contains_key(existing.id.as_str());
+            let is_deferred_stale = deferred_stale_without_server_note.contains(&existing.id);
+            if is_conflict && !is_deferred_stale {
+                // Keep the conflict state and never strip body in the same cycle.
                 continue;
             }
             if !should_apply_remote_note(existing, &remote) {
@@ -814,11 +1116,28 @@ fn apply_sync_changes(
             existing.sync.error = None;
             existing.sync.last_synced_at = Some(remote.updated_at.clone());
             clear_sync_retry(existing);
-            if settings.cloud_only_mode {
+            if is_deferred_stale {
+                pulled_applied_ids.insert(existing.id.clone());
+            } else if settings.cloud_only_mode {
                 strip_cloud_only_local_body(existing);
             }
             did_change = true;
         } else {
+            if let Some(tomb) = guard.deleted_notes.iter().find(|d| d.note_id == remote.id) {
+                if !tomb.synced
+                    && compare_timestamps(&tomb.deleted_at, &remote.updated_at)
+                        == std::cmp::Ordering::Greater
+                {
+                    // Local unsynced delete is newer than the pulled note; don't resurrect it.
+                    continue;
+                }
+                if compare_timestamps(&remote.updated_at, &tomb.deleted_at)
+                    != std::cmp::Ordering::Less
+                {
+                    // Server restored or re-created this note with a newer timestamp.
+                    guard.deleted_notes.retain(|d| d.note_id != remote.id);
+                }
+            }
             let mut note = Note {
                 id: remote.id.clone(),
                 title: String::new(),
@@ -864,6 +1183,23 @@ fn apply_sync_changes(
             }
             guard.notes.push(note);
             did_change = true;
+        }
+    }
+
+    for id in deferred_stale_without_server_note {
+        if pulled_applied_ids.contains(&id) {
+            continue;
+        }
+        if is_note_protected(&id, active_recording_note_id, protected_note_ids) {
+            continue;
+        }
+        if let Some(note) = guard.notes.iter_mut().find(|n| n.id == id) {
+            if pushed_local_updated_at.get(&id).map(String::as_str)
+                == Some(note.updated_at.as_str())
+            {
+                mark_sync_failed(note, STALE_CONFLICT_RETRY_ERR.to_string());
+                did_change = true;
+            }
         }
     }
 
@@ -919,7 +1255,8 @@ fn apply_sync_changes(
                         Some(cur)
                             if cur.messages.len() > session.messages.len()
                                 || (cur.messages.len() == session.messages.len()
-                                    && cur.updated_at >= session.updated_at) => {}
+                                    && compare_timestamps(&cur.updated_at, &session.updated_at)
+                                        != std::cmp::Ordering::Less) => {}
                         _ => {
                             popup_by_id.insert(session.id.clone(), session);
                             chats_changed = true;
@@ -931,12 +1268,12 @@ fn apply_sync_changes(
 
         if chats_changed {
             let mut next_history: Vec<ChatHistoryItem> = history_by_id.into_values().collect();
-            next_history.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            next_history.sort_by(|a, b| compare_timestamps(&b.timestamp, &a.timestamp));
             next_history.truncate(200);
             guard.chat_history = next_history;
 
             let mut next_popups: Vec<PopupChatSession> = popup_by_id.into_values().collect();
-            next_popups.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            next_popups.sort_by(|a, b| compare_timestamps(&b.updated_at, &a.updated_at));
             next_popups.truncate(100);
             guard.popup_chat_sessions = next_popups;
             did_change = true;
@@ -963,16 +1300,108 @@ fn apply_sync_changes(
     }
 
     if did_change {
-        guard.notes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        guard
+            .notes
+            .sort_by(|a, b| compare_timestamps(&b.created_at, &a.created_at));
     }
     did_change
+}
+
+async fn reconcile_manifest_missing_notes(
+    provider: &dyn SyncProvider,
+    notes_snapshot: &[Note],
+    deleted_notes: &[crate::models::DeletedNoteRecord],
+    pulled: &mut Vec<RemoteNote>,
+    cursor: Option<&str>,
+    last_check_ms: &AtomicU64,
+    force_manifest: bool,
+) -> usize {
+    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+    let last_ms = last_check_ms.load(Ordering::Relaxed);
+    let due = force_manifest
+        || cursor.is_none()
+        || last_ms == 0
+        || now_ms.saturating_sub(last_ms) >= MANIFEST_CHECK_INTERVAL_MS;
+    if !due {
+        return 0;
+    }
+
+    let manifest = match provider.pull_manifest().await {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            last_check_ms.store(now_ms, Ordering::Relaxed);
+            return 0;
+        }
+        Err(err) => {
+            eprintln!("[notelet] sync pull_manifest failed: {err}");
+            return 0;
+        }
+    };
+
+    let mut known_ids: HashSet<&str> = notes_snapshot.iter().map(|n| n.id.as_str()).collect();
+    known_ids.extend(deleted_notes.iter().map(|d| d.note_id.as_str()));
+    known_ids.extend(pulled.iter().map(|r| r.id.as_str()));
+
+    let mut seen_missing = HashSet::new();
+    let mut missing_ids: Vec<String> = Vec::new();
+    for item in manifest.items {
+        if item.deleted || known_ids.contains(item.id.as_str()) {
+            continue;
+        }
+        if seen_missing.insert(item.id.clone()) {
+            missing_ids.push(item.id);
+        }
+    }
+
+    let has_more_missing = missing_ids.len() > MANIFEST_FETCH_CAP;
+    let mut fetched = 0usize;
+    let mut had_error = false;
+    for id in missing_ids.into_iter().take(MANIFEST_FETCH_CAP) {
+        match provider.fetch_note(&id).await {
+            Ok(Some(note)) => {
+                if !note.deleted {
+                    pulled.push(note);
+                    fetched += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                had_error = true;
+                eprintln!("[notelet] sync manifest fetch_note failed for {id}: {err}");
+            }
+        }
+    }
+
+    if !has_more_missing && !had_error {
+        last_check_ms.store(now_ms, Ordering::Relaxed);
+    }
+    fetched
 }
 
 pub async fn run_sync_cycle(
     data: &Arc<Mutex<AppDataSnapshot>>,
     active_recording_note_id: Option<&Mutex<Option<String>>>,
     device_id: &str,
+    device_name: &str,
+) -> Result<SyncCycleResult, String> {
+    run_sync_cycle_with_options(
+        data,
+        active_recording_note_id,
+        None,
+        device_id,
+        device_name,
+        false,
+    )
+    .await
+}
+
+pub async fn run_sync_cycle_with_options(
+    data: &Arc<Mutex<AppDataSnapshot>>,
+    active_recording_note_id: Option<&Mutex<Option<String>>>,
+    sync_protection: Option<&SyncProtectionMap>,
+    device_id: &str,
     _device_name: &str,
+    force_manifest: bool,
 ) -> Result<SyncCycleResult, String> {
     let _sync_guard = sync_cycle_mutex().lock().await;
     let (settings, folders, popup_chat_sessions, chat_history, deleted_notes, notes_snapshot) = {
@@ -1033,8 +1462,20 @@ pub async fn run_sync_cycle(
 
     let mut push_batch: Vec<RemoteNote> = Vec::new();
     let mut pushed_local_updated_at: HashMap<String, String> = HashMap::new();
+    let mut fetch_failed: Vec<(String, String)> = Vec::new();
+
+    let protected_before_push = sync_protection.map(SyncProtectionMap::snapshot_active);
+    let active_rec_before_push = active_recording_note_id
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
 
     for note in &notes_snapshot {
+        if is_note_protected(
+            &note.id,
+            active_rec_before_push.as_deref(),
+            protected_before_push.as_ref(),
+        ) {
+            continue;
+        }
         let status = note.sync.status.as_str();
         let due = status == "local"
             || status == "pending"
@@ -1044,32 +1485,32 @@ pub async fn run_sync_cycle(
         }
         let chats = note_chat_sessions_for(&popup_chat_sessions, &note.id);
         let fname = folder_name(&note.folder_id);
-        if is_stripped_cloud_only_pending(note) {
-            // Fetch remote full body first so local metadata/renames never wipe cloud content.
-            match run_with_schema_retry(schema_cache, &schema_key, provider.as_ref(), || {
-                provider.fetch_note(&note.id)
-            })
+        if is_stripped_cloud_only_note(note)
+            || (note.sync.last_synced_at.is_some()
+                && note.segments.is_empty()
+                && !note_body_is_empty(note))
+        {
+            // Fetch remote full body first so local metadata/renames/partial summaries never wipe cloud content.
+            match resolve_stripped_cloud_only_action(
+                schema_cache,
+                &schema_key,
+                provider.as_ref(),
+                note,
+                device_id,
+                &fname,
+                &chats,
+            )
             .await
             {
-                Ok(Some(remote)) if !remote.deleted => {
-                    let merged = merge_local_metadata_onto_remote_cloud_only(
-                        note, &remote, device_id, &fname, &chats,
-                    );
+                StrippedCloudOnlyAction::Push(merged) => {
                     pushed_local_updated_at.insert(note.id.clone(), note.updated_at.clone());
                     push_batch.push(merged);
                 }
-                Ok(_) => {
-                    eprintln!(
-                        "[notelet] sync skipped stripped cloud_only note {} (remote missing or deleted); keeping pending",
-                        note.id
-                    );
+                StrippedCloudOnlyAction::Failed(err) => {
+                    pushed_local_updated_at.insert(note.id.clone(), note.updated_at.clone());
+                    fetch_failed.push((note.id.clone(), err));
                 }
-                Err(err) => {
-                    eprintln!(
-                        "[notelet] sync failed to fetch remote for cloud_only note {}; keeping pending: {err}",
-                        note.id
-                    );
-                }
+                StrippedCloudOnlyAction::SkipDeleted => {}
             }
             continue;
         }
@@ -1088,6 +1529,9 @@ pub async fn run_sync_cycle(
     }
 
     for deleted in &deleted_notes {
+        if deleted.synced {
+            continue;
+        }
         push_batch.push(RemoteNote {
             id: deleted.note_id.clone(),
             updated_at: deleted.deleted_at.clone(),
@@ -1097,7 +1541,7 @@ pub async fn run_sync_cycle(
         });
     }
 
-    let push_outcome = match run_with_schema_retry(
+    let mut push_outcome = match run_with_schema_retry(
         schema_cache,
         &schema_key,
         provider.as_ref(),
@@ -1111,6 +1555,7 @@ pub async fn run_sync_cycle(
             return Err(e);
         }
     };
+    push_outcome.failed.extend(fetch_failed);
 
     // ローカルに同期済みノートが 0 件の場合はカーソルを使わず全件取得する（他デバイス初回接続時の取りこぼし防止）。
     let has_synced_local = notes_snapshot.iter().any(|n| n.sync.status == "synced");
@@ -1119,7 +1564,7 @@ pub async fn run_sync_cycle(
     } else {
         None
     };
-    let (pulled, new_cursor) =
+    let (mut pulled, new_cursor) =
         run_with_schema_retry(schema_cache, &schema_key, provider.as_ref(), || {
             provider.pull_notes_since(cursor.clone())
         })
@@ -1127,6 +1572,17 @@ pub async fn run_sync_cycle(
         .inspect_err(|e| {
             let _ = storage::kv_set("last_sync_error", e);
         })?;
+
+    reconcile_manifest_missing_notes(
+        provider.as_ref(),
+        &notes_snapshot,
+        &deleted_notes,
+        &mut pulled,
+        cursor.as_deref(),
+        &LAST_MANIFEST_CHECK_MS,
+        force_manifest,
+    )
+    .await;
 
     // チャット履歴（ChatView）およびポップアップチャットセッション（全スコープ）の双方向同期
     let chat_fp = compute_chats_fingerprint(&chat_history, &popup_chat_sessions);
@@ -1180,6 +1636,7 @@ pub async fn run_sync_cycle(
 
     let active_rec_id = active_recording_note_id
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let protected_ids = sync_protection.map(SyncProtectionMap::snapshot_active);
     let did_change = {
         let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
         let changed = apply_sync_changes(
@@ -1193,12 +1650,20 @@ pub async fn run_sync_cycle(
             pulled_chats,
             presences,
             active_rec_id.as_deref(),
+            protected_ids.as_ref(),
         );
         if changed {
             storage::save_snapshot(&guard)?;
         }
         changed
     };
+
+    if did_change {
+        // Ensure pulled/updated notes are durably committed to SQLite before advancing sync_cursor.
+        storage::flush_snapshot_sync_checked().inspect_err(|e| {
+            let _ = storage::kv_set("last_sync_error", e);
+        })?;
+    }
 
     if let Some(c) = new_cursor {
         if cursor.as_deref() != Some(c.as_str()) {
@@ -1207,15 +1672,22 @@ pub async fn run_sync_cycle(
     }
     let synced_at = utc_now_rfc3339();
     let _ = storage::kv_set("last_sync_at", &synced_at);
-    let partial_error = if push_outcome.failed.is_empty() {
+    let mut error_items: Vec<(String, String)> = push_outcome.failed.clone();
+    for conflict in &push_outcome.conflicts {
+        if conflict.reason == "empty_segments_overwrite" {
+            error_items.push((conflict.id.clone(), EMPTY_SEGMENTS_OVERWRITE_ERR.to_string()));
+        } else if conflict.server_note.is_some() {
+            error_items.push((conflict.id.clone(), STALE_CONFLICT_MERGED_ERR.to_string()));
+        }
+    }
+    let partial_error = if error_items.is_empty() {
         let _ = storage::kv_delete("last_sync_error");
         None
     } else {
         let msg = format!(
             "{} 件のノート同期に失敗しました: {}",
-            push_outcome.failed.len(),
-            push_outcome
-                .failed
+            error_items.len(),
+            error_items
                 .iter()
                 .map(|(id, err)| format!("{id}: {err}"))
                 .collect::<Vec<_>>()
@@ -1278,10 +1750,21 @@ pub async fn run_sync_and_emit(
     app: AppHandle,
     data: Arc<Mutex<AppDataSnapshot>>,
     active_recording_note_id: Option<Arc<Mutex<Option<String>>>>,
+    sync_protection: Option<Arc<SyncProtectionMap>>,
     device_id: String,
     device_name: String,
+    force_manifest: bool,
 ) -> Result<AppDataSnapshot, String> {
-    match run_sync_cycle(&data, active_recording_note_id.as_deref(), &device_id, &device_name).await {
+    match run_sync_cycle_with_options(
+        &data,
+        active_recording_note_id.as_deref(),
+        sync_protection.as_deref(),
+        &device_id,
+        &device_name,
+        force_manifest,
+    )
+    .await
+    {
         Ok(res) => {
             emit_sync_status(&app, res.last_sync_at.clone(), res.last_error.clone());
             if res.changed {
@@ -1659,6 +2142,7 @@ mod tests {
             Vec::new(),
             Some(Vec::new()),
             None,
+            None,
         );
         assert!(!changed_none);
 
@@ -1678,6 +2162,7 @@ mod tests {
             vec![n2],
             Vec::new(),
             Some(Vec::new()),
+            None,
             None,
         );
         assert!(changed_add);
@@ -1702,6 +2187,7 @@ mod tests {
             Vec::new(),
             Some(presence.clone()),
             None,
+            None,
         ));
         assert!(!apply_sync_changes(
             &mut snap,
@@ -1713,6 +2199,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Some(presence),
+            None,
             None,
         ));
     }
@@ -1952,6 +2439,7 @@ mod tests {
         pushed_local_ts.insert("rec".to_string(), "2026-12-10T00:00:01.000Z".to_string());
         let outcome = PushBatchOutcome {
             pushed_ids: vec!["edited".to_string(), "rec".to_string()],
+            conflicts: Vec::new(),
             failed: Vec::new(),
         };
         let pulled = vec![
@@ -1982,6 +2470,7 @@ mod tests {
             Vec::new(),
             None,
             Some("rec"),
+            None,
         );
         assert!(!changed);
 
@@ -2051,6 +2540,836 @@ mod tests {
         assert_eq!(merged.payload["manual_notes"], "追記メモ");
         assert_eq!(merged.payload["summary"], "クラウド要約");
         assert_eq!(merged.payload["segments"].as_array().unwrap().len(), 1);
-        assert!(parse_rfc3339_millis(&merged.updated_at) > parse_rfc3339_millis(&remote.updated_at));
+        assert!(
+            compare_timestamps(&merged.updated_at, &remote.updated_at)
+                == std::cmp::Ordering::Greater
+        );
+    }
+
+    struct StubResultFetchProvider {
+        result: Result<Option<RemoteNote>, String>,
+    }
+
+    impl SyncProvider for StubResultFetchProvider {
+        fn info(&self) -> super::super::ProviderInfo {
+            super::super::ProviderInfo {
+                id: "stub-result-fetch".to_string(),
+                name: "StubResultFetch".to_string(),
+                fields: Vec::new(),
+            }
+        }
+        fn test_connection(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ensure_schema(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn push_notes<'a>(
+            &'a self,
+            _notes: &'a [RemoteNote],
+        ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn pull_notes_since(
+            &self,
+            _cursor: Option<String>,
+        ) -> super::super::BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
+            Box::pin(async { Ok((Vec::new(), None)) })
+        }
+        fn fetch_note<'a>(
+            &'a self,
+            _note_id: &'a str,
+        ) -> super::super::BoxFuture<'a, Result<Option<RemoteNote>, String>> {
+            let res = self.result.clone();
+            Box::pin(async move { res })
+        }
+        fn upsert_presence(
+            &self,
+            _presence: PresenceInfo,
+        ) -> super::super::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_presence<'a>(
+            &'a self,
+            _note_id: &'a str,
+            _device_id: &'a str,
+        ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_presence(&self) -> super::super::BoxFuture<'_, Result<Vec<PresenceInfo>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_only_partial_note_with_summary_fetches_and_preserves_remote_segments() {
+        let local_summary = "あ".repeat(227);
+        let mut local = test_note("2026-12-10T02:00:00.000Z");
+        local.storage_mode = "cloud_only".to_string();
+        local.sync.status = "pending".to_string();
+        local.sync.last_synced_at = Some("2026-12-10T00:00:00.000Z".to_string());
+        local.summary = local_summary.clone();
+        local.decisions = vec!["新決定".to_string()];
+        local.action_items = vec![crate::models::ActionItem {
+            id: "act-new".to_string(),
+            text: "新タスク".to_string(),
+            assignee: "哲也".to_string(),
+            done: false,
+        }];
+        local.follow_up_draft = "新フォローアップ".to_string();
+        local.summary_history = vec![crate::models::SummaryRevision {
+            id: "rev-new".to_string(),
+            created_at: "2026-12-10T01:50:00.000Z".to_string(),
+            model_label: "openai:gpt".to_string(),
+            summary: "旧ローカル要約".to_string(),
+        }];
+
+        assert!(is_stripped_cloud_only_note(&local));
+        assert!(is_stripped_cloud_only_pending(&local));
+        assert!(!should_push_note(&local));
+
+        let remote = RemoteNote {
+            id: local.id.clone(),
+            updated_at: "2026-12-10T01:00:00.000Z".to_string(),
+            deleted: false,
+            device_id: "other".to_string(),
+            payload: json!({
+                "title": "リモート題名",
+                "summary": "旧リモート要約",
+                "decisions": ["旧決定"],
+                "action_items": [{"id": "act-old", "text": "旧タスク", "assignee": "他者", "done": true}],
+                "follow_up_draft": "旧フォローアップ",
+                "summary_history": [{"id": "rev-old", "created_at": "2026-12-10T00:30:00.000Z", "model_label": "old", "summary": "r"}],
+                "segments": [{
+                    "id": "s-remote",
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                    "speaker": "S1",
+                    "text": "失ってはいけない文字起こし"
+                }],
+            }),
+        };
+        let provider = StubResultFetchProvider {
+            result: Ok(Some(remote.clone())),
+        };
+        let schema_cache = Mutex::new(HashSet::from(["stub-key".to_string()]));
+        let action = resolve_stripped_cloud_only_action(
+            &schema_cache,
+            "stub-key",
+            &provider,
+            &local,
+            "local-dev",
+            "一般",
+            &[],
+        )
+        .await;
+        let StrippedCloudOnlyAction::Push(merged) = action else {
+            panic!("expected Push action for partial cloud_only note");
+        };
+        assert_eq!(merged.payload["segments"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            merged.payload["segments"][0]["text"],
+            "失ってはいけない文字起こし"
+        );
+        assert_eq!(merged.payload["summary"], local_summary);
+        assert_eq!(merged.payload["decisions"], json!(["新決定"]));
+        assert_eq!(merged.payload["action_items"][0]["id"], "act-new");
+        assert_eq!(merged.payload["follow_up_draft"], "新フォローアップ");
+        assert_eq!(merged.payload["summary_history"][0]["id"], "rev-new");
+
+        // When local is not newer than remote, remote decisions/actions/draft/history stay intact.
+        let mut older_local = local;
+        older_local.updated_at = "2026-12-10T00:30:00.000Z".to_string();
+        let merged_older = merge_local_metadata_onto_remote_cloud_only(
+            &older_local,
+            &remote,
+            "local-dev",
+            "一般",
+            &[],
+        );
+        assert_eq!(merged_older.payload["segments"].as_array().unwrap().len(), 1);
+        assert_eq!(merged_older.payload["decisions"], json!(["旧決定"]));
+        assert_eq!(merged_older.payload["action_items"][0]["id"], "act-old");
+        assert_eq!(merged_older.payload["follow_up_draft"], "旧フォローアップ");
+        assert_eq!(merged_older.payload["summary_history"][0]["id"], "rev-old");
+    }
+
+    #[tokio::test]
+    async fn stripped_cloud_only_fetch_failure_marks_failed_instead_of_spinning_pending() {
+        let mut failed_note = test_note("2026-12-10T01:00:00.000Z");
+        failed_note.id = "cloud-err".to_string();
+        failed_note.storage_mode = "cloud_only".to_string();
+        failed_note.sync.status = "pending".to_string();
+        failed_note.sync.last_synced_at = Some("2026-12-10T00:00:00.000Z".to_string());
+
+        let schema_cache = Mutex::new(HashSet::from(["stub-key".to_string()]));
+        let err_provider = StubResultFetchProvider {
+            result: Err("network timeout".to_string()),
+        };
+        let err_action = resolve_stripped_cloud_only_action(
+            &schema_cache,
+            "stub-key",
+            &err_provider,
+            &failed_note,
+            "local-dev",
+            "一般",
+            &[],
+        )
+        .await;
+        let StrippedCloudOnlyAction::Failed(err_msg) = err_action else {
+            panic!("expected Failed action on fetch_note Err");
+        };
+        assert!(err_msg.contains("network timeout"));
+
+        let missing_provider = StubResultFetchProvider { result: Ok(None) };
+        let missing_action = resolve_stripped_cloud_only_action(
+            &schema_cache,
+            "stub-key",
+            &missing_provider,
+            &failed_note,
+            "local-dev",
+            "一般",
+            &[],
+        )
+        .await;
+        let StrippedCloudOnlyAction::Failed(missing_msg) = missing_action else {
+            panic!("expected Failed action on fetch_note Ok(None)");
+        };
+        assert!(missing_msg.contains("見つかりません"));
+
+        let mut edited = failed_note.clone();
+        edited.id = "cloud-edited".to_string();
+        edited.updated_at = "2026-12-10T01:05:00.000Z".to_string();
+
+        let mut recording = failed_note.clone();
+        recording.id = "cloud-rec".to_string();
+
+        let mut snap = AppDataSnapshot {
+            notes: vec![failed_note, edited, recording],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: AppSettings::default(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+        let mut pushed_ts = HashMap::new();
+        pushed_ts.insert("cloud-err".to_string(), "2026-12-10T01:00:00.000Z".to_string());
+        pushed_ts.insert("cloud-edited".to_string(), "2026-12-10T01:00:00.000Z".to_string());
+        pushed_ts.insert("cloud-rec".to_string(), "2026-12-10T01:00:00.000Z".to_string());
+        let outcome = PushBatchOutcome {
+            pushed_ids: Vec::new(),
+            conflicts: Vec::new(),
+            failed: vec![
+                ("cloud-err".to_string(), err_msg.clone()),
+                ("cloud-edited".to_string(), err_msg.clone()),
+                ("cloud-rec".to_string(), err_msg),
+            ],
+        };
+
+        let changed = apply_sync_changes(
+            &mut snap,
+            &AppSettings::default(),
+            "local-dev",
+            &[],
+            &pushed_ts,
+            &outcome,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("cloud-rec"),
+            None,
+        );
+        assert!(changed);
+
+        let err_after = snap.notes.iter().find(|n| n.id == "cloud-err").unwrap();
+        assert_eq!(err_after.sync.status, "failed");
+        assert_eq!(err_after.sync.retry_count, 1);
+        assert!(err_after.sync.next_retry_at.is_some());
+        assert!(err_after
+            .sync
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("network timeout"));
+
+        let edited_after = snap.notes.iter().find(|n| n.id == "cloud-edited").unwrap();
+        assert_eq!(edited_after.sync.status, "pending");
+
+        let rec_after = snap.notes.iter().find(|n| n.id == "cloud-rec").unwrap();
+        assert_eq!(rec_after.sync.status, "pending");
+    }
+
+    #[test]
+    fn non_empty_segments_and_duration_are_never_wiped_by_empty_remote_segments() {
+        let mut local = with_content(test_note("2026-12-16T00:00:00.000Z"));
+        local.duration_sec = 1957;
+        let partial_empty_segs = remote_note(
+            "2026-12-16T00:05:00.000Z",
+            json!({
+                "title": "更新タイトル",
+                "segments": [],
+                "summary": "新しい要約",
+                "duration_sec": 0
+            }),
+        );
+        assert!(!should_apply_remote_note(&local, &partial_empty_segs));
+
+        let mut note = local.clone();
+        apply_remote_payload(&mut note, &partial_empty_segs.payload, &mut Vec::new());
+        assert_eq!(note.segments.len(), 1);
+        assert_eq!(note.duration_sec, 1957);
+        assert_eq!(note.summary, "新しい要約");
+
+        // Explicit allow_clear_segments overrides the protection.
+        let explicit_clear = remote_note(
+            "2026-12-16T00:05:00.000Z",
+            json!({
+                "segments": [],
+                "summary": "クリア済み",
+                "allow_clear_segments": true
+            }),
+        );
+        assert!(should_apply_remote_note(&local, &explicit_clear));
+        let mut cleared = local;
+        apply_remote_payload(&mut cleared, &explicit_clear.payload, &mut Vec::new());
+        assert!(cleared.segments.is_empty());
+
+        // Synced note with empty segments (even with summary) must not push raw.
+        let mut synced_empty_segs = test_note("2026-12-16T00:05:00.000Z");
+        synced_empty_segs.summary = "要約のみ".to_string();
+        synced_empty_segs.duration_sec = 1957;
+        synced_empty_segs.sync.last_synced_at = Some("2026-12-16T00:00:00.000Z".to_string());
+        assert!(!should_push_note(&synced_empty_segs));
+    }
+
+    #[test]
+    fn apply_sync_changes_never_marks_conflicts_synced_or_strips_cloud_only() {
+        let mut settings = AppSettings {
+            sync_provider: "d1".to_string(),
+            cloud_only_mode: true,
+            ..AppSettings::default()
+        };
+        settings
+            .sync_values
+            .insert("account_id".to_string(), "acc".to_string());
+        settings
+            .sync_values
+            .insert("database_id".to_string(), "db".to_string());
+
+        let mut c_empty = test_note("2026-12-16T00:01:00.000Z");
+        c_empty.id = "c-empty".to_string();
+        c_empty.sync.status = "pending".to_string();
+        c_empty.summary = "ローカル要約".to_string();
+
+        let mut c_stale_srv = with_content(test_note("2026-12-16T00:01:00.000Z"));
+        c_stale_srv.id = "c-stale-srv".to_string();
+        c_stale_srv.sync.status = "pending".to_string();
+
+        let mut c_d1_unpulled = with_content(test_note("2026-12-16T00:01:00.000Z"));
+        c_d1_unpulled.id = "c-d1-unpulled".to_string();
+        c_d1_unpulled.sync.status = "pending".to_string();
+
+        let mut c_d1_pulled = with_content(test_note("2026-12-16T00:01:00.000Z"));
+        c_d1_pulled.id = "c-d1-pulled".to_string();
+        c_d1_pulled.sync.status = "pending".to_string();
+
+        let mut protected = with_content(test_note("2026-12-16T00:01:00.000Z"));
+        protected.id = "prot".to_string();
+        protected.sync.status = "pending".to_string();
+
+        let mut snap = AppDataSnapshot {
+            notes: vec![c_empty, c_stale_srv, c_d1_unpulled, c_d1_pulled, protected],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: settings.clone(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+
+        let mut pushed_ts = HashMap::new();
+        for id in ["c-empty", "c-stale-srv", "c-d1-unpulled", "c-d1-pulled", "prot"] {
+            pushed_ts.insert(id.to_string(), "2026-12-16T00:01:00.000Z".to_string());
+        }
+        let server_empty_note = RemoteNote {
+            id: "c-empty".to_string(),
+            updated_at: "2026-12-16T00:05:00.000Z".to_string(),
+            deleted: false,
+            device_id: "srv".to_string(),
+            payload: json!({
+                "title": "保護された題名",
+                "summary": "サーバー要約",
+                "segments": [{ "id": "srv-s1", "start_ms": 0, "end_ms": 1000, "speaker": "", "text": "本文" }]
+            }),
+        };
+        let server_stale_note = RemoteNote {
+            id: "c-stale-srv".to_string(),
+            updated_at: "2026-12-16T00:05:00.000Z".to_string(),
+            deleted: false,
+            device_id: "srv".to_string(),
+            payload: json!({
+                "title": "新しいリモート題名",
+                "segments": []
+            }),
+        };
+        let pulled_d1_note = RemoteNote {
+            id: "c-d1-pulled".to_string(),
+            updated_at: "2026-12-16T00:05:00.000Z".to_string(),
+            deleted: false,
+            device_id: "srv".to_string(),
+            payload: json!({
+                "title": "D1最新",
+                "segments": [{ "id": "d1-s1", "start_ms": 0, "end_ms": 1000, "speaker": "", "text": "D1本文" }]
+            }),
+        };
+
+        let outcome = PushBatchOutcome {
+            pushed_ids: vec!["c-empty".to_string(), "prot".to_string()],
+            conflicts: vec![
+                PushConflict {
+                    id: "c-empty".to_string(),
+                    reason: "empty_segments_overwrite".to_string(),
+                    server_note: Some(server_empty_note.clone()),
+                },
+                PushConflict {
+                    id: "c-stale-srv".to_string(),
+                    reason: "stale_timestamp".to_string(),
+                    server_note: Some(server_stale_note),
+                },
+                PushConflict {
+                    id: "c-d1-unpulled".to_string(),
+                    reason: "stale_timestamp".to_string(),
+                    server_note: None,
+                },
+                PushConflict {
+                    id: "c-d1-pulled".to_string(),
+                    reason: "stale_timestamp".to_string(),
+                    server_note: None,
+                },
+            ],
+            failed: Vec::new(),
+        };
+        let push_batch = vec![RemoteNote {
+            id: "prot".to_string(),
+            updated_at: "2026-12-16T00:01:00.000Z".to_string(),
+            deleted: false,
+            device_id: "local".to_string(),
+            payload: json!({}),
+        }];
+        let protected_set = HashSet::from(["prot".to_string()]);
+
+        let changed = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local",
+            &push_batch,
+            &pushed_ts,
+            &outcome,
+            vec![server_empty_note, pulled_d1_note],
+            Vec::new(),
+            None,
+            None,
+            Some(&protected_set),
+        );
+        assert!(changed);
+
+        let e_after = snap.notes.iter().find(|n| n.id == "c-empty").unwrap();
+        assert_eq!(e_after.sync.status, "failed");
+        assert_eq!(
+            e_after.sync.error.as_deref(),
+            Some(EMPTY_SEGMENTS_OVERWRITE_ERR)
+        );
+        assert_eq!(e_after.storage_mode, "local");
+        assert_eq!(e_after.segments.len(), 1);
+
+        let s_after = snap.notes.iter().find(|n| n.id == "c-stale-srv").unwrap();
+        assert_eq!(s_after.sync.status, "failed");
+        assert_eq!(s_after.storage_mode, "local");
+        assert_eq!(s_after.title, "新しいリモート題名");
+        assert_eq!(s_after.segments.len(), 1);
+
+        let u_after = snap.notes.iter().find(|n| n.id == "c-d1-unpulled").unwrap();
+        assert_eq!(u_after.sync.status, "failed");
+        assert_eq!(u_after.storage_mode, "local");
+        assert_eq!(u_after.segments.len(), 1);
+
+        // Pulled copy in same cycle updated c-d1-pulled without overwriting to failed or stripping.
+        let p_after = snap.notes.iter().find(|n| n.id == "c-d1-pulled").unwrap();
+        assert_eq!(p_after.title, "D1最新");
+        assert_eq!(p_after.segments[0].id, "d1-s1");
+        assert_eq!(p_after.storage_mode, "local");
+        assert_ne!(p_after.sync.status, "failed");
+
+        // Protected note is never marked synced or stripped even if listed in pushed_ids.
+        let prot_after = snap.notes.iter().find(|n| n.id == "prot").unwrap();
+        assert_eq!(prot_after.sync.status, "pending");
+        assert_eq!(prot_after.storage_mode, "local");
+        assert_eq!(prot_after.segments.len(), 1);
+    }
+
+    #[test]
+    fn merge_local_metadata_respects_older_local_and_allows_clearing_manual_notes() {
+        let remote = RemoteNote {
+            id: "n1".to_string(),
+            updated_at: "2026-12-16T02:00:00.000Z".to_string(),
+            deleted: false,
+            device_id: "remote".to_string(),
+            payload: json!({
+                "title": "新しいリモート題名",
+                "folder_id": "meeting",
+                "pinned": true,
+                "tags": ["remote-tag"],
+                "participants": ["Alice"],
+                "manual_notes": "リモートメモ",
+                "summary": "リモート要約",
+                "segments": [{ "id": "s1", "start_ms": 0, "end_ms": 1, "speaker": "", "text": "本文" }]
+            }),
+        };
+
+        let mut older_local = test_note("2026-12-16T01:00:00.000Z");
+        older_local.title = "古いローカル題名".to_string();
+        older_local.folder_id = "personal".to_string();
+        older_local.pinned = false;
+        older_local.tags = vec!["old-tag".to_string()];
+        older_local.manual_notes = "古いメモ".to_string();
+        older_local.summary = "古い要約".to_string();
+
+        let merged_old = merge_local_metadata_onto_remote_cloud_only(
+            &older_local,
+            &remote,
+            "local",
+            "会議",
+            &[],
+        );
+        assert_eq!(merged_old.payload["title"], "新しいリモート題名");
+        assert_eq!(merged_old.payload["folder_id"], "meeting");
+        assert_eq!(merged_old.payload["pinned"], true);
+        assert_eq!(merged_old.payload["tags"], json!(["remote-tag"]));
+        assert_eq!(merged_old.payload["participants"], json!(["Alice"]));
+        assert_eq!(merged_old.payload["manual_notes"], "リモートメモ");
+        assert_eq!(merged_old.payload["summary"], "リモート要約");
+
+        // Newer non-stripped local note clearing manual_notes propagates the empty string.
+        let mut newer_cleared = test_note("2026-12-16T03:00:00.000Z");
+        newer_cleared.storage_mode = "local".to_string();
+        newer_cleared.title = "編集後".to_string();
+        newer_cleared.manual_notes = String::new();
+        let merged_clear = merge_local_metadata_onto_remote_cloud_only(
+            &newer_cleared,
+            &remote,
+            "local",
+            "一般",
+            &[],
+        );
+        assert_eq!(merged_clear.payload["title"], "編集後");
+        assert_eq!(merged_clear.payload["manual_notes"], "");
+        assert_eq!(merged_clear.payload["segments"].as_array().unwrap().len(), 1);
+
+        // Unhydrated stripped cloud_only rename does NOT accidentally erase remote manual_notes.
+        let mut stripped_rename = test_note("2026-12-16T03:00:00.000Z");
+        stripped_rename.storage_mode = "cloud_only".to_string();
+        stripped_rename.title = "リネーム後".to_string();
+        stripped_rename.manual_notes = String::new();
+        stripped_rename.summary = String::new();
+        let merged_rename = merge_local_metadata_onto_remote_cloud_only(
+            &stripped_rename,
+            &remote,
+            "local",
+            "一般",
+            &[],
+        );
+        assert_eq!(merged_rename.payload["title"], "リネーム後");
+        assert_eq!(merged_rename.payload["manual_notes"], "リモートメモ");
+    }
+
+    #[tokio::test]
+    async fn reconcile_manifest_fetches_missing_active_notes_with_cap_and_skips_deleted() {
+        struct StubManifestProvider {
+            manifest: super::super::SyncManifest,
+            fetched: Mutex<Vec<String>>,
+        }
+        impl SyncProvider for StubManifestProvider {
+            fn info(&self) -> super::super::ProviderInfo {
+                super::super::ProviderInfo {
+                    id: "stub-manifest".to_string(),
+                    name: "StubManifest".to_string(),
+                    fields: Vec::new(),
+                }
+            }
+            fn ensure_schema(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn test_connection(&self) -> super::super::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn push_notes<'a>(
+                &'a self,
+                _notes: &'a [RemoteNote],
+            ) -> super::super::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn pull_notes_since(
+                &self,
+                cursor: Option<String>,
+            ) -> super::super::BoxFuture<'_, Result<(Vec<RemoteNote>, Option<String>), String>> {
+                Box::pin(async move { Ok((Vec::new(), cursor)) })
+            }
+            fn pull_manifest(
+                &self,
+            ) -> super::super::BoxFuture<'_, Result<Option<super::super::SyncManifest>, String>>
+            {
+                let m = self.manifest.clone();
+                Box::pin(async move { Ok(Some(m)) })
+            }
+            fn fetch_note<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> super::super::BoxFuture<'a, Result<Option<RemoteNote>, String>> {
+                let id_str = id.to_string();
+                self.fetched.lock().unwrap().push(id_str.clone());
+                let note = RemoteNote {
+                    id: id_str,
+                    updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+                    deleted: false,
+                    device_id: "srv".to_string(),
+                    payload: json!({ "title": "Recovered" }),
+                };
+                Box::pin(async move { Ok(Some(note)) })
+            }
+            fn upsert_presence(
+                &self,
+                _presence: PresenceInfo,
+            ) -> super::super::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn clear_presence<'a>(
+                &'a self,
+                _note_id: &'a str,
+                _device_id: &'a str,
+            ) -> super::super::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_presence(
+                &self,
+            ) -> super::super::BoxFuture<'_, Result<Vec<PresenceInfo>, String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let mut items = Vec::new();
+        // 25 missing active notes (should cap at 20 and leave last_check_ms at 0)
+        for i in 0..25 {
+            items.push(super::super::SyncManifestItem {
+                id: format!("miss-{i:02}"),
+                updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+                deleted: false,
+                sync_seq: i + 1,
+                seg_cnt: 3,
+            });
+        }
+        items.push(super::super::SyncManifestItem {
+            id: "local-active".to_string(),
+            updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+            deleted: false,
+            sync_seq: 30,
+            seg_cnt: 1,
+        });
+        items.push(super::super::SyncManifestItem {
+            id: "local-deleted".to_string(),
+            updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+            deleted: false,
+            sync_seq: 31,
+            seg_cnt: 1,
+        });
+        items.push(super::super::SyncManifestItem {
+            id: "remote-deleted".to_string(),
+            updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+            deleted: true,
+            sync_seq: 32,
+            seg_cnt: 0,
+        });
+
+        let provider = StubManifestProvider {
+            manifest: super::super::SyncManifest {
+                max_sync_seq: 32,
+                items,
+            },
+            fetched: Mutex::new(Vec::new()),
+        };
+
+        let mut local_note = test_note("2026-12-16T00:00:00.000Z");
+        local_note.id = "local-active".to_string();
+        let deleted = vec![crate::models::DeletedNoteRecord {
+            note_id: "local-deleted".to_string(),
+            notion_page_id: None,
+            deleted_at: "2026-12-16T00:00:00.000Z".to_string(),
+            synced: false,
+        }];
+        let mut pulled = Vec::new();
+        let last_check = AtomicU64::new(0);
+
+        let count1 = reconcile_manifest_missing_notes(
+            &provider,
+            &[local_note.clone()],
+            &deleted,
+            &mut pulled,
+            Some("seq:10"),
+            &last_check,
+            false,
+        )
+        .await;
+        assert_eq!(count1, 20);
+        assert_eq!(pulled.len(), 20);
+        assert_eq!(last_check.load(Ordering::Relaxed), 0);
+        let fetched1 = provider.fetched.lock().unwrap().clone();
+        assert!(!fetched1.contains(&"local-active".to_string()));
+        assert!(!fetched1.contains(&"local-deleted".to_string()));
+        assert!(!fetched1.contains(&"remote-deleted".to_string()));
+
+        // Second cycle fetches remaining 5 and advances last_check.
+        let count2 = reconcile_manifest_missing_notes(
+            &provider,
+            &[local_note],
+            &deleted,
+            &mut pulled,
+            Some("seq:10"),
+            &last_check,
+            false,
+        )
+        .await;
+        assert_eq!(count2, 5);
+        assert_eq!(pulled.len(), 25);
+        assert!(last_check.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn remote_delete_records_synced_tombstone_and_newer_restore_clears_it() {
+        // Legacy JSON without `synced` defaults to false.
+        let legacy: crate::models::DeletedNoteRecord = serde_json::from_str(
+            r#"{"note_id":"leg","notion_page_id":null,"deleted_at":"2026-12-16T00:00:00.000Z"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.synced);
+
+        let settings = AppSettings::default();
+        let mut active = with_content(test_note("2026-12-16T00:00:00.000Z"));
+        active.id = "del-remote".to_string();
+        active.imported_notion_page_id = Some("notion-1".to_string());
+
+        let mut snap = AppDataSnapshot {
+            notes: vec![active],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: settings.clone(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: vec![crate::models::DeletedNoteRecord {
+                note_id: "del-local".to_string(),
+                notion_page_id: None,
+                deleted_at: "2026-12-16T00:01:00.000Z".to_string(),
+                synced: false,
+            }],
+        };
+
+        let push_batch = vec![RemoteNote {
+            id: "del-local".to_string(),
+            updated_at: "2026-12-16T00:01:00.000Z".to_string(),
+            deleted: true,
+            device_id: "local".to_string(),
+            payload: json!({}),
+        }];
+        let outcome = PushBatchOutcome {
+            pushed_ids: vec!["del-local".to_string()],
+            conflicts: Vec::new(),
+            failed: Vec::new(),
+        };
+        let remote_del = RemoteNote {
+            id: "del-remote".to_string(),
+            updated_at: "2026-12-16T00:02:00.000Z".to_string(),
+            deleted: true,
+            device_id: "other".to_string(),
+            payload: json!({}),
+        };
+
+        let changed = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local",
+            &push_batch,
+            &HashMap::new(),
+            &outcome,
+            vec![remote_del.clone()],
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        assert!(changed);
+        assert!(snap.notes.is_empty());
+
+        let local_tomb = snap
+            .deleted_notes
+            .iter()
+            .find(|d| d.note_id == "del-local")
+            .unwrap();
+        assert!(local_tomb.synced);
+
+        let remote_tomb = snap
+            .deleted_notes
+            .iter()
+            .find(|d| d.note_id == "del-remote")
+            .unwrap();
+        assert!(remote_tomb.synced);
+        assert_eq!(remote_tomb.deleted_at, "2026-12-16T00:02:00.000Z");
+        assert_eq!(remote_tomb.notion_page_id.as_deref(), Some("notion-1"));
+
+        // Re-receiving the same remote tombstone is idempotent (no change).
+        let changed_again = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local",
+            &[],
+            &HashMap::new(),
+            &PushBatchOutcome::default(),
+            vec![remote_del],
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        assert!(!changed_again);
+
+        // Server restore with a strictly newer timestamp clears the tombstone and restores the note.
+        let restored = RemoteNote {
+            id: "del-remote".to_string(),
+            updated_at: "2026-12-16T00:05:00.000Z".to_string(),
+            deleted: false,
+            device_id: "other".to_string(),
+            payload: json!({ "title": "復元ノート", "summary": "復元済み" }),
+        };
+        let changed_restore = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local",
+            &[],
+            &HashMap::new(),
+            &PushBatchOutcome::default(),
+            vec![restored],
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        assert!(changed_restore);
+        assert_eq!(snap.notes.len(), 1);
+        assert_eq!(snap.notes[0].id, "del-remote");
+        assert!(!snap.deleted_notes.iter().any(|d| d.note_id == "del-remote"));
     }
 }
