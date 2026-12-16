@@ -62,10 +62,12 @@ describe('remote recording via cloud sync presence', () => {
     const withRemoteOnly: Note = {
       ...prev.notes[0],
       remote_recording: remoteRecording,
-      tags: ['extra'],
       updated_at: '2026-01-02T00:00:00.000Z',
     };
     expect(syncedContentChanged(prev.notes[0], withRemoteOnly)).toBe(false);
+    expect(
+      syncedContentChanged(prev.notes[0], { ...withRemoteOnly, tags: ['extra'] })
+    ).toBe(true);
   });
 
   it('renders other-device recording chip in HomeView for a fresh remote heartbeat', () => {

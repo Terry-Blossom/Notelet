@@ -5,6 +5,7 @@ import { t } from '../../i18n';
 const TITLE_SAVE_DEBOUNCE_MS = 450;
 
 export type NoteTitleEditState = {
+  noteId?: string;
   dirty: boolean;
   focused: boolean;
   draft: string;
@@ -15,7 +16,9 @@ export interface NoteTitleInputProps {
   openNoteSeq?: number;
   editStateRef?: React.MutableRefObject<NoteTitleEditState>;
   onUpdateNote: (note: Note) => void;
-  onFlushNote?: () => void;
+  onFlushNote?: (noteId?: string) => void;
+  onDirtyChange?: (noteId: string, dirty: boolean) => void;
+  registerFlush?: (noteId: string, flush: (() => void) | null) => void;
 }
 
 export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
@@ -24,18 +27,62 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
   editStateRef,
   onUpdateNote,
   onFlushNote,
+  onDirtyChange,
+  registerFlush,
 }) => {
-  const latestNoteRef = useRef(note);
-  latestNoteRef.current = note;
+  // Keep activeNoteRef pointing to the currently-active note until the [note.id, openNoteSeq]
+  // cleanup flushes it, so switching notes never writes the old draft onto the new note.
+  const activeNoteRef = useRef(note);
+  if (activeNoteRef.current.id === note.id) {
+    activeNoteRef.current = note;
+  }
 
   const [titleDraft, setTitleDraft] = useState(note.title);
   const latestDraftRef = useRef(titleDraft);
-  latestDraftRef.current = titleDraft;
   const titleSnapshotRef = useRef(note.title);
   const titleInputRef = useRef<HTMLTextAreaElement>(null);
   const skipTitleBlurSaveRef = useRef(false);
   const titleDirtyRef = useRef(false);
+  const isComposingRef = useRef(false);
   const titleSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const onUpdateNoteRef = useRef(onUpdateNote);
+  onUpdateNoteRef.current = onUpdateNote;
+  const onFlushNoteRef = useRef(onFlushNote);
+  onFlushNoteRef.current = onFlushNote;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+  const registerFlushRef = useRef(registerFlush);
+  registerFlushRef.current = registerFlush;
+
+  const isInputFocused = useCallback(
+    () => Boolean(titleInputRef.current && document.activeElement === titleInputRef.current),
+    []
+  );
+
+  const syncEditState = useCallback(
+    (dirty: boolean, focused: boolean, draft: string, noteId = activeNoteRef.current.id) => {
+      if (editStateRef) {
+        editStateRef.current = { noteId, dirty, focused, draft };
+      }
+    },
+    [editStateRef]
+  );
+
+  const setDirty = useCallback(
+    (noteId: string, dirty: boolean) => {
+      titleDirtyRef.current = dirty;
+      onDirtyChangeRef.current?.(noteId, dirty);
+    },
+    []
+  );
+
+  const clearSaveTimer = useCallback(() => {
+    if (titleSaveTimerRef.current) {
+      clearTimeout(titleSaveTimerRef.current);
+      titleSaveTimerRef.current = null;
+    }
+  }, []);
 
   const adjustTitleHeight = useCallback(() => {
     const el = titleInputRef.current;
@@ -53,74 +100,133 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
   }, [titleDraft, note.id, adjustTitleHeight]);
 
   useEffect(() => {
-    if (editStateRef) {
-      editStateRef.current = {
-        dirty: titleDirtyRef.current,
-        focused: Boolean(titleInputRef.current && document.activeElement === titleInputRef.current),
-        draft: titleDraft,
-      };
+    if (activeNoteRef.current.id === note.id) {
+      syncEditState(titleDirtyRef.current, isInputFocused(), latestDraftRef.current, note.id);
     }
   });
 
-  useEffect(() => {
-    skipTitleBlurSaveRef.current = false;
-    titleDirtyRef.current = false;
-    setTitleDraft(note.title);
-    titleSnapshotRef.current = note.title;
-  }, [note.id, openNoteSeq]);
-
-  useEffect(() => {
-    if (titleDirtyRef.current || (titleInputRef.current && document.activeElement === titleInputRef.current)) {
-      return;
-    }
-    setTitleDraft(note.title);
-    titleSnapshotRef.current = note.title;
-  }, [note.title]);
-
   const commitTitleDraft = useCallback(
-    (draft: string, flushImmediately: boolean) => {
+    (draft: string, flushImmediately: boolean, targetNote: Note = activeNoteRef.current) => {
       const trimmed = draft.trim();
-      if (trimmed === latestNoteRef.current.title) {
-        if (titleSaveTimerRef.current) {
-          clearTimeout(titleSaveTimerRef.current);
-          titleSaveTimerRef.current = null;
+      const targetId = targetNote.id;
+      if (trimmed === targetNote.title) {
+        clearSaveTimer();
+        if (titleDirtyRef.current && activeNoteRef.current.id === targetId) {
+          setDirty(targetId, false);
+          syncEditState(false, isInputFocused(), draft, targetId);
+        } else if (activeNoteRef.current.id !== targetId) {
+          onDirtyChangeRef.current?.(targetId, false);
         }
         return;
       }
-      const save = () => {
-        titleSnapshotRef.current = trimmed;
-        onUpdateNote({
-          ...latestNoteRef.current,
-          title: trimmed,
+      const save = (noteToSave: Note, draftToSave: string) => {
+        const finalTitle = draftToSave.trim();
+        if (finalTitle === noteToSave.title) {
+          if (activeNoteRef.current.id === noteToSave.id) {
+            setDirty(noteToSave.id, false);
+            syncEditState(false, isInputFocused(), draftToSave, noteToSave.id);
+          } else {
+            onDirtyChangeRef.current?.(noteToSave.id, false);
+          }
+          return;
+        }
+        if (activeNoteRef.current.id === noteToSave.id) {
+          titleSnapshotRef.current = finalTitle;
+          setDirty(noteToSave.id, false);
+          syncEditState(false, isInputFocused(), draftToSave, noteToSave.id);
+        } else {
+          onDirtyChangeRef.current?.(noteToSave.id, false);
+        }
+        onUpdateNoteRef.current({
+          ...noteToSave,
+          title: finalTitle,
           updated_at: new Date().toISOString(),
         });
-        onFlushNote?.();
+        onFlushNoteRef.current?.(noteToSave.id);
       };
       if (flushImmediately) {
-        if (titleSaveTimerRef.current) {
-          clearTimeout(titleSaveTimerRef.current);
-          titleSaveTimerRef.current = null;
-        }
-        save();
+        clearSaveTimer();
+        save(targetNote, draft);
         return;
       }
-      if (titleSaveTimerRef.current) clearTimeout(titleSaveTimerRef.current);
+      clearSaveTimer();
+      if (isComposingRef.current) return;
+      const scheduledNoteId = targetId;
       titleSaveTimerRef.current = setTimeout(() => {
         titleSaveTimerRef.current = null;
-        save();
+        if (isComposingRef.current) return;
+        if (activeNoteRef.current.id !== scheduledNoteId) return;
+        save(activeNoteRef.current, latestDraftRef.current);
       }, TITLE_SAVE_DEBOUNCE_MS);
     },
-    [onFlushNote, onUpdateNote]
+    [clearSaveTimer, isInputFocused, setDirty, syncEditState]
   );
 
-  const flushPendingTitleDraft = useCallback(() => {
-    if (!titleDirtyRef.current && !titleSaveTimerRef.current) return;
-    titleDirtyRef.current = false;
-    commitTitleDraft(latestDraftRef.current, true);
-  }, [commitTitleDraft]);
+  const flushPendingTitleDraft = useCallback(
+    (explicitTargetNote?: Note, explicitDraft?: string) => {
+      const targetNote = explicitTargetNote ?? activeNoteRef.current;
+      const draft = explicitDraft ?? latestDraftRef.current;
+      const hadTimer = Boolean(titleSaveTimerRef.current);
+      clearSaveTimer();
+      if (!titleDirtyRef.current && !hadTimer) return;
+      titleDirtyRef.current = false;
+      onDirtyChangeRef.current?.(targetNote.id, false);
+      if (activeNoteRef.current.id === targetNote.id) {
+        syncEditState(false, isInputFocused(), draft, targetNote.id);
+      }
+      commitTitleDraft(draft, true, targetNote);
+    },
+    [clearSaveTimer, commitTitleDraft, isInputFocused, syncEditState]
+  );
 
   const flushPendingTitleRef = useRef(flushPendingTitleDraft);
   flushPendingTitleRef.current = flushPendingTitleDraft;
+
+  useEffect(() => {
+    activeNoteRef.current = note;
+    skipTitleBlurSaveRef.current = false;
+    titleDirtyRef.current = false;
+    isComposingRef.current = false;
+    latestDraftRef.current = note.title;
+    titleSnapshotRef.current = note.title;
+    setTitleDraft(note.title);
+    onDirtyChangeRef.current?.(note.id, false);
+    syncEditState(false, isInputFocused(), note.title, note.id);
+
+    const registeredId = note.id;
+    const flushThisNote = () => flushPendingTitleRef.current(activeNoteRef.current, latestDraftRef.current);
+    registerFlushRef.current?.(registeredId, flushThisNote);
+
+    return () => {
+      const prevNote = activeNoteRef.current;
+      const prevDraft = latestDraftRef.current;
+      const hadTimer = Boolean(titleSaveTimerRef.current);
+      clearSaveTimer();
+      if (titleDirtyRef.current || hadTimer) {
+        titleDirtyRef.current = false;
+        onDirtyChangeRef.current?.(prevNote.id, false);
+        commitTitleDraft(prevDraft, true, prevNote);
+      } else {
+        onDirtyChangeRef.current?.(prevNote.id, false);
+      }
+      registerFlushRef.current?.(registeredId, null);
+    };
+  }, [note.id, openNoteSeq, clearSaveTimer, commitTitleDraft, isInputFocused, syncEditState]);
+
+  useEffect(() => {
+    if (
+      activeNoteRef.current.id !== note.id ||
+      titleDirtyRef.current ||
+      isComposingRef.current ||
+      isInputFocused()
+    ) {
+      return;
+    }
+    latestDraftRef.current = note.title;
+    titleSnapshotRef.current = note.title;
+    setTitleDraft(note.title);
+    syncEditState(false, false, note.title, note.id);
+  }, [note.id, note.title, isInputFocused, syncEditState]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -142,23 +248,26 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
 
   const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter') {
-      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
         return;
       }
       e.preventDefault();
-      titleDirtyRef.current = false;
+      const liveVal = e.currentTarget.value;
+      latestDraftRef.current = liveVal;
+      setDirty(activeNoteRef.current.id, false);
       skipTitleBlurSaveRef.current = true;
-      commitTitleDraft(titleDraft, true);
+      syncEditState(false, false, liveVal, activeNoteRef.current.id);
+      commitTitleDraft(liveVal, true, activeNoteRef.current);
       titleInputRef.current?.blur();
     } else if (e.key === 'Escape') {
       e.preventDefault();
-      if (titleSaveTimerRef.current) {
-        clearTimeout(titleSaveTimerRef.current);
-        titleSaveTimerRef.current = null;
-      }
-      titleDirtyRef.current = false;
+      clearSaveTimer();
+      const reverted = titleSnapshotRef.current;
+      latestDraftRef.current = reverted;
+      setDirty(activeNoteRef.current.id, false);
       skipTitleBlurSaveRef.current = true;
-      setTitleDraft(titleSnapshotRef.current);
+      syncEditState(false, false, reverted, activeNoteRef.current.id);
+      setTitleDraft(reverted);
       titleInputRef.current?.blur();
     }
   };
@@ -172,21 +281,56 @@ export const NoteTitleInput: React.FC<NoteTitleInputProps> = ({
       value={titleDraft}
       placeholder={t('無題のノート')}
       onInput={adjustTitleHeight}
-      onFocus={() => {
-        titleSnapshotRef.current = titleDraft;
+      onFocus={(e) => {
+        const liveVal = e.currentTarget.value;
+        latestDraftRef.current = liveVal;
+        titleSnapshotRef.current = liveVal;
+        syncEditState(titleDirtyRef.current, true, liveVal, activeNoteRef.current.id);
+      }}
+      onCompositionStart={(e) => {
+        isComposingRef.current = true;
+        clearSaveTimer();
+        const liveVal = e.currentTarget.value;
+        latestDraftRef.current = liveVal;
+        syncEditState(titleDirtyRef.current, true, liveVal, activeNoteRef.current.id);
+      }}
+      onCompositionEnd={(e) => {
+        isComposingRef.current = false;
+        const liveVal = e.currentTarget.value;
+        latestDraftRef.current = liveVal;
+        const dirty = liveVal.trim() !== activeNoteRef.current.title;
+        setDirty(activeNoteRef.current.id, dirty);
+        syncEditState(dirty, isInputFocused(), liveVal, activeNoteRef.current.id);
+        setTitleDraft(liveVal);
+        commitTitleDraft(liveVal, false, activeNoteRef.current);
       }}
       onChange={(e) => {
-        titleDirtyRef.current = true;
-        setTitleDraft(e.target.value);
-        commitTitleDraft(e.target.value, false);
-      }}
-      onBlur={() => {
-        if (skipTitleBlurSaveRef.current) {
-          skipTitleBlurSaveRef.current = false;
+        const liveVal = e.currentTarget.value;
+        latestDraftRef.current = liveVal;
+        setDirty(activeNoteRef.current.id, true);
+        syncEditState(true, true, liveVal, activeNoteRef.current.id);
+        setTitleDraft(liveVal);
+        const nativeComposing = Boolean(
+          (e.nativeEvent as { isComposing?: boolean } | null)?.isComposing
+        );
+        if (isComposingRef.current || nativeComposing) {
+          clearSaveTimer();
           return;
         }
-        titleDirtyRef.current = false;
-        commitTitleDraft(titleDraft, true);
+        commitTitleDraft(liveVal, false, activeNoteRef.current);
+      }}
+      onBlur={(e) => {
+        const liveVal = e.currentTarget.value;
+        latestDraftRef.current = liveVal;
+        isComposingRef.current = false;
+        if (skipTitleBlurSaveRef.current) {
+          skipTitleBlurSaveRef.current = false;
+          syncEditState(false, false, liveVal, activeNoteRef.current.id);
+          return;
+        }
+        setDirty(activeNoteRef.current.id, false);
+        syncEditState(false, false, liveVal, activeNoteRef.current.id);
+        commitTitleDraft(liveVal, true, activeNoteRef.current);
       }}
       onKeyDown={handleTitleKeyDown}
     />

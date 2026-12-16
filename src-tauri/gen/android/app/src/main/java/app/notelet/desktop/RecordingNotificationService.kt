@@ -320,7 +320,8 @@ class RecordingNotificationService : Service() {
       }
       val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         ?: return
-      val isJa = context.resources.configuration.locales[0]?.language == "ja"
+      val locales = context.resources.configuration.locales
+      val isJa = !locales.isEmpty && locales[0]?.language == "ja"
       val channelName = if (isJa) "録音と文字起こし" else "Recording & transcription"
       val channelDesc = if (isJa) {
         "録音中のステータスとリアルタイム文字起こしを常時表示します"

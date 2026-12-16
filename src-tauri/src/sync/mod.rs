@@ -54,11 +54,29 @@ pub struct PresenceInfo {
     pub heartbeat_at: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushBatchOutcome {
+    pub pushed_ids: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
 pub trait SyncProvider: Send + Sync {
     fn info(&self) -> ProviderInfo;
     fn ensure_schema(&self) -> BoxFuture<'_, Result<(), String>>;
     fn test_connection(&self) -> BoxFuture<'_, Result<(), String>>;
     fn push_notes<'a>(&'a self, notes: &'a [RemoteNote]) -> BoxFuture<'a, Result<(), String>>;
+    fn push_notes_partial<'a>(
+        &'a self,
+        notes: &'a [RemoteNote],
+    ) -> BoxFuture<'a, Result<PushBatchOutcome, String>> {
+        Box::pin(async move {
+            self.push_notes(notes).await?;
+            Ok(PushBatchOutcome {
+                pushed_ids: notes.iter().map(|n| n.id.clone()).collect(),
+                failed: Vec::new(),
+            })
+        })
+    }
     fn pull_notes_since(
         &self,
         cursor: Option<String>,

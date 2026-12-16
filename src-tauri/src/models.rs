@@ -167,7 +167,7 @@ where
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SummaryRevision {
     pub id: String,
     pub created_at: String,

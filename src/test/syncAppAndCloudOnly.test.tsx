@@ -497,11 +497,304 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
 
     const metadataOnly: Note = {
       ...syncedNote,
-      tags: ['tag-1'],
-      pinned: true,
+      remote_recording: {
+        device_id: 'dev-other',
+        device_name: 'Other',
+        note_id: syncedNote.id,
+        heartbeat_at: '2026-11-30T01:00:00.000Z',
+      },
       updated_at: '2026-11-30T01:00:00.000Z',
     };
     expect(syncedContentChanged(syncedNote, metadataOnly)).toBe(false);
     expect(syncedContentChanged(syncedNote, { ...syncedNote, summary: '更新要約' })).toBe(true);
+    expect(syncedContentChanged(syncedNote, { ...syncedNote, tags: ['tag-1'] })).toBe(true);
+    expect(syncedContentChanged(syncedNote, { ...syncedNote, pinned: true })).toBe(true);
+    expect(syncedContentChanged(syncedNote, { ...syncedNote, participants: ['Alice'] })).toBe(true);
+    expect(syncedContentChanged(syncedNote, { ...syncedNote, decisions: ['決定A'] })).toBe(true);
+    expect(
+      syncedContentChanged(syncedNote, {
+        ...syncedNote,
+        action_items: [{ id: 'a1', text: 'タスク', assignee: 'Alice', done: false }],
+      })
+    ).toBe(true);
+    expect(syncedContentChanged(syncedNote, { ...syncedNote, follow_up_draft: '返信案' })).toBe(true);
+    expect(syncedContentChanged(syncedNote, { ...syncedNote, duration_sec: 42 })).toBe(true);
+    expect(
+      syncedContentChanged(syncedNote, {
+        ...syncedNote,
+        summary_history: [
+          { id: 'rev-1', created_at: '2026-11-30T01:00:00.000Z', model_label: 'm1', summary: 'old' },
+        ],
+      })
+    ).toBe(true);
+
+    // Timestamp tie keeps local when local is pending
+    const pendingLocal: Note = {
+      ...syncedNote,
+      title: 'ローカル未同期タイトル',
+      sync: { status: 'pending', last_synced_at: null, error: null },
+    };
+    const pendingPrev: AppDataSnapshot = { ...prev, notes: [pendingLocal] };
+    const tiedIncoming: AppDataSnapshot = {
+      ...prev,
+      notes: [
+        {
+          ...syncedNote,
+          title: '古いサーバータイトル',
+          sync: { status: 'synced', last_synced_at: '2026-11-30T00:05:00.000Z', error: null },
+        },
+      ],
+    };
+    expect(mergeSyncedSnapshot(pendingPrev, tiedIncoming)).toBe(pendingPrev);
+
+    // mergeSyncedSnapshot detects action_items / decisions / tags / follow_up_draft / pinned on same timestamp
+    const incomingWithFields: AppDataSnapshot = {
+      ...prev,
+      notes: [
+        {
+          ...syncedNote,
+          action_items: [{ id: 'a1', text: '対応', assignee: 'Bob', done: false }],
+          decisions: ['採用'],
+          tags: ['t1'],
+          follow_up_draft: '確認お願いします',
+          pinned: true,
+        },
+      ],
+    };
+    const mergedFields = mergeSyncedSnapshot(prev, incomingWithFields);
+    expect(mergedFields.notes[0].action_items).toHaveLength(1);
+    expect(mergedFields.notes[0].decisions).toEqual(['採用']);
+    expect(mergedFields.notes[0].tags).toEqual(['t1']);
+    expect(mergedFields.notes[0].follow_up_draft).toBe('確認お願いします');
+    expect(mergedFields.notes[0].pinned).toBe(true);
+  });
+
+  it('does not roll back pending local rename when fetch_cloud_note_content returns old title', async () => {
+    const cloudOnlyPending: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-cloud-pending-title',
+      title: 'ローカル新タイトル',
+      updated_at: '2026-12-01T10:00:00.000Z',
+      storage_mode: 'cloud_only',
+      sync: { status: 'pending', last_synced_at: null, error: null },
+    };
+    const onUpdateNote = vi.fn();
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fetch_cloud_note_content') {
+        return {
+          ...cloudOnlyPending,
+          title: '古いクラウドタイトル',
+          updated_at: '2026-12-01T09:00:00.000Z',
+          summary: 'クラウド要約',
+          segments: [
+            { id: 'seg-1', start_ms: 0, end_ms: 1000, speaker: 'S1', text: 'クラウド本文' },
+          ],
+          sync: { status: 'synced', last_synced_at: '2026-12-01T09:05:00.000Z', error: null },
+        };
+      }
+      return null;
+    });
+
+    render(
+      <NoteEditorView
+        note={cloudOnlyPending}
+        allNotes={[cloudOnlyPending]}
+        folders={[{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }]}
+        settings={makeSettings({ sync_provider: 'd1', cloud_only_mode: true })}
+        recipes={[]}
+        secretStatus={makeSecrets({ sync_configured: true })}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText('クラウド本文')).toBeInTheDocument();
+    expect(screen.getByLabelText('ノートタイトル')).toHaveValue('ローカル新タイトル');
+    expect(onUpdateNote).not.toHaveBeenCalled();
+  });
+
+  it('ignores stale fetch_cloud_note_content response after switching cloud_only notes', async () => {
+    const noteA: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-cloud-a',
+      title: 'Note A',
+      storage_mode: 'cloud_only',
+      sync: { status: 'synced', last_synced_at: '2026-12-01T00:00:00.000Z', error: null },
+    };
+    const noteB: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-cloud-b',
+      title: 'Note B',
+      storage_mode: 'cloud_only',
+      sync: { status: 'synced', last_synced_at: '2026-12-01T00:00:00.000Z', error: null },
+    };
+    let resolveA!: (n: Note) => void;
+    let resolveB!: (n: Note) => void;
+
+    invokeMock.mockImplementation((cmd: string, args: { noteId: string }) => {
+      if (cmd === 'fetch_cloud_note_content') {
+        if (args.noteId === 'note-cloud-a') {
+          return new Promise<Note>((resolve) => {
+            resolveA = resolve;
+          });
+        }
+        return new Promise<Note>((resolve) => {
+          resolveB = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const props = {
+      allNotes: [noteA, noteB],
+      folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' as const }],
+      settings: makeSettings({ sync_provider: 'd1', cloud_only_mode: true }),
+      recipes: [],
+      secretStatus: makeSecrets({ sync_configured: true }),
+      transcribing: false,
+      transcribeError: null,
+      onUpdateNote: vi.fn(),
+      onCopyText: vi.fn(),
+      onPastePrepare: vi.fn(),
+      onSummarize: vi.fn(),
+      onDraftFollowup: vi.fn(),
+      onRunRecipe: vi.fn(),
+      onSaveRecipe: vi.fn(),
+      onChatNote: vi.fn(),
+      onShareSlack: vi.fn(),
+      onSendWebhook: vi.fn(),
+      onAddDictionaryTerm: vi.fn(),
+      onGoSettings: vi.fn(),
+    };
+
+    const { rerender } = render(<NoteEditorView {...props} note={noteA} />);
+    rerender(<NoteEditorView {...props} note={noteB} />);
+
+    await act(async () => {
+      resolveB({
+        ...noteB,
+        segments: [{ id: 'sb', start_ms: 0, end_ms: 1000, speaker: 'S1', text: 'Bの本文' }],
+      });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('Bの本文')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveA({
+        ...noteA,
+        segments: [{ id: 'sa', start_ms: 0, end_ms: 1000, speaker: 'S1', text: 'Aの本文' }],
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Bの本文')).toBeInTheDocument();
+    expect(screen.queryByText('Aの本文')).not.toBeInTheDocument();
+  });
+
+  it('preserves hydrated viewerNote body on manual_notes edit and skips save before hydration for cloud_only notes', async () => {
+    const strippedCloudNote: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-cloud-memo',
+      title: 'クラウドメモ保護',
+      storage_mode: 'cloud_only',
+      segments: [],
+      summary: '',
+      decisions: [],
+      action_items: [],
+      follow_up_draft: '',
+      manual_notes: '',
+      sync: { status: 'synced', last_synced_at: '2026-12-01T00:00:00.000Z', error: null },
+    };
+    const hydratedPayload: Note = {
+      ...strippedCloudNote,
+      summary: 'クラウド要約本文',
+      decisions: ['重要決定'],
+      action_items: [{ id: 'ai-1', text: 'フォロー', assignee: 'Tetsuya', done: false }],
+      follow_up_draft: 'お礼メール',
+      summary_history: [
+        { id: 'rev-1', created_at: '2026-12-01T00:00:00.000Z', model_label: 'gpt', summary: '旧要約' },
+      ],
+      segments: [
+        { id: 'seg-c1', start_ms: 0, end_ms: 2000, speaker: '話者1', text: '保護対象の発話' },
+      ],
+    };
+
+    let resolveFetch!: (n: Note) => void;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'fetch_cloud_note_content') {
+        return new Promise<Note>((resolve) => {
+          resolveFetch = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+    const onUpdateNote = vi.fn();
+
+    render(
+      <NoteEditorView
+        note={strippedCloudNote}
+        allNotes={[strippedCloudNote]}
+        folders={[{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }]}
+        settings={makeSettings({ sync_provider: 'd1', cloud_only_mode: true })}
+        recipes={[]}
+        secretStatus={makeSecrets({ sync_configured: true })}
+        transcribing={false}
+        transcribeError={null}
+        onUpdateNote={onUpdateNote}
+        onCopyText={vi.fn()}
+        onPastePrepare={vi.fn()}
+        onSummarize={vi.fn()}
+        onDraftFollowup={vi.fn()}
+        onRunRecipe={vi.fn()}
+        onSaveRecipe={vi.fn()}
+        onChatNote={vi.fn()}
+        onShareSlack={vi.fn()}
+        onSendWebhook={vi.fn()}
+        onAddDictionaryTerm={vi.fn()}
+        onGoSettings={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'メモ' }));
+    const memoBox = screen.getByRole('textbox', { name: '自由メモ帳' });
+    memoBox.innerHTML = '<p>早すぎる編集</p>';
+    fireEvent.input(memoBox);
+
+    // Before hydration completes: must skip saving stripped empty fields and surface warning
+    expect(onUpdateNote).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText('クラウドから本文を読み込み中のため、メモの保存を保留しました')
+    ).toBeInTheDocument();
+
+    // Hydrate viewerNote
+    await act(async () => {
+      resolveFetch(hydratedPayload);
+      await Promise.resolve();
+    });
+
+    memoBox.innerHTML = '<p>安全なメモ編集</p>';
+    fireEvent.input(memoBox);
+
+    expect(onUpdateNote).toHaveBeenCalledTimes(1);
+    const saved = onUpdateNote.mock.calls[0][0] as Note;
+    expect(saved.manual_notes).toBe('<p>安全なメモ編集</p>');
+    expect(saved.segments).toEqual(hydratedPayload.segments);
+    expect(saved.summary).toBe('クラウド要約本文');
+    expect(saved.decisions).toEqual(['重要決定']);
+    expect(saved.action_items).toEqual(hydratedPayload.action_items);
+    expect(saved.follow_up_draft).toBe('お礼メール');
+    expect(saved.summary_history).toEqual(hydratedPayload.summary_history);
   });
 });

@@ -1,8 +1,57 @@
-import { AppDataSnapshot, Folder, Note } from '../types';
+import { ActionItem, AppDataSnapshot, Folder, Note, SummaryRevision } from '../types';
 
 function timestampMs(value: string | null | undefined): number {
   const parsed = Date.parse(value || '');
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function stringArrayEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function actionItemsEqual(a: ActionItem[] | undefined, b: ActionItem[] | undefined): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const l = left[i];
+    const r = right[i];
+    if (l.id !== r.id || l.text !== r.text || l.assignee !== r.assignee || l.done !== r.done) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function summaryHistoryEqual(
+  a: SummaryRevision[] | undefined,
+  b: SummaryRevision[] | undefined
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const l = left[i];
+    const r = right[i];
+    if (
+      l.id !== r.id ||
+      l.created_at !== r.created_at ||
+      l.model_label !== r.model_label ||
+      l.summary !== r.summary
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function remoteRecordingEqual(
@@ -58,6 +107,14 @@ export function syncedContentChanged(prev: Note, next: Note): boolean {
     prev.folder_id !== next.folder_id ||
     prev.summary !== next.summary ||
     prev.manual_notes !== next.manual_notes ||
+    (prev.duration_sec ?? 0) !== (next.duration_sec ?? 0) ||
+    !stringArrayEqual(prev.tags, next.tags) ||
+    !stringArrayEqual(prev.participants, next.participants) ||
+    !stringArrayEqual(prev.decisions, next.decisions) ||
+    !actionItemsEqual(prev.action_items, next.action_items) ||
+    (prev.follow_up_draft ?? '') !== (next.follow_up_draft ?? '') ||
+    Boolean(prev.pinned) !== Boolean(next.pinned) ||
+    !summaryHistoryEqual(prev.summary_history, next.summary_history) ||
     segmentsChanged
   );
 }
@@ -78,6 +135,13 @@ export function mergeSyncedSnapshot(
     if (localUpdatedMs > incomingUpdatedMs) return note;
     const prevSync = note.sync ?? { status: 'local' as const, last_synced_at: null, error: null };
     const nextSync = next.sync ?? { status: 'local' as const, last_synced_at: null, error: null };
+    if (
+      localUpdatedMs === incomingUpdatedMs &&
+      prevSync.status === 'pending' &&
+      (syncedContentChanged(note, next) || nextSync.status !== 'synced')
+    ) {
+      return note;
+    }
     const incomingSyncNewer =
       (nextSync.status === 'synced' && prevSync.status !== 'synced') ||
       timestampMs(nextSync.last_synced_at) > timestampMs(prevSync.last_synced_at) ||
@@ -94,8 +158,16 @@ export function mergeSyncedSnapshot(
     if (
       incomingUpdatedMs !== localUpdatedMs ||
       next.title !== note.title ||
+      next.created_at !== note.created_at ||
+      next.folder_id !== note.folder_id ||
       next.summary !== note.summary ||
       next.manual_notes !== note.manual_notes ||
+      (next.follow_up_draft ?? '') !== (note.follow_up_draft ?? '') ||
+      Boolean(next.pinned) !== Boolean(note.pinned) ||
+      !stringArrayEqual(next.tags, note.tags) ||
+      !stringArrayEqual(next.participants, note.participants) ||
+      !stringArrayEqual(next.decisions, note.decisions) ||
+      !actionItemsEqual(next.action_items, note.action_items) ||
       next.storage_mode !== note.storage_mode ||
       syncChanged ||
       remoteRecordingChanged

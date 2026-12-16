@@ -19,6 +19,7 @@ interface NoteSummaryPanelProps {
   onRunSummarize: () => void;
   llmConfigured: boolean;
   onUpdateNote: (note: Note) => void;
+  onRestoreSummary?: (summary: string) => void;
   onNotify: (message: string) => void;
   aiError: string | null;
   onGoSettings: () => void;
@@ -39,6 +40,7 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
   onRunSummarize,
   llmConfigured,
   onUpdateNote,
+  onRestoreSummary,
   onNotify,
   aiError,
   onGoSettings,
@@ -127,6 +129,10 @@ export const NoteSummaryPanel: React.FC<NoteSummaryPanelProps> = ({
                   type="button"
                   className="btn btn-secondary btn-sm align-self-start"
                   onClick={() => {
+                    if (onRestoreSummary) {
+                      onRestoreSummary(rev.summary);
+                      return;
+                    }
                     onUpdateNote({
                       ...note,
                       summary: rev.summary,

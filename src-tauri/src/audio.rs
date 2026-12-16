@@ -1230,6 +1230,7 @@ impl AudioManager {
                             rt.source_mode = next_mode;
                             rt.state = "error".to_string();
                             rt.error_message = Some(format!("本体音声ストリーム開始に失敗: {detail}"));
+                            break;
                         }
                     } else {
                         active_mode = next_mode.clone();

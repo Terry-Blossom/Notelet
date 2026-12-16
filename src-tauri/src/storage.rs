@@ -214,7 +214,12 @@ fn legacy_journal_path() -> PathBuf {
     app_data_dir().join("notelet_journal.ndjson")
 }
 
-static DB_LOCK: Mutex<()> = Mutex::new(());
+struct CachedDb {
+    path: PathBuf,
+    conn: Connection,
+}
+
+static DB_LOCK: Mutex<Option<CachedDb>> = Mutex::new(None);
 
 fn open_db_at(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
@@ -241,41 +246,67 @@ fn open_db_at(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn open_db() -> Result<Connection, String> {
-    open_db_at(&db_file_path())
+fn with_db<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Connection) -> Result<T, String>,
+{
+    let target_path = db_file_path();
+    let mut guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_open = guard
+        .as_ref()
+        .is_none_or(|cached| cached.path != target_path)
+        || !target_path.exists();
+    if needs_open {
+        *guard = None;
+        let conn = open_db_at(&target_path)?;
+        *guard = Some(CachedDb {
+            path: target_path,
+            conn,
+        });
+    }
+    let cached = guard
+        .as_mut()
+        .ok_or_else(|| "SQLite 接続キャッシュの初期化に失敗しました".to_string())?;
+    f(&mut cached.conn)
+}
+
+#[cfg(test)]
+pub(crate) fn close_cached_db() {
+    let mut guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 pub fn kv_get(key: &str) -> Result<Option<String>, String> {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_db()?;
-    conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
-        row.get::<_, String>(0)
+    with_db(|conn| {
+        conn.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|e| format!("SQLite kv 読み込みに失敗 ({key}): {e}"))
     })
-    .optional()
-    .map_err(|e| format!("SQLite kv 読み込みに失敗 ({key}): {e}"))
 }
 
 pub fn kv_set(key: &str, value: &str) -> Result<(), String> {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_db()?;
-    conn.execute(
-        "INSERT INTO kv (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )
-    .map_err(|e| format!("SQLite kv 書き込みに失敗 ({key}): {e}"))?;
-    Ok(())
+    with_db(|conn| {
+        conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| format!("SQLite kv 書き込みに失敗 ({key}): {e}"))?;
+        Ok(())
+    })
 }
 
 pub fn kv_delete(key: &str) -> Result<(), String> {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_db()?;
-    conn.execute("DELETE FROM kv WHERE key = ?1", params![key])
-        .map_err(|e| format!("SQLite kv 削除に失敗 ({key}): {e}"))?;
-    Ok(())
+    with_db(|conn| {
+        conn.execute("DELETE FROM kv WHERE key = ?1", params![key])
+            .map_err(|e| format!("SQLite kv 削除に失敗 ({key}): {e}"))?;
+        Ok(())
+    })
 }
 
-fn default_folders() -> Vec<Folder> {
+pub(crate) fn default_folders() -> Vec<Folder> {
     vec![
         Folder {
             id: "personal".to_string(),
@@ -292,7 +323,7 @@ fn default_folders() -> Vec<Folder> {
     ]
 }
 
-fn default_recipes() -> Vec<Recipe> {
+pub(crate) fn default_recipes() -> Vec<Recipe> {
     vec![
         Recipe {
             id: "recipe-minutes".to_string(),
@@ -596,17 +627,14 @@ fn load_snapshot_from_conn(conn: &Connection) -> AppDataSnapshot {
 }
 
 pub fn load_snapshot() -> AppDataSnapshot {
-    let mut snap = {
-        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match open_db() {
-            Ok(mut conn) => {
-                migrate_legacy_json_to_sqlite_if_needed(&mut conn);
-                load_snapshot_from_conn(&conn)
-            }
-            Err(err) => {
-                eprintln!("[notelet] failed to open sqlite db: {err}");
-                default_snapshot()
-            }
+    let mut snap = match with_db(|conn| {
+        migrate_legacy_json_to_sqlite_if_needed(conn);
+        Ok(load_snapshot_from_conn(conn))
+    }) {
+        Ok(snap) => snap,
+        Err(err) => {
+            eprintln!("[notelet] failed to open sqlite db: {err}");
+            default_snapshot()
         }
     };
     snap.folders.retain(|f| f.id != "team-shared" && !f.is_shared);
@@ -715,6 +743,35 @@ impl PendingDelta {
 struct PendingSave {
     delta: Option<PendingDelta>,
     seq: u64,
+    in_flight: bool,
+    flush_requested: bool,
+}
+
+fn merge_failed_delta(pending: &mut PendingDelta, failed: &PendingDelta) {
+    for (id, note) in &failed.changed {
+        if pending.removed.contains(id) {
+            continue;
+        }
+        pending
+            .changed
+            .entry(id.clone())
+            .or_insert_with(|| note.clone());
+    }
+    for id in &failed.removed {
+        if pending.changed.contains_key(id) {
+            continue;
+        }
+        pending.removed.insert(id.clone());
+    }
+    for (id, version) in &failed.versions {
+        pending
+            .versions
+            .entry(id.clone())
+            .or_insert_with(|| version.clone());
+    }
+    if pending.meta.is_none() {
+        pending.meta = failed.meta.clone();
+    }
 }
 
 struct SnapshotWriter {
@@ -727,44 +784,44 @@ struct SnapshotWriter {
 static SNAPSHOT_WRITER: OnceLock<SnapshotWriter> = OnceLock::new();
 
 fn write_delta(delta: &PendingDelta) -> Result<(), String> {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut conn = open_db()?;
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("SQLite トランザクション開始失敗: {e}"))?;
-    if !delta.removed.is_empty() {
-        let mut del_stmt = tx
-            .prepare("DELETE FROM notes WHERE id = ?1")
-            .map_err(|e| format!("note 削除準備失敗: {e}"))?;
-        for id in &delta.removed {
-            del_stmt
-                .execute(params![id])
-                .map_err(|e| format!("note 削除失敗 ({id}): {e}"))?;
+    with_db(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("SQLite トランザクション開始失敗: {e}"))?;
+        if !delta.removed.is_empty() {
+            let mut del_stmt = tx
+                .prepare("DELETE FROM notes WHERE id = ?1")
+                .map_err(|e| format!("note 削除準備失敗: {e}"))?;
+            for id in &delta.removed {
+                del_stmt
+                    .execute(params![id])
+                    .map_err(|e| format!("note 削除失敗 ({id}): {e}"))?;
+            }
         }
-    }
-    if !delta.changed.is_empty() {
-        let mut upsert_stmt = tx
-            .prepare(
-                "INSERT INTO notes (id, updated_at, json) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET
-                     updated_at = excluded.updated_at,
-                     json = excluded.json",
-            )
-            .map_err(|e| format!("note upsert 準備失敗: {e}"))?;
-        for note in delta.changed.values() {
-            let json = serde_json::to_string(note)
-                .map_err(|e| format!("note シリアライズ失敗 ({}): {e}", note.id))?;
-            upsert_stmt
-                .execute(params![note.id, note.updated_at, json])
-                .map_err(|e| format!("note 保存失敗 ({}): {e}", note.id))?;
+        if !delta.changed.is_empty() {
+            let mut upsert_stmt = tx
+                .prepare(
+                    "INSERT INTO notes (id, updated_at, json) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET
+                         updated_at = excluded.updated_at,
+                         json = excluded.json",
+                )
+                .map_err(|e| format!("note upsert 準備失敗: {e}"))?;
+            for note in delta.changed.values() {
+                let json = serde_json::to_string(note)
+                    .map_err(|e| format!("note シリアライズ失敗 ({}): {e}", note.id))?;
+                upsert_stmt
+                    .execute(params![note.id, note.updated_at, json])
+                    .map_err(|e| format!("note 保存失敗 ({}): {e}", note.id))?;
+            }
         }
-    }
-    if let Some(meta) = delta.meta.as_ref() {
-        write_meta_kv_in_tx(&tx, meta)?;
-    }
-    tx.commit()
-        .map_err(|e| format!("SQLite コミット失敗: {e}"))?;
-    Ok(())
+        if let Some(meta) = delta.meta.as_ref() {
+            write_meta_kv_in_tx(&tx, meta)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("SQLite コミット失敗: {e}"))?;
+        Ok(())
+    })
 }
 
 fn snapshot_writer() -> &'static SnapshotWriter {
@@ -773,6 +830,8 @@ fn snapshot_writer() -> &'static SnapshotWriter {
             state: Mutex::new(PendingSave {
                 delta: None,
                 seq: 0,
+                in_flight: false,
+                flush_requested: false,
             }),
             cv: Condvar::new(),
             flushed_cv: Condvar::new(),
@@ -786,59 +845,66 @@ fn snapshot_writer() -> &'static SnapshotWriter {
                     let delta = {
                         let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
                         while guard.delta.as_ref().is_none_or(PendingDelta::is_empty) {
+                            guard.flush_requested = false;
+                            w.flushed_cv.notify_all();
                             guard = w.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
-                        let seq_seen = guard.seq;
-                        // 250ms デバウンスで連続更新を合流させる。
-                        let (mut g, _) = w
-                            .cv
-                            .wait_timeout_while(
-                                guard,
-                                Duration::from_millis(250),
-                                |st| st.seq == seq_seen,
-                            )
-                            .unwrap_or_else(|e| e.into_inner());
-                        g.delta.take()
+                        if !guard.flush_requested {
+                            let seq_seen = guard.seq;
+                            // 250ms デバウンスで連続更新を合流させる。
+                            let (g, _) = w
+                                .cv
+                                .wait_timeout_while(
+                                    guard,
+                                    Duration::from_millis(250),
+                                    |st| st.seq == seq_seen && !st.flush_requested,
+                                )
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                        }
+                        let taken = guard.delta.take();
+                        if taken.as_ref().is_some_and(|d| !d.is_empty()) {
+                            guard.in_flight = true;
+                        }
+                        taken
                     };
                     let Some(delta) = delta else {
                         continue;
                     };
-                    let had_changes = !delta.is_empty();
+                    if delta.is_empty() {
+                        continue;
+                    }
                     if let Err(err) = write_delta(&delta) {
                         eprintln!("[notelet] async snapshot save failed: {err}");
                         // 失敗した変更を保留へ戻し、last_saved を巻き戻して再試行する。
-                        let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let pending = guard.delta.get_or_insert_with(PendingDelta::default);
-                        for (id, note) in &delta.changed {
-                            pending
-                                .changed
-                                .entry(id.clone())
-                                .or_insert_with(|| note.clone());
-                        }
-                        for id in &delta.removed {
-                            pending.removed.insert(id.clone());
-                        }
-                        for (id, version) in &delta.versions {
-                            pending.versions.insert(id.clone(), version.clone());
-                        }
-                        if pending.meta.is_none() {
-                            pending.meta = delta.meta.clone();
-                        }
-                        drop(guard);
+                        let notify_flush = {
+                            let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.in_flight = false;
+                            let pending = guard.delta.get_or_insert_with(PendingDelta::default);
+                            merge_failed_delta(pending, &delta);
+                            let had_flush = guard.flush_requested;
+                            guard.flush_requested = false;
+                            had_flush
+                        };
                         let mut last = w.last_saved.lock().unwrap_or_else(|e| e.into_inner());
-                        for id in delta.versions.keys() {
-                            last.remove(id);
+                        for (id, version) in &delta.versions {
+                            if last.get(id) == Some(version) {
+                                last.remove(id);
+                            }
                         }
                         drop(last);
+                        if notify_flush {
+                            w.flushed_cv.notify_all();
+                        }
                         std::thread::sleep(Duration::from_secs(1));
                         w.cv.notify_all();
                         continue;
                     }
-                    if had_changes {
-                        let guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.delta.as_ref().is_none_or(PendingDelta::is_empty) {
-                            w.flushed_cv.notify_all();
-                        }
+                    let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.in_flight = false;
+                    if guard.delta.as_ref().is_none_or(PendingDelta::is_empty) {
+                        guard.flush_requested = false;
+                        w.flushed_cv.notify_all();
                     }
                 }
             });
@@ -888,17 +954,36 @@ fn note_persistence_version(note: &Note) -> String {
         hasher.update(a.assignee.as_bytes());
         hasher.update([u8::from(a.done)]);
     }
+    hasher.update((note.summary_history.len() as u64).to_le_bytes());
+    for rev in &note.summary_history {
+        for field in [
+            rev.id.as_str(),
+            rev.created_at.as_str(),
+            rev.model_label.as_str(),
+            rev.summary.as_str(),
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+    }
     let content_fp = format!("{:x}", hasher.finalize());
 
     // updated_at を変えずに更新される本文・メタデータ・同期状態・storage_mode・音声保持状態等も差分判定に含める。
     serde_json::json!([
+        note.created_at,
         note.updated_at,
+        note.duration_sec,
         note.title,
         note.folder_id,
         note.summary.len(),
         note.manual_notes.len(),
         note.segments.len(),
         content_fp,
+        note.asr_model_id,
+        note.asr_provider_label,
+        note.language,
+        note.diarization_supported,
+        note.pinned,
         note.storage_mode,
         note.audio_path,
         note.audio_encrypted,
@@ -952,9 +1037,7 @@ fn queue_snapshot_delta(
 
 pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
     if cfg!(test) {
-        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = open_db()?;
-        return write_snapshot_to_conn(&mut conn, snapshot);
+        return with_db(|conn| write_snapshot_to_conn(conn, snapshot));
     }
     let w = snapshot_writer();
     let mut last = w.last_saved.lock().unwrap_or_else(|e| e.into_inner());
@@ -968,18 +1051,43 @@ pub fn save_snapshot(snapshot: &AppDataSnapshot) -> Result<(), String> {
 
 pub fn flush_snapshot_sync() {
     if let Some(w) = SNAPSHOT_WRITER.get() {
-        let delta = {
+        {
             let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.delta.take()
-        };
-        if let Some(delta) = delta {
-            let _ = write_delta(&delta);
+            if !guard.delta.as_ref().is_none_or(PendingDelta::is_empty) || guard.in_flight {
+                guard.flush_requested = true;
+                w.cv.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !guard.delta.as_ref().is_none_or(PendingDelta::is_empty) || guard.in_flight {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        eprintln!("[notelet] flush_snapshot_sync timed out waiting for writer thread");
+                        break;
+                    }
+                    let (g, timeout_res) = w
+                        .flushed_cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    if timeout_res.timed_out() {
+                        eprintln!("[notelet] flush_snapshot_sync timed out waiting for writer thread");
+                        break;
+                    }
+                    if !guard.flush_requested
+                        && !guard.in_flight
+                        && !guard.delta.as_ref().is_none_or(PendingDelta::is_empty)
+                    {
+                        eprintln!("[notelet] flush_snapshot_sync stopped after writer error");
+                        break;
+                    }
+                }
+            }
         }
-        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(conn) = open_db() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        if let Err(err) = with_db(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                .map_err(|e| format!("WAL checkpoint 失敗: {e}"))
+        }) {
+            eprintln!("[notelet] flush_snapshot_sync checkpoint error: {err}");
         }
-        w.flushed_cv.notify_all();
     }
 }
 
@@ -999,20 +1107,65 @@ pub fn append_audit(snapshot: &mut AppDataSnapshot, action: &str, detail: &str) 
     }
 }
 
-fn get_or_create_audio_key() -> Result<[u8; 32], String> {
-    if let Ok(Some(encoded)) = secrets::get_secret("audio_encryption_key") {
-        if let Ok(bytes) = B64.decode(encoded) {
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
-                return Ok(key);
+fn dir_has_enc_files(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".enc"))
+        })
+}
+
+fn get_or_create_audio_key_with<G, S>(
+    audio_root: &Path,
+    get_secret: G,
+    set_secret: S,
+) -> Result<[u8; 32], String>
+where
+    G: FnOnce() -> Result<Option<String>, String>,
+    S: FnOnce(&str) -> Result<(), String>,
+{
+    match get_secret()? {
+        Some(encoded) => {
+            let bytes = B64
+                .decode(encoded)
+                .map_err(|e| format!("音声暗号化キーのデコードに失敗しました: {e}"))?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "音声暗号化キーの長さが不正です ({} bytes)。既存音声を保護するため新しいキーは生成しません。",
+                    bytes.len()
+                ));
             }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(key)
+        }
+        None => {
+            if dir_has_enc_files(audio_root) {
+                return Err(
+                    "既存の暗号化音声ファイルが存在しますが音声暗号化キーを取得できないため、復号不能になるのを防ぐ目的で新規キー生成を中止しました。"
+                        .to_string(),
+                );
+            }
+            let mut key = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut key);
+            set_secret(&B64.encode(key))?;
+            Ok(key)
         }
     }
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    secrets::set_secret("audio_encryption_key", &B64.encode(key))?;
-    Ok(key)
+}
+
+fn get_or_create_audio_key() -> Result<[u8; 32], String> {
+    get_or_create_audio_key_with(
+        &audio_dir(),
+        || secrets::get_secret("audio_encryption_key"),
+        |encoded| secrets::set_secret("audio_encryption_key", encoded),
+    )
 }
 
 pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1769,15 +1922,21 @@ pub fn compute_storage_stats() -> crate::models::StorageStats {
     }
 }
 
-pub fn compress_all_retained_audio(snapshot: &mut AppDataSnapshot) -> Result<(usize, u64), String> {
-    let mut compressed_count = 0usize;
-    let mut saved_bytes = 0u64;
-    let encrypt = snapshot.settings.encrypt_retained_audio;
+pub struct CompressedAudioUpdate {
+    pub note_id: String,
+    pub original_path: String,
+    pub new_path: String,
+    pub new_encrypted: bool,
+}
 
-    for note in snapshot.notes.iter_mut() {
-        let Some(ref path_str) = note.audio_path.clone() else {
-            continue;
-        };
+pub fn compress_retained_audio_items(
+    encrypt: bool,
+    candidates: &[(String, String, bool)],
+) -> (Vec<CompressedAudioUpdate>, u64) {
+    let mut updates = Vec::new();
+    let mut saved_bytes = 0u64;
+
+    for (note_id, path_str, audio_encrypted) in candidates {
         let path_obj = Path::new(path_str);
         if !path_obj.exists() {
             continue;
@@ -1785,9 +1944,9 @@ pub fn compress_all_retained_audio(snapshot: &mut AppDataSnapshot) -> Result<(us
         let before_len = fs::metadata(path_obj).map(|m| m.len()).unwrap_or(0);
         let temp_dir = app_data_dir().join("temp_recordings");
         let _ = fs::create_dir_all(&temp_dir);
-        let tmp_wav = temp_dir.join(format!("comp_{}.wav", note.id));
+        let tmp_wav = temp_dir.join(format!("comp_{note_id}.wav"));
 
-        let encoded = if note.audio_encrypted {
+        let encoded = if *audio_encrypted {
             match read_retained_audio_bytes(path_str, true) {
                 Ok(raw) => {
                     let reader = hound::WavReader::new(std::io::Cursor::new(raw));
@@ -1806,21 +1965,49 @@ pub fn compress_all_retained_audio(snapshot: &mut AppDataSnapshot) -> Result<(us
         };
 
         if encoded {
-            if let Ok((new_path, new_enc)) = retain_audio_file(&tmp_wav, &note.id, encrypt) {
+            if let Ok((new_path, new_enc)) = retain_audio_file(&tmp_wav, note_id, encrypt) {
                 let _ = fs::remove_file(&tmp_wav);
                 let after_len = fs::metadata(&new_path).map(|m| m.len()).unwrap_or(before_len);
                 if before_len > after_len {
                     saved_bytes += before_len - after_len;
                 }
-                note.audio_path = Some(new_path);
-                note.audio_encrypted = new_enc;
-                compressed_count += 1;
+                updates.push(CompressedAudioUpdate {
+                    note_id: note_id.clone(),
+                    original_path: path_str.clone(),
+                    new_path,
+                    new_encrypted: new_enc,
+                });
             }
         } else {
             let _ = fs::remove_file(&tmp_wav);
         }
     }
-    Ok((compressed_count, saved_bytes))
+    (updates, saved_bytes)
+}
+
+#[allow(dead_code)]
+pub fn compress_all_retained_audio(snapshot: &mut AppDataSnapshot) -> Result<(usize, u64), String> {
+    let encrypt = snapshot.settings.encrypt_retained_audio;
+    let candidates: Vec<(String, String, bool)> = snapshot
+        .notes
+        .iter()
+        .filter_map(|n| {
+            n.audio_path
+                .as_ref()
+                .map(|p| (n.id.clone(), p.clone(), n.audio_encrypted))
+        })
+        .collect();
+    let (updates, saved_bytes) = compress_retained_audio_items(encrypt, &candidates);
+    let count = updates.len();
+    for upd in updates {
+        if let Some(note) = snapshot.notes.iter_mut().find(|n| n.id == upd.note_id) {
+            if note.audio_path.as_deref() == Some(upd.original_path.as_str()) {
+                note.audio_path = Some(upd.new_path);
+                note.audio_encrypted = upd.new_encrypted;
+            }
+        }
+    }
+    Ok((count, saved_bytes))
 }
 
 /// WAV をチャンク単位で 8kHz モノラルに変換する。変換不要なら Ok(false)。
@@ -2802,5 +2989,166 @@ mod migration_tests {
         no_page_id["notion_sync"] = serde_json::json!({ "status": "local" });
         let parsed_none = parse_note_row_json(&no_page_id.to_string()).unwrap();
         assert_eq!(parsed_none.imported_notion_page_id, None);
+    }
+
+    #[test]
+    fn merge_failed_delta_skips_removed_notes_and_keeps_newer_versions() {
+        let mut pending = PendingDelta::default();
+        pending.removed.insert("n-deleted".to_string());
+        pending
+            .versions
+            .insert("n-deleted".to_string(), String::new());
+        let newer_note = sample_note("n-updated", "New", "2026-01-02T00:00:00Z");
+        pending
+            .changed
+            .insert("n-updated".to_string(), newer_note.clone());
+        pending
+            .versions
+            .insert("n-updated".to_string(), "v-new".to_string());
+
+        let mut failed = PendingDelta::default();
+        failed.changed.insert(
+            "n-deleted".to_string(),
+            sample_note("n-deleted", "Old", "2026-01-01T00:00:00Z"),
+        );
+        failed
+            .versions
+            .insert("n-deleted".to_string(), "v-old-del".to_string());
+        failed.changed.insert(
+            "n-updated".to_string(),
+            sample_note("n-updated", "Old", "2026-01-01T00:00:00Z"),
+        );
+        failed
+            .versions
+            .insert("n-updated".to_string(), "v-old".to_string());
+        failed.removed.insert("n-updated".to_string());
+
+        merge_failed_delta(&mut pending, &failed);
+
+        assert!(!pending.changed.contains_key("n-deleted"));
+        assert!(pending.removed.contains("n-deleted"));
+        assert_eq!(pending.versions.get("n-deleted").map(String::as_str), Some(""));
+        assert_eq!(
+            pending.changed.get("n-updated").map(|n| n.title.as_str()),
+            Some("New")
+        );
+        assert!(!pending.removed.contains("n-updated"));
+        assert_eq!(
+            pending.versions.get("n-updated").map(String::as_str),
+            Some("v-new")
+        );
+    }
+
+    #[test]
+    fn note_persistence_version_tracks_all_persisted_fields() {
+        let base = sample_note("n1", "Title", "2026-01-01T00:00:00Z");
+        let base_v = note_persistence_version(&base);
+
+        let mut pinned = base.clone();
+        pinned.pinned = true;
+        assert_ne!(note_persistence_version(&pinned), base_v);
+
+        let mut hist = base.clone();
+        hist.summary_history.push(crate::models::SummaryRevision {
+            id: "r1".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            model_label: "llm".to_string(),
+            summary: "rev".to_string(),
+        });
+        assert_ne!(note_persistence_version(&hist), base_v);
+
+        let mut dur = base.clone();
+        dur.duration_sec = 99;
+        assert_ne!(note_persistence_version(&dur), base_v);
+
+        let mut model = base.clone();
+        model.asr_model_id = "other".to_string();
+        assert_ne!(note_persistence_version(&model), base_v);
+
+        let mut label = base.clone();
+        label.asr_provider_label = "Other".to_string();
+        assert_ne!(note_persistence_version(&label), base_v);
+
+        let mut lang = base.clone();
+        lang.language = "en".to_string();
+        assert_ne!(note_persistence_version(&lang), base_v);
+
+        let mut diar = base.clone();
+        diar.diarization_supported = true;
+        assert_ne!(note_persistence_version(&diar), base_v);
+
+        let mut created = base.clone();
+        created.created_at = "2025-12-31T00:00:00Z".to_string();
+        assert_ne!(note_persistence_version(&created), base_v);
+    }
+
+    #[test]
+    fn get_or_create_audio_key_propagates_errors_and_guards_existing_enc_files() {
+        let dir = std::env::temp_dir().join(format!("notelet-audio-key-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = get_or_create_audio_key_with(
+            &dir,
+            || Err("keychain locked".to_string()),
+            |_| panic!("must not generate new key on transient error"),
+        )
+        .unwrap_err();
+        assert!(err.contains("keychain locked"));
+
+        fs::write(dir.join("note1.wav.enc"), b"encrypted").unwrap();
+        let err_enc = get_or_create_audio_key_with(
+            &dir,
+            || Ok(None),
+            |_| panic!("must not regenerate key when .enc exists"),
+        )
+        .unwrap_err();
+        assert!(err_enc.contains("暗号化音声"));
+
+        let err_len = get_or_create_audio_key_with(
+            &dir,
+            || Ok(Some(B64.encode([1u8; 16]))),
+            |_| panic!("must not overwrite bad-length key"),
+        )
+        .unwrap_err();
+        assert!(err_len.contains("不正"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_connection_is_reused_for_same_path_and_switches_on_path_change() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = std::env::temp_dir().join(format!("notelet-db-reuse-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("notelet-db-reuse-b-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        std::env::set_var("NOTELET_DATA_DIR", &dir_a);
+        kv_set("k", "val_a").unwrap();
+        assert_eq!(kv_get("k").unwrap().as_deref(), Some("val_a"));
+        {
+            let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                guard.as_ref().map(|c| c.path.as_path()),
+                Some(dir_a.join("notelet.db").as_path())
+            );
+        }
+
+        std::env::set_var("NOTELET_DATA_DIR", &dir_b);
+        assert_eq!(kv_get("k").unwrap(), None);
+        kv_set("k", "val_b").unwrap();
+        assert_eq!(kv_get("k").unwrap().as_deref(), Some("val_b"));
+        {
+            let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                guard.as_ref().map(|c| c.path.as_path()),
+                Some(dir_b.join("notelet.db").as_path())
+            );
+        }
+
+        close_cached_db();
+        std::env::remove_var("NOTELET_DATA_DIR");
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

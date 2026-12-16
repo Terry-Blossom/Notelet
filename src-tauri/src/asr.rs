@@ -1187,6 +1187,8 @@ pub async fn install_runtime_binary(
     fs::create_dir_all(&bin_root).map_err(|e| format!("binディレクトリ作成失敗: {e}"))?;
     let client = reqwest::Client::builder()
         .user_agent("Notelet-Desktop/0.1")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTPクライアント初期化失敗: {e}"))?;
 
@@ -4384,8 +4386,10 @@ where
     let mut finished = false;
     let mut recv_err: Option<String> = None;
     let mut stop_requested = false;
+    let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut reconnect_attempts: u32 = 0;
     const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+    const SONIOX_STOP_TIMEOUT_SECS: u64 = 10;
 
     let mut hangover_chunks: u8 = 0;
     let mut last_sent = std::time::Instant::now();
@@ -4444,7 +4448,6 @@ where
                                     {
                                         Ok(()) => {
                                             last_sent = std::time::Instant::now();
-                                            reconnect_attempts = 0;
                                         }
                                         Err((err_msg, transient)) => {
                                             if transient {
@@ -4478,6 +4481,10 @@ where
                         }
                         Some(SonioxStreamMsg::Stop) | None => {
                             stop_requested = true;
+                            stop_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(SONIOX_STOP_TIMEOUT_SECS),
+                            );
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(SONIOX_WS_SEND_TIMEOUT_SECS),
                                 ws_sink.send(Message::Text(String::new())),
@@ -4513,10 +4520,31 @@ where
                         }
                     }
                 }
+                _ = async {
+                    if let Some(deadline) = stop_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if stop_deadline.is_some() => {
+                    flush_current(
+                        &mut has_cur,
+                        &mut cur_speaker,
+                        &mut cur_text,
+                        cur_start_ms,
+                        cur_end_ms,
+                        &mut all_segments,
+                        &mut on_segment,
+                    );
+                    if !all_segments.is_empty() || finished {
+                        finished = true;
+                        recv_err = None;
+                    } else {
+                        recv_err = Some("Soniox WebSocket の終了応答がタイムアウトしました。".to_string());
+                    }
+                    break 'session;
+                }
                 ws_msg = ws_stream.next() => {
                     match ws_msg {
                         Some(Ok(Message::Text(txt))) => {
-                            reconnect_attempts = 0;
                             let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
                                 continue;
                             };
@@ -4529,6 +4557,9 @@ where
                                 break 'session;
                             }
                             if let Some(tokens) = v.get("tokens").and_then(|t| t.as_array()) {
+                                if !tokens.is_empty() {
+                                    reconnect_attempts = 0;
+                                }
                                 let mut saw_final_in_msg = false;
                                 for tok in tokens {
                                     if tok.get("is_final").and_then(|f| f.as_bool()) != Some(true) {
