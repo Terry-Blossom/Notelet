@@ -1,6 +1,5 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { MobileRecordQuickPopover } from '../components/MobileRecordQuickPopover';
-import { getRecordingAsrBlockReason } from '../lib/recordingAsr';
 import {
   ChevronDown,
   Home,
@@ -23,18 +22,11 @@ import {
   AsrModelInfo,
   AudioCaptureCapabilities,
   AudioDeviceInfo,
-  AudioSourceMode,
   ChatAnswer,
   DictionaryEntry,
   IntegrationAdapterInfo,
   Note,
-  PresenceUpdatedEvent,
-  RecordingStatus,
   SecretStatus,
-  SyncConflictRecord,
-  SyncConflictStrategy,
-  SyncSseStatusEvent,
-  SyncStatusEvent,
   TranscriptSegment,
 } from '../types';
 import {
@@ -58,11 +50,7 @@ import {
   apiGetAudioCaptureCapabilities,
   apiListIntegrationAdapters,
   apiListSyncConflicts,
-  apiPauseRecording,
   apiPurgeAllData,
-  apiResolveSyncConflict,
-  apiRestartSyncSse,
-  apiResumeRecording,
   apiRestoreBackupSnapshot,
   apiRunRecipe,
   apiSaveRecipe,
@@ -76,28 +64,14 @@ import {
   apiSendWebhook,
   apiSetSecret,
   apiShareToSlack,
-  apiGetDeviceIdentity,
-  apiStartRecording,
-  apiSwitchRecordingSource,
-  apiStopRecording,
   apiSummarizeNote,
-  apiSyncNow,
-  apiTranscribeRecording,
-  apiTranscribeUploadedAudio,
-  apiTranscribeUploadedUrl,
   apiGetUpcomingCalendarEvents,
   apiSavePopupChatSessions,
   isTauriRuntime,
 } from '../lib/tauri';
-import {
-  createEmptyNote,
-  findNoteSearchMatches,
-  sanitizeUserErrorText,
-} from '../lib/format';
+import { createEmptyNote, sanitizeUserErrorText } from '../lib/format';
 import { isAndroidRuntime, useMobileLayout } from '../lib/platform';
-import { formatSourceFallbackMessage } from '../lib/audioSourceFallback';
 import { setLocale, t } from '../i18n';
-import { useTauriEvent } from '../lib/tauriEvents';
 import { exportNotesAsObsidianZipBytes, mergeNoteletBackupJson } from '../lib/noteExportImport';
 import {
   exportBinaryFile,
@@ -111,11 +85,6 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { SyncBadge } from '../components/SyncBadge';
 import { ConflictResolutionModal } from '../components/ConflictResolutionModal';
 import { mergeSyncedSnapshot } from '../lib/syncMerge';
-
-function isSelfHostedSyncProvider(provider: string | null | undefined): boolean {
-  const norm = (provider ?? '').trim().toLowerCase();
-  return norm === 'tailscale' || norm === 'notelet_server' || norm === 'notelet-server';
-}
 
 const RecordingView = React.lazy(() =>
   import('../components/RecordingView').then((m) => ({ default: m.RecordingView }))
@@ -135,7 +104,13 @@ const SettingsView = React.lazy(() =>
   import('../components/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
 import { useNoteSaveQueue } from '../hooks/useNoteSaveQueue';
+import { useSyncController } from '../hooks/useSyncController';
+import { useRecordingLifecycle } from '../hooks/useRecordingLifecycle';
 import { NoteTitleFlushOptions } from '../components/note-editor/NoteTitleInput';
+import { CommandSearchModal } from './CommandSearchModal';
+import { ShortcutsModal } from './ShortcutsModal';
+import { RecordOptionsPopover } from './RecordOptionsPopover';
+import { MobileMoreSheet } from './MobileMoreSheet';
 import {
   DEFAULT_AUDIO_CAPTURE_CAPABILITIES,
   FALLBACK_SETTINGS,
@@ -151,10 +126,8 @@ export const MainApp: React.FC = () => {
   const [noteDrawerOpen, setNoteDrawerOpen] = useState(false);
   const [chatHistoryDrawerOpen, setChatHistoryDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [recordingStartError, setRecordingStartError] = useState<string | null>(null);
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
-  const deferredCommandQuery = useDeferredValue(commandQuery);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 900 : false
   );
@@ -178,47 +151,7 @@ export const MainApp: React.FC = () => {
     chat_history: [],
   });
 
-  const resumingPendingRef = React.useRef(false);
   const finalizingNoteIdsRef = React.useRef<Set<string>>(new Set());
-  const realtimeWasUsedRef = React.useRef(false);
-  const pendingTranscribeKey = useMemo(
-    () =>
-      snapshot.notes
-        .map((n) => `${n.id}:${n.transcribe_pending ? 1 : 0}:${n.audio_path?.trim() ? 1 : 0}`)
-        .join(','),
-    [snapshot.notes]
-  );
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    const resumePending = async () => {
-      if (resumingPendingRef.current) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      const pending = snapshot.notes.filter(
-        (n) => n.transcribe_pending && Boolean(n.audio_path?.trim())
-      );
-      if (pending.length === 0) return;
-      resumingPendingRef.current = true;
-      try {
-        for (const n of pending) {
-          finalizingNoteIdsRef.current.add(n.id);
-          try {
-            await apiTranscribeRecording('', n.id);
-            await refreshAll();
-          } catch (err) {
-            console.warn('resumePending failed:', n.id, sanitizeUserErrorText(err));
-            // Retry on next online event or app startup
-          } finally {
-            finalizingNoteIdsRef.current.delete(n.id);
-          }
-        }
-      } finally {
-        resumingPendingRef.current = false;
-      }
-    };
-    void resumePending();
-    window.addEventListener('online', resumePending);
-    return () => window.removeEventListener('online', resumePending);
-  }, [pendingTranscribeKey]);
   const [models, setModels] = useState<AsrModelInfo[]>([]);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [audioCaptureCaps, setAudioCaptureCaps] = useState<AudioCaptureCapabilities>(
@@ -227,25 +160,7 @@ export const MainApp: React.FC = () => {
   const [adapters, setAdapters] = useState<IntegrationAdapterInfo[]>([]);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
   const [mcpPreview, setMcpPreview] = useState('');
-  const [sourceMode, setSourceMode] = useState<AudioSourceMode>('mic');
-  const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [recordOptionsOpen, setRecordOptionsOpen] = useState(false);
-
-  const systemAudioDisabled = android && !audioCaptureCaps.supports_system_audio;
-  const effectiveSourceMode: AudioSourceMode = systemAudioDisabled ? 'mic' : sourceMode;
-
-  useEffect(() => {
-    const saved = snapshot.settings.audio_source_mode;
-    if (saved === 'mic' || saved === 'system' || saved === 'both') {
-      setSourceMode(saved);
-    }
-  }, [snapshot.settings.audio_source_mode]);
-
-  useEffect(() => {
-    if (effectiveSourceMode !== 'system') {
-      setSelectedDeviceId(snapshot.settings.preferred_mic_device_id ?? '');
-    }
-  }, [snapshot.settings.preferred_mic_device_id, effectiveSourceMode]);
 
   useEffect(() => {
     if (!recordOptionsOpen) return;
@@ -373,37 +288,16 @@ export const MainApp: React.FC = () => {
     window.addEventListener('keydown', onGlobalKey);
     return () => window.removeEventListener('keydown', onGlobalKey);
   }, []);
-  const [recStatus, setRecStatus] = useState<RecordingStatus>(INITIAL_RECORDING_STATUS);
-  const [liveManualNotes, setLiveManualNotes] = useState('');
-  const [liveSegments, setLiveSegments] = useState<TranscriptSegment[]>([]);
-  const liveSegmentsRef = useRef<TranscriptSegment[]>(liveSegments);
-  liveSegmentsRef.current = liveSegments;
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const activeNoteIdRef = useRef<string | null>(activeNoteId);
   activeNoteIdRef.current = activeNoteId;
   const [openNoteSeq, setOpenNoteSeq] = useState(0);
   const [pendingSearchQuery, setPendingSearchQuery] = useState<string>('');
-  const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
   const recordingNoteIdRef = useRef<string | null>(null);
-  recordingNoteIdRef.current = recordingNoteId;
   const recordingBaseManualNotesRef = useRef<string>('');
-  const liveManualNotesRef = useRef(liveManualNotes);
-  liveManualNotesRef.current = liveManualNotes;
+  const liveManualNotesRef = useRef('');
   const liveManualNotesDirtyRef = useRef(false);
   const liveManualNotesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
-  const voiceTypingRef = useRef(false);
-  const recStateRef = useRef(recStatus.state);
-  recStateRef.current = recStatus.state;
-  const startRecordingRef = useRef<(voiceTyping?: boolean) => Promise<void>>(async () => {});
-  const stopAndFinishRef = useRef<() => Promise<void>>(async () => {});
-  const [transcribing, setTranscribing] = useState(false);
-  const [transcribeProgress, setTranscribeProgress] = useState<{
-    note_id: string;
-    progress: number;
-    label: string;
-  } | null>(null);
-  const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   const [banner, setBanner] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
@@ -418,101 +312,7 @@ export const MainApp: React.FC = () => {
   const summarizingInFlightRef = React.useRef<Set<string>>(new Set());
   const settingsRef = React.useRef(snapshot.settings);
   settingsRef.current = snapshot.settings;
-  const lastFallbackNoticeRef = React.useRef<string | null>(null);
-  const maybeShowFallbackNotice = useCallback(
-    (status: RecordingStatus | null | undefined) => {
-      if (!status?.fallback_reason) return;
-      const key = `${status.fallback_reason}:${status.fallback_detail ?? ''}`;
-      if (lastFallbackNoticeRef.current === key) return;
-      lastFallbackNoticeRef.current = key;
-      const msg = formatSourceFallbackMessage(status.fallback_reason, status.fallback_detail);
-      if (msg) setBannerMessage(msg, 'info');
-    },
-    [setBannerMessage]
-  );
-  const sourceModeRef = useRef<AudioSourceMode>(sourceMode);
-  sourceModeRef.current = sourceMode;
-  const selectedDeviceIdRef = useRef(selectedDeviceId);
-  selectedDeviceIdRef.current = selectedDeviceId;
-  const handleSelectSourceMode = useCallback(
-    async (nextMode: AudioSourceMode) => {
-      if (nextMode !== 'mic' && systemAudioDisabled) return;
-      const prevMode = sourceModeRef.current;
-      const clearMicDevice =
-        prevMode !== nextMode && (prevMode === 'system' || nextMode === 'system');
-      if (
-        isTauriRuntime() &&
-        (recStateRef.current === 'recording' || recStateRef.current === 'paused')
-      ) {
-        const nextDid = clearMicDevice ? null : selectedDeviceIdRef.current || null;
-        lastFallbackNoticeRef.current = null;
-        try {
-          const st = await apiSwitchRecordingSource(nextMode, nextDid);
-          if (!st) return;
-          setRecStatus(st);
-          const appliedMode: AudioSourceMode = st.source_mode;
-          setSourceMode(appliedMode);
-          if (prevMode !== appliedMode && (prevMode === 'system' || appliedMode === 'system')) {
-            setSelectedDeviceId('');
-          }
-          if (st.fallback_reason) {
-            maybeShowFallbackNotice(st);
-          }
-          if (appliedMode === nextMode) {
-            const nextSettings: AppSettings = {
-              ...settingsRef.current,
-              audio_source_mode: appliedMode,
-            };
-            settingsRef.current = nextSettings;
-            setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
-            try {
-              const nextSnap = await apiSaveSettings(nextSettings);
-              if (nextSnap?.settings) {
-                setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
-              }
-            } catch (error) {
-              setBannerMessage(String(error));
-            }
-          }
-        } catch (error) {
-          setBannerMessage(sanitizeUserErrorText(error), 'error');
-        }
-        return;
-      }
-
-      setSourceMode(nextMode);
-      if (clearMicDevice) {
-        setSelectedDeviceId('');
-      }
-      const nextSettings: AppSettings = {
-        ...settingsRef.current,
-        audio_source_mode: nextMode,
-      };
-      settingsRef.current = nextSettings;
-      setSnapshot((prev) => ({ ...prev, settings: nextSettings }));
-      if (isTauriRuntime()) {
-        try {
-          const nextSnap = await apiSaveSettings(nextSettings);
-          if (nextSnap?.settings) {
-            setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
-          }
-        } catch (error) {
-          setBannerMessage(String(error));
-        }
-      }
-    },
-    [maybeShowFallbackNotice, setBannerMessage, systemAudioDisabled]
-  );
   const [globalDragOver, setGlobalDragOver] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
-  const [sseStatus, setSseStatus] = useState<SyncSseStatusEvent | null>(null);
-  const [conflicts, setConflicts] = useState<SyncConflictRecord[]>([]);
-  const conflictsRef = useRef<SyncConflictRecord[]>(conflicts);
-  conflictsRef.current = conflicts;
-  const [conflictsLoading, setConflictsLoading] = useState(false);
-  const [conflictsError, setConflictsError] = useState<string | null>(null);
-  const [conflictModalOpen, setConflictModalOpen] = useState(false);
-  const [syncingNow, setSyncingNow] = useState(false);
   const popupSaveSeqRef = React.useRef(0);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
@@ -631,6 +431,30 @@ export const MainApp: React.FC = () => {
     [getOtherBusyIds]
   );
 
+  const flushLiveManualNotes = useCallback(() => {
+    if (liveManualNotesTimerRef.current) {
+      clearTimeout(liveManualNotesTimerRef.current);
+      liveManualNotesTimerRef.current = null;
+    }
+    if (!liveManualNotesDirtyRef.current) return;
+    liveManualNotesDirtyRef.current = false;
+    const targetId = recordingNoteIdRef.current;
+    if (!targetId) return;
+    const target = snapshotRef.current.notes.find((n) => n.id === targetId);
+    if (!target) return;
+    const nextManual = [recordingBaseManualNotesRef.current, liveManualNotesRef.current]
+      .filter(Boolean)
+      .join('\n');
+    if (nextManual === target.manual_notes) return;
+    patchNote(targetId, {
+      manual_notes: nextManual,
+      updated_at: new Date().toISOString(),
+    });
+    void flushPendingNote(targetId);
+  }, [flushPendingNote, patchNote]);
+  const flushLiveManualNotesRef = useRef(flushLiveManualNotes);
+  flushLiveManualNotesRef.current = flushLiveManualNotes;
+
   const flushBeforeSync = useCallback(
     async (options?: { skipIfFocused?: boolean }) => {
       await flushPendingTitles(undefined, {
@@ -643,100 +467,34 @@ export const MainApp: React.FC = () => {
     [flushPendingNote, flushPendingTitles]
   );
 
-  const triggerSyncNow = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    setSyncingNow(true);
-    try {
-      await flushBeforeSync();
-      const snap = await apiSyncNow();
-      if (snap) {
-        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
-      }
-    } catch (err) {
-      setBannerMessage(sanitizeUserErrorText(err), 'error');
-    } finally {
-      setSyncingNow(false);
-    }
-  }, [flushBeforeSync, getProtectedBusyIds, setBannerMessage]);
-
-  const realtimeSyncInFlightRef = useRef(false);
-  const runRealtimeSync = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    if (realtimeSyncInFlightRef.current) return;
-    realtimeSyncInFlightRef.current = true;
-    try {
-      const hasDirtyTitle = titleDirtyNoteIdsRef.current.size > 0;
-      const hasLiveManual = liveManualNotesDirtyRef.current;
-      if (hasDirtyTitle || hasLiveManual || hasPendingNoteWork()) {
-        await flushBeforeSync({ skipIfFocused: true });
-      }
-      const snap = await apiSyncNow();
-      if (snap) {
-        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
-      }
-    } catch {
-      // ignore transient realtime sync errors
-    } finally {
-      realtimeSyncInFlightRef.current = false;
-    }
-  }, [flushBeforeSync, getProtectedBusyIds, hasPendingNoteWork]);
-
-  const refreshConflicts = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      const list = await apiListSyncConflicts();
-      setConflicts(list);
-      setConflictsError(null);
-    } catch {
-      // ignore background conflict refresh errors
-    }
-  }, []);
-
-  const openConflictModal = useCallback(async () => {
-    setConflictModalOpen(true);
-    if (!isTauriRuntime()) return;
-    setConflictsLoading(true);
-    setConflictsError(null);
-    try {
-      const list = await apiListSyncConflicts();
-      setConflicts(list);
-    } catch (err) {
-      setConflictsError(sanitizeUserErrorText(err));
-    } finally {
-      setConflictsLoading(false);
-    }
-  }, []);
-
-  const handleResolveConflict = useCallback(
-    async (conflictId: string, strategy: SyncConflictStrategy) => {
-      const snap = await apiResolveSyncConflict(conflictId, strategy);
-      if (snap) {
-        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
-      } else {
-        const refreshed = await apiGetSnapshot();
-        if (refreshed) {
-          setSnapshot((prev) => mergeSyncedSnapshot(prev, refreshed, getProtectedBusyIds()));
-        }
-      }
-      await refreshConflicts();
-      setBannerMessage(t('競合を解決しました'), 'info');
-    },
-    [getProtectedBusyIds, refreshConflicts, setBannerMessage]
-  );
-
-  const syncProvider = snapshot.settings.sync_provider;
-  const effectiveSseState = isSelfHostedSyncProvider(syncProvider)
-    ? (sseStatus?.state ?? null)
-    : null;
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    if (!syncProvider || syncProvider === 'none') return;
-    if (effectiveSseState === 'connected') return;
-    const timer = window.setInterval(() => void runRealtimeSync(), 15000);
-    return () => window.clearInterval(timer);
-  }, [effectiveSseState, runRealtimeSync, syncProvider]);
+  const {
+    syncStatus,
+    sseStatus,
+    conflicts,
+    setConflicts,
+    conflictsLoading,
+    conflictsError,
+    conflictModalOpen,
+    setConflictModalOpen,
+    syncingNow,
+    triggerSyncNow,
+    refreshConflicts,
+    openConflictModal,
+    handleResolveConflict,
+    resumeSync,
+  } = useSyncController({
+    snapshotRef,
+    setSnapshot,
+    settingsRef,
+    syncProvider: snapshot.settings.sync_provider,
+    flushBeforeSync,
+    getProtectedBusyIds,
+    getProtectedBusyIdsRef,
+    titleDirtyNoteIdsRef,
+    liveManualNotesDirtyRef,
+    hasPendingNoteWork,
+    setBannerMessage,
+  });
 
   const runAutoSummarize = useCallback(
     async (note: Note, settingsOverride?: AppSettings) => {
@@ -810,72 +568,6 @@ export const MainApp: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [snapshot.settings.calendar_reminder_enabled]);
 
-  useTauriEvent<SyncStatusEvent>('sync-status', (payload) => {
-    if (payload && typeof payload === 'object') {
-      setSyncStatus({
-        last_sync_at: payload.last_sync_at ?? null,
-        last_error: payload.last_error ?? null,
-      });
-      void refreshConflicts();
-    }
-  }, [refreshConflicts]);
-
-  useTauriEvent<SyncSseStatusEvent>('sync-sse-status', (payload) => {
-    if (payload && typeof payload === 'object' && typeof payload.state === 'string') {
-      setSseStatus(payload);
-    }
-  }, []);
-
-  useTauriEvent<PresenceUpdatedEvent>('presence-updated', (payload) => {
-    if (!payload || typeof payload !== 'object') return;
-    if (typeof payload.note_id !== 'string' || typeof payload.device_id !== 'string') return;
-    const existsLocally = snapshotRef.current.notes.some((n) => n.id === payload.note_id);
-    if (!existsLocally) {
-      void runRealtimeSync();
-      return;
-    }
-    setSnapshot((prev) => {
-      const idx = prev.notes.findIndex((n) => n.id === payload.note_id);
-      if (idx === -1) return prev;
-      const note = prev.notes[idx];
-      const nextRemote =
-        payload.action === 'delete'
-          ? note.remote_recording?.device_id === payload.device_id
-            ? null
-            : (note.remote_recording ?? null)
-          : {
-              device_id: payload.device_id,
-              device_name: payload.device_name || payload.device_id,
-              note_id: payload.note_id,
-              heartbeat_at: payload.heartbeat_at || new Date().toISOString(),
-            };
-      if (
-        (note.remote_recording ?? null)?.device_id === nextRemote?.device_id &&
-        (note.remote_recording ?? null)?.heartbeat_at === nextRemote?.heartbeat_at &&
-        (note.remote_recording ?? null)?.device_name === nextRemote?.device_name
-      ) {
-        return prev;
-      }
-      const nextNotes = prev.notes.slice();
-      nextNotes[idx] = { ...note, remote_recording: nextRemote };
-      return { ...prev, notes: nextNotes };
-    });
-  }, [runRealtimeSync]);
-
-  useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
-    if (payload && Array.isArray(payload.notes)) {
-      setSnapshot((prev) =>
-        mergeSyncedSnapshot(prev, payload, getProtectedBusyIdsRef.current())
-      );
-      if (
-        payload.notes.some((n) => n.sync?.status === 'conflict') ||
-        conflictsRef.current.length > 0
-      ) {
-        void refreshConflicts();
-      }
-    }
-  }, [refreshConflicts]);
-
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
       setInitialLoaded(true);
@@ -924,7 +616,68 @@ export const MainApp: React.FC = () => {
     } finally {
       setInitialLoaded(true);
     }
-  }, []);
+  }, [setConflicts]);
+
+  const activeNote =
+    snapshot.notes.find((n) => n.id === activeNoteId) || snapshot.notes[0] || null;
+
+  const {
+    recStatus,
+    liveManualNotes,
+    liveSegments,
+    recordingNoteId,
+    selectedDeviceId,
+    setSelectedDeviceId,
+    systemAudioDisabled,
+    effectiveSourceMode,
+    localDeviceId,
+    transcribing,
+    transcribeProgress,
+    transcribeError,
+    recordingStartError,
+    recordingAsrBlockReason,
+    canStartRecording,
+    handleSelectSourceMode,
+    handleSelectMicDevice,
+    handleStartRecording,
+    handleStartRecordingInNote,
+    handleStartRecordingWithTitle,
+    handleStopAndFinish,
+    handleRetranscribeNote,
+    handleUploadAndTranscribe,
+    handleUploadUrlAndTranscribe,
+    handleChangeLiveManualNotes,
+    pauseRecording,
+    resumeRecording,
+  } = useRecordingLifecycle({
+    snapshot,
+    snapshotRef,
+    settingsRef,
+    setSnapshot,
+    models,
+    activeNote,
+    activeNoteId,
+    activeNoteIdRef,
+    setActiveNoteId,
+    recordingSpaceId,
+    audioCaptureCaps,
+    android,
+    setView,
+    setSettingsOpen,
+    setBannerMessage,
+    mergePreservingBusyNotes,
+    flushPendingTitles,
+    flushPendingNote,
+    flushLiveManualNotes,
+    liveManualNotesRef,
+    liveManualNotesDirtyRef,
+    liveManualNotesTimerRef,
+    recordingBaseManualNotesRef,
+    recordingNoteIdRef,
+    finalizingNoteIdsRef,
+    runAutoSummarize,
+    refreshAll,
+  });
 
   const liveChatContextRef = useRef({
     active: false,
@@ -1011,9 +764,6 @@ export const MainApp: React.FC = () => {
     let cancelled = false;
     let unlistenDl: (() => void) | undefined;
     let unlistenUpd: (() => void) | undefined;
-    let unlistenLiveSeg: (() => void) | undefined;
-    let unlistenLiveErr: (() => void) | undefined;
-    let unlistenTranscribeProg: (() => void) | undefined;
 
     void import('@tauri-apps/api/event').then(async ({ listen }) => {
       const f1 = await listen<{ model_id: string; progress: number }>('asr-download-progress', (ev) => {
@@ -1025,139 +775,28 @@ export const MainApp: React.FC = () => {
       const f2 = await listen<{ progress: number }>('app-update-progress', (ev) => {
         setUpdateProgress(ev.payload.progress);
       });
-      const f3 = await listen<TranscriptSegment>('live-transcript-segment', (ev) => {
-        if (ev.payload && ev.payload.text) {
-          realtimeWasUsedRef.current = true;
-          setLiveSegments((prev) =>
-            prev.some((s) => s.id === ev.payload.id) ? prev : [...prev, ev.payload]
-          );
-          const targetId = recordingNoteIdRef.current;
-          if (targetId) {
-            setSnapshot((prev) => ({
-              ...prev,
-              notes: prev.notes.map((n) =>
-                n.id === targetId && !n.segments.some((s) => s.id === ev.payload.id)
-                  ? { ...n, segments: [...n.segments, ev.payload] }
-                  : n
-              ),
-            }));
-          }
-        }
-      });
-      const f4 = await listen<string>('live-transcript-error', (ev) => {
-        if (typeof ev.payload === 'string' && ev.payload.trim()) {
-          setTranscribeError(ev.payload);
-        }
-      });
-      const f5 = await listen<{ note_id: string; progress: number; label: string }>(
-        'asr-transcribe-progress',
-        (ev) => {
-          if (ev.payload) {
-            setTranscribeProgress(ev.payload.progress >= 100 ? null : ev.payload);
-          }
-        }
-      );
       if (cancelled) {
         f1();
         f2();
-        f3();
-        f4();
-        f5();
       } else {
         unlistenDl = f1;
         unlistenUpd = f2;
-        unlistenLiveSeg = f3;
-        unlistenLiveErr = f4;
-        unlistenTranscribeProg = f5;
       }
     });
     return () => {
       cancelled = true;
       unlistenDl?.();
       unlistenUpd?.();
-      unlistenLiveSeg?.();
-      unlistenLiveErr?.();
-      unlistenTranscribeProg?.();
     };
   }, [refreshAll]);
 
-  useTauriEvent<{ role?: string }>('global-shortcut-triggered', (payload) => {
-    const role = payload?.role === 'voice_typing' ? 'voice_typing' : 'record';
-    if (recStateRef.current === 'recording' || recStateRef.current === 'paused') {
-      if (role === 'voice_typing' && !voiceTypingRef.current) return;
-      void stopAndFinishRef.current();
-    } else {
-      void startRecordingRef.current(role === 'voice_typing');
-    }
-  }, []);
-
-  useTauriEvent('overlay-stop-recording', () => {
-    void stopAndFinishRef.current();
-  }, []);
-
-  useTauriEvent('overlay-start-recording', () => {
-    void startRecordingRef.current();
-  }, []);
-
-  useTauriEvent<RecordingStatus>('recording-status', (status) => {
-    if (status && status.state) {
-      if (typeof document !== 'undefined' && document.hidden && status.state === 'recording') {
-        return;
-      }
-      setRecStatus(status);
-      if (status.state === 'idle' || status.state === 'error') {
-        recordingNoteIdRef.current = null;
-        setRecordingNoteId(null);
-      }
-      maybeShowFallbackNotice(status);
-    }
-  }, [maybeShowFallbackNotice]);
-
   const uiLanguage = snapshot.settings.ui_language === 'en' ? 'en' : 'ja';
   setLocale(uiLanguage);
-  const folderNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const f of snapshot.folders) map.set(f.id, f.name);
-    return map;
-  }, [snapshot.folders]);
-  const personalSpaceLabel = t('個人');
-  const commandSearchResults = useMemo(() => {
-    if (!commandSearchOpen) return [];
-    const trimmed = deferredCommandQuery.trim();
-    const q = trimmed.toLowerCase();
-    return snapshot.notes
-      .filter((n) => {
-        if (!q) return true;
-        return [n.title, n.summary, n.manual_notes, ...n.segments.map((s) => s.text)]
-          .join(' ')
-          .toLowerCase()
-          .includes(q);
-      })
-      .slice(0, 12)
-      .map((n) => ({
-        note: n,
-        spaceName: folderNameById.get(n.folder_id) ?? personalSpaceLabel,
-        matches: trimmed ? findNoteSearchMatches(n, deferredCommandQuery) : [],
-      }));
-  }, [commandSearchOpen, deferredCommandQuery, snapshot.notes, folderNameById, personalSpaceLabel]);
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.lang = uiLanguage;
     }
   }, [uiLanguage]);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    void apiGetDeviceIdentity()
-      .then((identity) => setLocalDeviceId(identity.device_id))
-      .catch(() => {});
-  }, []);
-
-  const recordingAsrBlockReason = useMemo(
-    () => getRecordingAsrBlockReason(snapshot.settings, models),
-    [snapshot.settings, models],
-  );
-  const canStartRecording = !recordingAsrBlockReason;
 
   const clearRecordLongPress = () => {
     if (recordLongPressTimerRef.current) {
@@ -1166,319 +805,7 @@ export const MainApp: React.FC = () => {
     }
   };
 
-  const ensureRecordingAsrReady = () => {
-    if (!isTauriRuntime()) return true;
-    const error = getRecordingAsrBlockReason(snapshot.settings, models);
-    setRecordingStartError(error);
-    if (error) setSettingsOpen(true);
-    return !error;
-  };
-
-  const startRecordingInFlightRef = useRef(false);
-  const startRecordingInNoteInFlightRef = useRef(false);
   const createManualNoteInFlightRef = useRef(false);
-
-  const handleStartRecording = async (voiceTyping = false) => {
-    if (startRecordingInFlightRef.current || startRecordingInNoteInFlightRef.current) return;
-    if (!ensureRecordingAsrReady()) return;
-    startRecordingInFlightRef.current = true;
-    try {
-      voiceTypingRef.current = voiceTyping;
-      setTranscribeError(null);
-      setLiveManualNotes('');
-      setLiveSegments([]);
-      recordingBaseManualNotesRef.current = '';
-      if (!isTauriRuntime()) {
-        const note = createEmptyNote(recordingSpaceId);
-        note.title = '';
-        setSnapshot((prev) => ({ ...prev, notes: [note, ...prev.notes] }));
-        setRecordingNoteId(note.id);
-        setActiveNoteId(note.id);
-        if (!voiceTyping) setView('editor');
-        return;
-      }
-      const note = createEmptyNote(recordingSpaceId);
-      note.title = '';
-      const nextSnap = await apiSaveNote(note);
-      setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
-      setRecordingNoteId(note.id);
-      if (!voiceTyping) {
-        setActiveNoteId(note.id);
-        setView('editor');
-      }
-      lastFallbackNoticeRef.current = null;
-      const st = await apiStartRecording(effectiveSourceMode, selectedDeviceId || null, note.id);
-      setRecStatus(st);
-      maybeShowFallbackNotice(st);
-    } catch (e) {
-      voiceTypingRef.current = false;
-      if (recStateRef.current !== 'recording' && recStateRef.current !== 'paused') {
-        recordingNoteIdRef.current = null;
-        setRecordingNoteId(null);
-      }
-      setBannerMessage(String(e));
-    } finally {
-      startRecordingInFlightRef.current = false;
-    }
-  };
-
-  const handleStartRecordingInNote = async (targetNote?: Note) => {
-    if (startRecordingInNoteInFlightRef.current || startRecordingInFlightRef.current) return;
-    if (!ensureRecordingAsrReady()) return;
-    startRecordingInNoteInFlightRef.current = true;
-    try {
-      voiceTypingRef.current = false;
-      realtimeWasUsedRef.current = false;
-      setTranscribeError(null);
-      setLiveSegments([]);
-      const resolvedNote = targetNote ?? activeNote;
-      const resolvedNoteId = resolvedNote?.id || activeNoteId;
-      recordingBaseManualNotesRef.current = resolvedNote?.manual_notes ?? '';
-      setRecordingNoteId(resolvedNoteId);
-      if (!isTauriRuntime()) return;
-      lastFallbackNoticeRef.current = null;
-      const st = await apiStartRecording(
-        effectiveSourceMode,
-        selectedDeviceId || null,
-        resolvedNoteId
-      );
-      setRecStatus(st);
-      maybeShowFallbackNotice(st);
-    } catch (e) {
-      if (recStateRef.current !== 'recording' && recStateRef.current !== 'paused') {
-        recordingNoteIdRef.current = null;
-        setRecordingNoteId(null);
-      }
-      setBannerMessage(sanitizeUserErrorText(e), 'error');
-    } finally {
-      startRecordingInNoteInFlightRef.current = false;
-    }
-  };
-
-  const flushLiveManualNotes = useCallback(() => {
-    if (liveManualNotesTimerRef.current) {
-      clearTimeout(liveManualNotesTimerRef.current);
-      liveManualNotesTimerRef.current = null;
-    }
-    if (!liveManualNotesDirtyRef.current) return;
-    liveManualNotesDirtyRef.current = false;
-    const targetId = recordingNoteIdRef.current;
-    if (!targetId) return;
-    const target = snapshotRef.current.notes.find((n) => n.id === targetId);
-    if (!target) return;
-    const nextManual = [recordingBaseManualNotesRef.current, liveManualNotesRef.current]
-      .filter(Boolean)
-      .join('\n');
-    if (nextManual === target.manual_notes) return;
-    patchNote(targetId, {
-      manual_notes: nextManual,
-      updated_at: new Date().toISOString(),
-    });
-    void flushPendingNote(targetId);
-  }, [flushPendingNote, patchNote]);
-  const flushLiveManualNotesRef = useRef(flushLiveManualNotes);
-  flushLiveManualNotesRef.current = flushLiveManualNotes;
-
-  const handleStopAndFinish = async () => {
-    flushPendingTitles();
-    flushLiveManualNotes();
-    const preStopRecordingNoteId = recordingNoteIdRef.current;
-    await flushPendingNote();
-    lastFallbackNoticeRef.current = null;
-    const isVoiceTyping = voiceTypingRef.current;
-    let finalStatus: RecordingStatus;
-    try {
-      finalStatus = isTauriRuntime() ? await apiStopRecording() : recStatus;
-    } catch (err) {
-      voiceTypingRef.current = false;
-      setBannerMessage(sanitizeUserErrorText(err), 'error');
-      return;
-    }
-    setRecStatus(INITIAL_RECORDING_STATUS);
-    const latestSnap = snapshotRef.current;
-    const latestRecNoteId = preStopRecordingNoteId || recordingNoteIdRef.current;
-    const latestActiveNoteId = activeNoteIdRef.current;
-    const targetId = latestRecNoteId || latestActiveNoteId || activeNote?.id || null;
-    recordingNoteIdRef.current = null;
-    setRecordingNoteId(null);
-    const existing = targetId ? latestSnap.notes.find((n) => n.id === targetId) : undefined;
-    const nowStr = new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
-    const capturedLiveSegments = [...liveSegmentsRef.current];
-    const realtimeUsed = realtimeWasUsedRef.current || capturedLiveSegments.length > 0;
-    const hasTempWav = Boolean(finalStatus.temp_wav_path);
-    const latestLiveManual = liveManualNotesRef.current;
-    const mergedSegments = existing
-      ? (() => {
-          if (capturedLiveSegments.length === 0) return existing.segments;
-          const existingIds = new Set(existing.segments.map((s) => s.id));
-          const additions = capturedLiveSegments.filter((s) => !existingIds.has(s.id));
-          return additions.length > 0 ? [...existing.segments, ...additions] : existing.segments;
-        })()
-      : capturedLiveSegments;
-    const mergedManualNotes = existing
-      ? latestLiveManual
-        ? [recordingBaseManualNotesRef.current, latestLiveManual].filter(Boolean).join('\n')
-        : existing.manual_notes
-      : latestLiveManual;
-    const targetNote: Note = existing
-      ? {
-          ...existing,
-          title: existing.title.trim() ? existing.title : t('録音ノート {0}', [nowStr]),
-          duration_sec: existing.duration_sec + Math.round(finalStatus.elapsed_ms / 1000),
-          manual_notes: mergedManualNotes,
-          segments: mergedSegments,
-          // Keep temp_wav_path untouched until apiTranscribeRecording completes & retains it
-          audio_path: hasTempWav ? existing.audio_path || null : existing.audio_path || null,
-          updated_at: new Date().toISOString(),
-        }
-      : {
-          ...createEmptyNote(recordingSpaceId),
-          duration_sec: Math.round(finalStatus.elapsed_ms / 1000),
-          manual_notes: latestLiveManual,
-          segments: capturedLiveSegments,
-          audio_path: null,
-          language: latestSnap.settings.language,
-        };
-
-    if (isTauriRuntime()) {
-      finalizingNoteIdsRef.current.add(targetNote.id);
-      let nextSnap: AppDataSnapshot;
-      try {
-        nextSnap = await apiSaveNote(targetNote);
-        setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap, targetNote.id));
-        if (!isVoiceTyping) {
-          setActiveNoteId(targetNote.id);
-          setView('editor');
-        }
-      } catch (err) {
-        finalizingNoteIdsRef.current.delete(targetNote.id);
-        voiceTypingRef.current = false;
-        setBannerMessage(sanitizeUserErrorText(err), 'error');
-        return;
-      }
-
-      if (finalStatus.temp_wav_path) {
-        setTranscribing(true);
-        setTranscribeError(null);
-        let noteForAutoSummary: Note | null = null;
-        let settingsForAutoSummary: AppSettings | undefined;
-        try {
-          const updatedNote = await apiTranscribeRecording(
-            finalStatus.temp_wav_path,
-            targetNote.id,
-            Boolean(existing),
-            capturedLiveSegments,
-            realtimeUsed
-          );
-          const baseSegments = existing?.segments ?? [];
-          const nextSegs =
-            updatedNote.segments.length > 0
-              ? updatedNote.segments
-              : capturedLiveSegments.length > 0
-                ? [...baseSegments, ...capturedLiveSegments]
-                : baseSegments;
-          const finalNote =
-            updatedNote.segments.length > 0 ? updatedNote : { ...updatedNote, segments: nextSegs };
-          const savedSnap = await apiSaveNote(finalNote);
-          setSnapshot((prev) => mergePreservingBusyNotes(prev, savedSnap, targetNote.id));
-          setLiveSegments([]);
-          realtimeWasUsedRef.current = false;
-          if (isVoiceTyping) {
-            const text = finalNote.segments
-              .map((seg) => seg.text.trim())
-              .filter(Boolean)
-              .join('\n');
-            if (text) {
-              const hint = await apiCopyAndPreparePaste(text);
-              setBannerMessage(hint);
-            } else {
-              setBannerMessage(t('発話が検出されませんでした。'));
-            }
-            voiceTypingRef.current = false;
-          } else {
-            noteForAutoSummary = finalNote;
-            settingsForAutoSummary = savedSnap.settings;
-          }
-        } catch (err) {
-          voiceTypingRef.current = false;
-          setTranscribeError(sanitizeUserErrorText(err));
-          // Keep captured live segments visible; do not wipe them on error.
-          setSnapshot((prev) => ({
-            ...prev,
-            notes: prev.notes.map((n) =>
-              n.id === targetNote.id
-                ? {
-                    ...n,
-                    segments:
-                      n.segments.length > 0
-                        ? n.segments
-                        : capturedLiveSegments.length > 0
-                          ? [...(existing?.segments ?? []), ...capturedLiveSegments]
-                          : n.segments,
-                    transcribe_pending: true,
-                  }
-                : n
-            ),
-          }));
-        } finally {
-          finalizingNoteIdsRef.current.delete(targetNote.id);
-          setTranscribing(false);
-        }
-        if (noteForAutoSummary) {
-          await runAutoSummarize(noteForAutoSummary, settingsForAutoSummary);
-        }
-      } else {
-        finalizingNoteIdsRef.current.delete(targetNote.id);
-        setLiveSegments([]);
-        realtimeWasUsedRef.current = false;
-        voiceTypingRef.current = false;
-        if (!isVoiceTyping) {
-          await runAutoSummarize(targetNote, nextSnap.settings);
-        }
-      }
-    } else {
-      setSnapshot((prev) => ({
-        ...prev,
-        notes: existing
-          ? prev.notes.map((n) => (n.id === targetNote.id ? targetNote : n))
-          : [targetNote, ...prev.notes],
-      }));
-      if (!isVoiceTyping) {
-        setActiveNoteId(targetNote.id);
-        setView('editor');
-      }
-      setLiveSegments([]);
-      realtimeWasUsedRef.current = false;
-      voiceTypingRef.current = false;
-    }
-  };
-
-  startRecordingRef.current = handleStartRecording;
-  stopAndFinishRef.current = handleStopAndFinish;
-
-  const handleRetranscribeNote = async (noteId: string) => {
-    if (!isTauriRuntime()) return;
-    setTranscribing(true);
-    setTranscribeError(null);
-    finalizingNoteIdsRef.current.add(noteId);
-    let completedNote: Note | null = null;
-    try {
-      const updatedNote = await apiTranscribeRecording('', noteId);
-      setSnapshot((prev) => ({
-        ...prev,
-        notes: prev.notes.map((n) => (n.id === updatedNote.id ? updatedNote : n)),
-      }));
-      completedNote = updatedNote;
-    } catch (err) {
-      setTranscribeError(String(err));
-    } finally {
-      finalizingNoteIdsRef.current.delete(noteId);
-      setTranscribing(false);
-    }
-    if (completedNote) {
-      await runAutoSummarize(completedNote);
-    }
-  };
 
   const handleImportNotes = async (notesToImport: Note[]) => {
     if (notesToImport.length === 0) return;
@@ -1496,80 +823,6 @@ export const MainApp: React.FC = () => {
     }
   };
 
-  const handleUploadAndTranscribe = async (file: File) => {
-    const newNote = createEmptyNote();
-    newNote.title = file.name.replace(/\.[^/.]+$/, '') || t('アップロード録音');
-    newNote.language = snapshot.settings.language;
-    setTranscribeError(null);
-
-    if (!isTauriRuntime()) {
-      setSnapshot((prev) => ({ ...prev, notes: [newNote, ...prev.notes] }));
-      setActiveNoteId(newNote.id);
-      setView('editor');
-      return;
-    }
-
-    const nextSnap = await apiSaveNote(newNote);
-    setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
-    setActiveNoteId(newNote.id);
-    setTranscribing(true);
-    let completedNote: Note | null = null;
-    try {
-      const buffer = await file.arrayBuffer();
-      const bytes = Array.from(new Uint8Array(buffer));
-      const updated = await apiTranscribeUploadedAudio(file.name, bytes, newNote.id);
-      setSnapshot((prev) => ({
-        ...prev,
-        notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
-      }));
-      setView('editor');
-      completedNote = updated;
-    } catch (err) {
-      setTranscribeError(String(err));
-    } finally {
-      setTranscribing(false);
-    }
-    if (completedNote) {
-      await runAutoSummarize(completedNote, nextSnap.settings);
-    }
-  };
-
-  const handleUploadUrlAndTranscribe = async (url: string) => {
-    const newNote = createEmptyNote(recordingSpaceId);
-    newNote.title = url.split('/').pop()?.split('?')[0] || t('動画リンク録音');
-    newNote.language = snapshot.settings.language;
-    setTranscribeError(null);
-
-    if (!isTauriRuntime()) {
-      setSnapshot((prev) => ({ ...prev, notes: [newNote, ...prev.notes] }));
-      setActiveNoteId(newNote.id);
-      setView('editor');
-      return;
-    }
-
-    const nextSnap = await apiSaveNote(newNote);
-    setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
-    setActiveNoteId(newNote.id);
-    setTranscribing(true);
-    let completedNote: Note | null = null;
-    try {
-      const updated = await apiTranscribeUploadedUrl(url, newNote.id);
-      setSnapshot((prev) => ({
-        ...prev,
-        notes: prev.notes.map((n) => (n.id === updated.id ? updated : n)),
-      }));
-      setView('editor');
-      completedNote = updated;
-    } catch (err) {
-      setTranscribeError(String(err));
-    } finally {
-      setTranscribing(false);
-    }
-    if (completedNote) {
-      await runAutoSummarize(completedNote, nextSnap.settings);
-    }
-  };
-
   useEffect(() => {
     const flush = () => {
       flushPendingTitles();
@@ -1582,15 +835,6 @@ export const MainApp: React.FC = () => {
       }
     };
     syncVisibilityClass();
-    const resumeSync = () => {
-      if (!isTauriRuntime()) return;
-      const provider = settingsRef.current.sync_provider;
-      if (!provider || provider === 'none') return;
-      if (isSelfHostedSyncProvider(provider)) {
-        void apiRestartSyncSse().catch(() => {});
-      }
-      void runRealtimeSync();
-    };
     const onVisibility = () => {
       syncVisibilityClass();
       if (document.visibilityState === 'hidden') {
@@ -1615,7 +859,7 @@ export const MainApp: React.FC = () => {
       }
       flush();
     };
-  }, [flushLiveManualNotes, flushPendingNote, flushPendingTitles, runRealtimeSync]);
+  }, [flushLiveManualNotes, flushPendingNote, flushPendingTitles, resumeSync]);
 
   const handleCreateManualNote = async (folderId?: string) => {
     if (createManualNoteInFlightRef.current) return;
@@ -1638,8 +882,6 @@ export const MainApp: React.FC = () => {
     }
   };
 
-  const activeNote =
-    snapshot.notes.find((n) => n.id === activeNoteId) || snapshot.notes[0] || null;
   const isRecordingActive = recStatus.state === 'recording' || recStatus.state === 'paused';
 
   // ノートを切り替えたり画面を離れたら、縦画面のノート一覧ドロワーは閉じる。
@@ -1931,126 +1173,18 @@ export const MainApp: React.FC = () => {
 
         <div className="sidebar-footer">
           {recordOptionsOpen && !sidebarCollapsed && (
-            <div
-              className="record-options-popover"
-              role="dialog"
-              aria-label={t('録音設定')}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <span className="popover-field-label">
-                  {t('録音ソース')}
-                </span>
-                <div style={{ display: 'flex', gap: '4px' }}>
-                  {(
-                    [
-                      { id: 'mic', label: t('マイク') },
-                      { id: 'system', label: t('本体音声') },
-                      { id: 'both', label: t('両方') },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`tab-btn ${effectiveSourceMode === opt.id ? 'active' : ''}`}
-                      style={{ flex: 1, height: '28px', padding: '0 8px', fontSize: '12px' }}
-                      disabled={opt.id !== 'mic' && systemAudioDisabled}
-                      onClick={() => handleSelectSourceMode(opt.id)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                {systemAudioDisabled && (
-                  <p className="text-muted" style={{ margin: '2px 0 0', fontSize: '11px', lineHeight: 1.4 }}>
-                    {t('本体の音・両方の録音は Android 10（API 29）以上で利用できます。現在はマイク録音のみ使用できます。')}
-                  </p>
-                )}
-              </div>
-
-              {effectiveSourceMode !== 'system' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span className="popover-field-label">
-                    {t('マイク')}
-                  </span>
-                  <select
-                    aria-label={t('使用するマイク')}
-                    className="input"
-                    style={{ minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
-                    value={selectedDeviceId}
-                    onChange={(e) => {
-                      const deviceId = e.target.value;
-                      setSelectedDeviceId(deviceId);
-                      const settings = {
-                        ...snapshot.settings,
-                        preferred_mic_device_id: deviceId || null,
-                      };
-                      if (isTauriRuntime()) {
-                        void apiSaveSettings(settings)
-                          .then((nextSnap) =>
-                            setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap))
-                          )
-                          .catch((error) => setBannerMessage(String(error)));
-                      } else {
-                        setSnapshot((prev) => ({ ...prev, settings }));
-                      }
-                    }}
-                  >
-                    <option value="">{t('既定のマイク (自動)')}</option>
-                    {devices
-                      .filter((d) => d.kind === 'input')
-                      .map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.name}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              )}
-
-              {effectiveSourceMode === 'system' && devices.some((d) => d.kind === 'loopback') && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span className="popover-field-label">
-                    {t('システム音声')}
-                  </span>
-                  <select
-                    aria-label={t('使用するシステム音声入力')}
-                    className="input"
-                    style={{ minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
-                    value={selectedDeviceId}
-                    onChange={(e) => setSelectedDeviceId(e.target.value)}
-                  >
-                    <option value="">{t('既定のシステム音声入力 (自動)')}</option>
-                    {devices
-                      .filter((d) => d.kind === 'loopback')
-                      .map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.name}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              )}
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <span className="popover-field-label">
-                  {t('保存先スペース')}
-                </span>
-                <select
-                  aria-label={t('録音先のスペース')}
-                  className="input"
-                  style={{ minHeight: '32px', fontSize: '12px', padding: '4px 8px' }}
-                  value={recordingSpaceId}
-                  onChange={(e) => setRecordingSpaceId(e.target.value)}
-                >
-                  {snapshot.folders.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+            <RecordOptionsPopover
+              effectiveSourceMode={effectiveSourceMode}
+              systemAudioDisabled={systemAudioDisabled}
+              selectedDeviceId={selectedDeviceId}
+              devices={devices}
+              folders={snapshot.folders}
+              recordingSpaceId={recordingSpaceId}
+              onSelectSourceMode={handleSelectSourceMode}
+              onSelectMicDevice={handleSelectMicDevice}
+              onSelectSystemDevice={setSelectedDeviceId}
+              onSelectSpace={setRecordingSpaceId}
+            />
           )}
 
           <button
@@ -2269,27 +1403,10 @@ export const MainApp: React.FC = () => {
                 type="button"
                 className="btn btn-primary"
                 style={{ height: '28px', fontSize: '12px' }}
-                onClick={async () => {
+                onClick={() => {
                   const title = meetingReminder.title;
                   setMeetingReminder(null);
-                  if (!ensureRecordingAsrReady()) return;
-                  const note = createEmptyNote(recordingSpaceId || 'personal');
-                  note.title = title;
-                  if (isTauriRuntime()) {
-                    try {
-                      const nextSnap = await apiSaveNote(note);
-                      setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
-                    } catch (e) {
-                      setBannerMessage(sanitizeUserErrorText(e), 'error');
-                      return;
-                    }
-                  } else {
-                    setSnapshot((prev) => ({ ...prev, notes: [note, ...prev.notes] }));
-                  }
-                  setActiveNoteId(note.id);
-                  setView('editor');
-                  setLiveManualNotes('');
-                  await handleStartRecordingInNote(note);
+                  void handleStartRecordingWithTitle(title);
                 }}
               >
                 {t('録音を開始')}
@@ -2502,25 +1619,9 @@ export const MainApp: React.FC = () => {
             realtimeSupported={Boolean(
               models.find((m) => m.id === snapshot.settings.active_asr_model_id)?.supports_realtime
             )}
-            onChangeManualNotes={(val) => {
-              setLiveManualNotes(val);
-              liveManualNotesRef.current = val;
-              liveManualNotesDirtyRef.current = true;
-              if (liveManualNotesTimerRef.current) clearTimeout(liveManualNotesTimerRef.current);
-              liveManualNotesTimerRef.current = setTimeout(() => {
-                flushLiveManualNotes();
-              }, 600);
-            }}
-            onPause={async () => {
-              if (isTauriRuntime()) setRecStatus(await apiPauseRecording());
-            }}
-            onResume={async () => {
-              if (isTauriRuntime()) {
-                const st = await apiResumeRecording();
-                setRecStatus(st);
-                maybeShowFallbackNotice(st);
-              }
-            }}
+            onChangeManualNotes={handleChangeLiveManualNotes}
+            onPause={pauseRecording}
+            onResume={resumeRecording}
             onStopAndFinish={handleStopAndFinish}
             onCopyNotice={async (text) => {
               if (isTauriRuntime()) {
@@ -2842,192 +1943,37 @@ export const MainApp: React.FC = () => {
           </button>
         </nav>
       )}
-      {mobile && moreSheetOpen && (
-        <div className="mobile-more-backdrop" onClick={() => setMoreSheetOpen(false)}>
-          <div
-            className="mobile-more-sheet"
-            role="dialog"
-            aria-label={t('その他のメニュー')}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mobile-more-grid">
-              {(
-                [
-                  { id: 'upload', label: t('アップロード'), icon: Upload },
-                  { id: 'dictionary', label: t('辞書'), icon: BookOpen },
-                  { id: 'integrations', label: t('連携'), icon: Link2 },
-                ] as const
-              ).map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`mobile-more-item ${view === item.id ? 'active' : ''}`}
-                    onClick={() => {
-                      navigateToView(item.id);
-                      setMoreSheetOpen(false);
-                    }}
-                  >
-                    <Icon size={20} strokeWidth={1.5} />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                className="mobile-more-item"
-                onClick={() => {
-                  setSettingsOpen(true);
-                  setMoreSheetOpen(false);
-                }}
-              >
-                <Settings size={20} strokeWidth={1.5} />
-                <span>{t('設定')}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <MobileMoreSheet
+        open={mobile && moreSheetOpen}
+        view={view}
+        onNavigate={navigateToView}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onClose={() => setMoreSheetOpen(false)}
+      />
       {settingsModal}
-      {commandSearchOpen && (
-        <div
-          className="settings-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('クイック検索')}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setCommandSearchOpen(false);
-          }}
-        >
-          <div className="cmd-search-panel">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '1px solid var(--border-subtle)' }}>
-              <Search size={16} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />
-              <input
-                type="text"
-                className="input"
-                style={{ border: 'none', height: '32px', padding: 0 }}
-                placeholder={t('ノート名、本文、文字起こしを検索...')}
-                value={commandQuery}
-                onChange={(e) => setCommandQuery(e.target.value)}
-                autoFocus
-              />
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ height: '28px', padding: '0 8px', fontSize: '12px' }}
-                onClick={() => setCommandSearchOpen(false)}
-              >
-                {t('閉じる')}
-              </button>
-            </div>
-            <div style={{ overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '360px' }}>
-              {commandSearchResults.map(({ note: n, spaceName: sp, matches }) => {
-                  return (
-                    <button
-                      key={n.id}
-                      type="button"
-                      className="flat-row"
-                      style={{ borderBottom: 'none', padding: '8px 12px', alignItems: 'flex-start' }}
-                      onClick={() => {
-                        flushPendingTitles(activeNoteIdRef.current ?? undefined);
-                        void flushPendingNote(activeNoteIdRef.current ?? undefined);
-                        setPendingSearchQuery(commandQuery.trim());
-                        setActiveNoteId(n.id);
-                        setOpenNoteSeq((v) => v + 1);
-                        setView('notes');
-                        setCommandSearchOpen(false);
-                      }}
-                    >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                          <FileText size={14} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                          <span style={{ fontWeight: 500 }}>{n.title.trim() || t('無題のノート')}</span>
-                        </div>
-                        {matches.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', paddingLeft: '20px' }}>
-                            {matches.map((m, idx) => (
-                              <div
-                                key={idx}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'baseline',
-                                  gap: '8px',
-                                  fontSize: '12px',
-                                  color: 'var(--text-secondary)',
-                                  lineHeight: '1.5',
-                                }}
-                              >
-                                <span className="status-chip shrink-0">
-                                  {m.source}
-                                </span>
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  {m.before}
-                                  <mark className="search-highlight">
-                                    {m.match}
-                                  </mark>
-                                  {m.after}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                      <span className="status-chip" style={{ flexShrink: 0 }}>{sp}</span>
-                    </button>
-                  );
-                })}
-            </div>
-          </div>
-        </div>
-      )}
-      {shortcutsOpen && (
-        <div
-          className="modal-backdrop"
-          style={{ alignItems: 'center', paddingTop: 0 }}
-          onClick={() => setShortcutsOpen(false)}
-        >
-          <div
-            className="command-palette"
-            role="dialog"
-            aria-label={t('キーボードショートカット一覧')}
-            style={{ maxWidth: '480px', padding: '20px' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-              <strong style={{ fontSize: '15px' }}>{t('キーボードショートカット')}</strong>
-              <button type="button" className="btn btn-ghost" onClick={() => setShortcutsOpen(false)}>
-                {t('閉じる')}
-              </button>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', fontSize: '13px', gap: '8px' }}>
-              {[
-                [t('グローバル録音 開始/停止'), snapshot.settings.record_shortcut || 'Ctrl+Shift+R'],
-                [t('音声入力（Voice Typing）'), snapshot.settings.voice_typing_shortcut || 'Ctrl+Shift+V'],
-                [t('ノート・会話の全体検索'), 'Ctrl / Cmd + K'],
-                [t('再生 / 一時停止（文字起こし）'), 'Space'],
-                [t('5秒戻る / 5秒進む'), '← / →'],
-                [t('ノート内検索（次へ / 前へ）'), 'Enter / Shift + Enter'],
-                [t('ショートカット一覧を表示'), t('? または Ctrl + /')],
-              ].map(([label, key]) => (
-                <div
-                  key={label}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    padding: '8px 0',
-                    borderBottom: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <span>{label}</span>
-                  <span className="status-chip mono-num">{key}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+      <CommandSearchModal
+        open={commandSearchOpen}
+        query={commandQuery}
+        notes={snapshot.notes}
+        folders={snapshot.folders}
+        onQueryChange={setCommandQuery}
+        onSelectNote={(noteId, query) => {
+          flushPendingTitles(activeNoteIdRef.current ?? undefined);
+          void flushPendingNote(activeNoteIdRef.current ?? undefined);
+          setPendingSearchQuery(query);
+          setActiveNoteId(noteId);
+          setOpenNoteSeq((v) => v + 1);
+          setView('notes');
+          setCommandSearchOpen(false);
+        }}
+        onClose={() => setCommandSearchOpen(false)}
+      />
+      <ShortcutsModal
+        open={shortcutsOpen}
+        recordShortcut={snapshot.settings.record_shortcut}
+        voiceTypingShortcut={snapshot.settings.voice_typing_shortcut}
+        onClose={() => setShortcutsOpen(false)}
+      />
       <ConflictResolutionModal
         open={conflictModalOpen}
         conflicts={conflicts}
