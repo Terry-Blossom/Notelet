@@ -465,6 +465,44 @@ pub async fn check_latest_release() -> Result<UpdateCheckResult, String> {
     })
 }
 
+fn validate_safe_asset_name(asset_name: &str) -> Result<&str, String> {
+    let valid_chars = asset_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let file_name = Path::new(asset_name).file_name().and_then(|n| n.to_str());
+    if file_name == Some(asset_name)
+        && !asset_name.is_empty()
+        && !asset_name.starts_with('.')
+        && !asset_name.contains("..")
+        && valid_chars
+    {
+        Ok(asset_name)
+    } else {
+        Err("無効なアセットファイル名です。".to_string())
+    }
+}
+
+fn contains_windows_batch_metachar(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n'))
+}
+
+fn build_windows_silent_update_script(dest_str: &str, exe_path: &str) -> Result<String, String> {
+    if dest_str.is_empty()
+        || contains_windows_batch_metachar(dest_str)
+        || contains_windows_batch_metachar(exe_path)
+    {
+        return Err(
+            "更新パスに使用できない特殊文字が含まれているため、サイレント更新を中止しました。"
+                .to_string(),
+        );
+    }
+    Ok(format!(
+        "@echo off\r\nping -n 3 127.0.0.1 > nul\r\n\"{dest_str}\" /S\r\nif exist \"{exe_path}\" start \"\" \"{exe_path}\"\r\n"
+    ))
+}
+
 /// フロントエンドから URL やハッシュを受け取らず、バックエンドで最新リリースを再取得して更新する。
 pub async fn install_latest_update(app: &tauri::AppHandle) -> Result<String, String> {
     let info = check_latest_release().await?;
@@ -508,11 +546,7 @@ pub async fn download_and_launch_update(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "更新ファイルの検証情報 (SHA-256) がありません。".to_string())?;
-    let safe_asset_name = Path::new(asset_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains(".."))
-        .ok_or_else(|| "無効なアセットファイル名です。".to_string())?;
+    let safe_asset_name = validate_safe_asset_name(asset_name)?;
 
     let update_dir = storage::app_data_dir().join("updates");
     fs::create_dir_all(&update_dir).map_err(|e| format!("更新フォルダ作成失敗: {e}"))?;
@@ -603,10 +637,9 @@ pub async fn download_and_launch_update(
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
             let dest_str = dest.to_string_lossy().to_string();
-            let script = format!(
-                "@echo off\r\nping -n 3 127.0.0.1 > nul\r\n\"{dest_str}\" /S\r\nif exist \"{exe_path}\" start \"\" \"{exe_path}\"\r\n"
-            );
-            let _ = fs::write(&bat_path, script);
+            let script = build_windows_silent_update_script(&dest_str, &exe_path)?;
+            fs::write(&bat_path, script)
+                .map_err(|e| format!("サイレント更新スクリプトの作成失敗: {e}"))?;
             Command::new("cmd")
                 .args(["/C", "start", "/min", "", &bat_path.to_string_lossy()])
                 .spawn()
@@ -1043,5 +1076,69 @@ mod tests {
                     .map(|euid| euid != "0")
             })
             .unwrap_or(true)
+    }
+
+    #[test]
+    fn validates_safe_asset_name_strictly() {
+        assert_eq!(
+            validate_safe_asset_name("Notelet_0.35.8_windows_x64-setup.exe").unwrap(),
+            "Notelet_0.35.8_windows_x64-setup.exe"
+        );
+        assert_eq!(
+            validate_safe_asset_name("Notelet_0.35.8_android.apk").unwrap(),
+            "Notelet_0.35.8_android.apk"
+        );
+        for bad in [
+            "",
+            ".hidden.exe",
+            "../Notelet.exe",
+            "Notelet..setup.exe",
+            "a/b.exe",
+            "a\\b.exe",
+            "Notelet&whoami.exe",
+            "Notelet|calc.exe",
+            "Notelet%PATH%.exe",
+            "Notelet^a.exe",
+            "Notelet\"x.exe",
+            "Notelet setup.exe",
+        ] {
+            assert!(
+                validate_safe_asset_name(bad).is_err(),
+                "expected error for asset name: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_batch_metacharacters_in_windows_silent_update_script() {
+        let ok = build_windows_silent_update_script(
+            r"C:\Users\alice\AppData\Local\Notelet\updates\Notelet_0.35.8_windows_x64-setup.exe",
+            r"C:\Program Files\Notelet\Notelet.exe",
+        )
+        .unwrap();
+        assert!(ok.contains("/S"));
+        assert!(ok.contains(r"Notelet.exe"));
+
+        assert!(build_windows_silent_update_script("", r"C:\Notelet.exe").is_err());
+        for bad in [
+            r"C:\tmp\a&calc.exe",
+            r"C:\tmp\a|b.exe",
+            r"C:\tmp\a<b>.exe",
+            r"C:\tmp\a^b.exe",
+            r"C:\tmp\%TEMP%\a.exe",
+            r"C:\tmp\a!b.exe",
+            "C:\\tmp\\a\"b.exe",
+            "C:\\tmp\\a\nb.exe",
+            "C:\\tmp\\a\rb.exe",
+        ] {
+            assert!(
+                build_windows_silent_update_script(bad, r"C:\Notelet.exe").is_err(),
+                "expected dest error for: {bad:?}"
+            );
+            assert!(
+                build_windows_silent_update_script(r"C:\Notelet-setup.exe", bad).is_err(),
+                "expected exe error for: {bad:?}"
+            );
+        }
     }
 }

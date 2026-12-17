@@ -91,6 +91,7 @@ fn shared_llm_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(90))
             .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
@@ -107,6 +108,7 @@ fn build_llm_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
     }
     let connect_ms = timeout_ms.clamp(50, 15_000);
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_millis(connect_ms))
         .timeout(std::time::Duration::from_millis(timeout_ms.max(50)))
         .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
@@ -439,15 +441,20 @@ async fn call_openai_compatible_endpoint(
     key_override: Option<&str>,
     max_tokens: Option<u32>,
 ) -> Result<String, String> {
-    let base = base_raw.trim().trim_end_matches('/');
-    if base.is_empty() {
+    let raw_trimmed = base_raw.trim();
+    if raw_trimmed.is_empty() {
         return Err("OpenAI 互換 API のベースURLを設定してください（例: https://openrouter.ai/api/v1 または http://localhost:1234/v1）。".to_string());
     }
+    let parsed_base =
+        crate::net_security::validate_http_url(raw_trimmed, "OpenAI 互換 API")?;
+    let base = parsed_base.as_str().trim_end_matches('/');
     let url = if base.ends_with("/chat/completions") {
         base.to_string()
     } else if base.ends_with("/v1") {
         format!("{base}/chat/completions")
-    } else if base.contains("openrouter.ai") && !base.contains("/api/v1") {
+    } else if crate::net_security::url_host_matches_domain(&parsed_base, "openrouter.ai")
+        && !parsed_base.path().contains("/api/v1")
+    {
         format!("{base}/api/v1/chat/completions")
     } else {
         format!("{base}/chat/completions")
@@ -471,7 +478,7 @@ async fn call_openai_compatible_endpoint(
         .unwrap_or_default(),
     };
 
-    let is_local = base.contains("localhost") || base.contains("127.0.0.1");
+    let is_local = crate::net_security::is_loopback_host(&parsed_base);
     if key.is_empty() && !is_local {
         return Err("OpenAI 互換 APIキーが保存されていません。設定（左下歯車）＞「AI・LLM」で「OpenAI互換 API Key」を入力して保存してください。".to_string());
     }
@@ -672,11 +679,18 @@ async fn call_llm_with_config(
         }
         "ollama" => {
             let raw_ep = settings.llm_endpoint.trim().trim_end_matches('/');
+            let parsed_ep = if raw_ep.is_empty() {
+                None
+            } else {
+                Some(crate::net_security::validate_http_url(raw_ep, "Ollama")?)
+            };
             // If endpoint is actually a remote OpenRouter / Groq / OpenAI-compatible URL, route it directly
             // and propagate its error instead of silently falling back to localhost:11434.
-            let is_remote_openai_compat = raw_ep.contains("openrouter.ai")
-                || raw_ep.contains("groq.com")
-                || raw_ep.contains("openai.com");
+            let is_remote_openai_compat = parsed_ep.as_ref().is_some_and(|u| {
+                crate::net_security::url_host_matches_domain(u, "openrouter.ai")
+                    || crate::net_security::url_host_matches_domain(u, "groq.com")
+                    || crate::net_security::url_host_matches_domain(u, "openai.com")
+            });
             let looks_openai_compat = is_remote_openai_compat || raw_ep.ends_with("/v1");
             if is_remote_openai_compat {
                 return call_openai_compatible_endpoint(
@@ -706,7 +720,10 @@ async fn call_llm_with_config(
                         .map(|k| !k.is_empty())
                         .unwrap_or(false)
                     });
-                if has_key || raw_ep.contains("localhost") || raw_ep.contains("127.0.0.1") {
+                let is_local_ep = parsed_ep
+                    .as_ref()
+                    .is_some_and(crate::net_security::is_loopback_host);
+                if has_key || is_local_ep {
                     if let Ok(ans) = call_openai_compatible_endpoint(
                         &client,
                         raw_ep,
@@ -723,11 +740,15 @@ async fn call_llm_with_config(
                 }
             }
 
-            let endpoint = if raw_ep.is_empty() {
-                "http://localhost:11434"
-            } else {
-                raw_ep.trim_end_matches("/v1")
+            let endpoint = match parsed_ep {
+                None => "http://localhost:11434".to_string(),
+                Some(ref u) => u
+                    .as_str()
+                    .trim_end_matches('/')
+                    .trim_end_matches("/v1")
+                    .to_string(),
             };
+            let endpoint = endpoint.as_str();
             let mut model = resolve_provider_model("ollama", &settings.llm_model);
             let resp = client
                 .post(format!("{endpoint}/api/chat"))
@@ -2179,6 +2200,7 @@ async fn list_available_models_with_key(
         return Ok(Vec::new());
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(25))
         .gzip(true)
         .build()
@@ -2198,7 +2220,8 @@ async fn list_available_models_with_key(
             let url = if base.is_empty() {
                 "https://api.openai.com/v1/models".to_string()
             } else {
-                format!("{}/models", base.trim_end_matches('/'))
+                let parsed = crate::net_security::validate_http_url(base, "OpenAI API")?;
+                format!("{}/models", parsed.as_str().trim_end_matches('/'))
             };
             let resp = client
                 .get(url)
@@ -2225,9 +2248,14 @@ async fn list_available_models_with_key(
             let raw_ep = settings.llm_endpoint.trim();
             if settings.llm_provider == "ollama" {
                 let endpoint = if raw_ep.is_empty() {
-                    "http://localhost:11434"
+                    "http://localhost:11434".to_string()
                 } else {
-                    raw_ep.trim_end_matches("/v1")
+                    let parsed = crate::net_security::validate_http_url(raw_ep, "Ollama")?;
+                    parsed
+                        .as_str()
+                        .trim_end_matches('/')
+                        .trim_end_matches("/v1")
+                        .to_string()
                 };
                 let resp = client
                     .get(format!("{endpoint}/api/tags"))
@@ -2243,7 +2271,8 @@ async fn list_available_models_with_key(
                 models.sort();
                 Ok(models)
             } else {
-                let url = format!("{}/models", raw_ep.trim_end_matches('/'));
+                let parsed = crate::net_security::validate_http_url(raw_ep, "OpenAI 互換 API")?;
+                let url = format!("{}/models", parsed.as_str().trim_end_matches('/'));
                 let key = match key_override {
                     Some(k) => clean_bearer_key(k),
                     None => secrets::get_secret("llm_openai_compatible_api_key")?.unwrap_or_default(),
@@ -3256,6 +3285,34 @@ mod tests {
         assert!(ref_section.contains("テスト計画を作成する（担当: 佐藤 / 未完了）"));
         assert!(ref_section.contains("[フォローアップ下書き] お疲れ様です。"));
         assert!(ref_section.contains("…（以下省略）"));
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_endpoint_validates_url_and_exact_loopback_host() {
+        let client = build_llm_http_client(5_000).unwrap();
+        for bad in [
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "javascript:alert(1)",
+        ] {
+            let err = call_openai_compatible_endpoint(&client, bad, "gpt", "sys", "usr", Some("k"), None)
+                .await
+                .unwrap_err();
+            assert!(!err.is_empty(), "expected validation error for {bad}");
+        }
+        // Spoofed localhost domain must NOT be treated as local loopback.
+        let err = call_openai_compatible_endpoint(
+            &client,
+            "https://localhost.evil.example/v1",
+            "gpt",
+            "sys",
+            "usr",
+            Some(""),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("APIキー"), "expected API key error, got: {err}");
     }
 }
 

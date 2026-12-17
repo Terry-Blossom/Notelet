@@ -120,6 +120,8 @@ export function syncedContentChanged(prev: Note, next: Note): boolean {
     prev.summary !== next.summary ||
     prev.manual_notes !== next.manual_notes ||
     (prev.duration_sec ?? 0) !== (next.duration_sec ?? 0) ||
+    (prev.language ?? '') !== (next.language ?? '') ||
+    (prev.imported_notion_page_id ?? null) !== (next.imported_notion_page_id ?? null) ||
     !stringArrayEqual(prev.tags, next.tags) ||
     !stringArrayEqual(prev.participants, next.participants) ||
     !stringArrayEqual(prev.decisions, next.decisions) ||

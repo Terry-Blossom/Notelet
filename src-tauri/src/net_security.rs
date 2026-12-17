@@ -104,6 +104,47 @@ pub fn is_blocked_remote_host(host: &str) -> bool {
     parsed.map(is_blocked_ip).unwrap_or(false)
 }
 
+pub fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(normalized.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+pub fn url_host_matches_domain(url: &reqwest::Url, domain: &str) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    let target = domain.trim_end_matches('.').to_ascii_lowercase();
+    normalized == target || normalized.ends_with(&format!(".{target}"))
+}
+
+/// Validates an HTTP/HTTPS endpoint URL that may target Tailscale, LAN, loopback,
+/// or a public host, rejecting non-HTTP schemes, missing hosts, and embedded credentials.
+pub fn validate_http_url(raw_url: &str, label: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        format!("{label} の URL を http:// または https:// から入力してください。")
+    })?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none() {
+        return Err(format!(
+            "{label} の URL を http:// または https:// から入力してください。"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "認証情報を含む URL はセキュリティ上許可されていません。APIキー・トークン欄を使用してください。"
+                .to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
 pub fn validate_remote_url(raw_url: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw_url.trim();
     let parsed = reqwest::Url::parse(trimmed)
@@ -281,5 +322,40 @@ mod tests {
         assert!(validate_remote_url("https://user:pass@example.com/a.mp3").is_err());
         assert!(validate_remote_url("http://127.0.0.1:8080/a.mp3").is_err());
         assert!(validate_remote_url("https://example.com/audio.mp3").is_ok());
+    }
+
+    #[test]
+    fn validates_http_url_and_exact_loopback_and_domain_matching() {
+        assert!(validate_http_url("https://openrouter.ai/api/v1", "OpenAI 互換 API").is_ok());
+        assert!(validate_http_url("http://100.64.0.1:8765/", "Notelet-Server").is_ok());
+        assert!(validate_http_url("http://[::1]:1234/v1", "OpenAI 互換 API").is_ok());
+        assert!(validate_http_url("", "Notelet-Server").is_err());
+        assert!(validate_http_url("ftp://100.64.0.1:8765", "Notelet-Server").is_err());
+        assert!(validate_http_url("http://user:pass@100.64.0.1:8765", "Notelet-Server").is_err());
+        assert!(validate_http_url("javascript:alert(1)", "OpenAI 互換 API").is_err());
+
+        assert!(is_loopback_host(&reqwest::Url::parse("http://localhost:1234/v1").unwrap()));
+        assert!(is_loopback_host(&reqwest::Url::parse("http://127.0.0.1:8080/v1").unwrap()));
+        assert!(is_loopback_host(&reqwest::Url::parse("http://[::1]:11434").unwrap()));
+        assert!(!is_loopback_host(&reqwest::Url::parse("https://localhost.evil.example/v1").unwrap()));
+        assert!(!is_loopback_host(&reqwest::Url::parse("https://127.0.0.1.nip.io/v1").unwrap()));
+        assert!(!is_loopback_host(&reqwest::Url::parse("https://evil.example/?h=localhost").unwrap()));
+
+        assert!(url_host_matches_domain(
+            &reqwest::Url::parse("https://openrouter.ai/api/v1").unwrap(),
+            "openrouter.ai"
+        ));
+        assert!(url_host_matches_domain(
+            &reqwest::Url::parse("https://api.openai.com/v1").unwrap(),
+            "openai.com"
+        ));
+        assert!(!url_host_matches_domain(
+            &reqwest::Url::parse("https://evil.example/openrouter.ai").unwrap(),
+            "openrouter.ai"
+        ));
+        assert!(!url_host_matches_domain(
+            &reqwest::Url::parse("https://notopenai.com/v1").unwrap(),
+            "openai.com"
+        ));
     }
 }

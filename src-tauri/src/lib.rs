@@ -2907,8 +2907,39 @@ fn apply_chat_action_proposals_cmd(
     }))
 }
 
+const ALLOWED_USER_SECRET_KEYS: &[&str] = &[
+    "openai_api_key",
+    "deepgram_api_key",
+    "groq_api_key",
+    "stepfun_api_key",
+    "google_stt_api_key",
+    "google_ai_studio_api_key",
+    "soniox_api_key",
+    "llm_openai_api_key",
+    "llm_openai_compatible_api_key",
+    "llm_anthropic_api_key",
+    "llm_gemini_api_key",
+    "slack_webhook_url",
+    "github_update_token",
+    "granola_api_key",
+    "github_issue_token",
+    "linear_api_key",
+    "jira_api_token",
+];
+
+fn validate_user_secret_key(key: &str) -> Result<(), String> {
+    if ALLOWED_USER_SECRET_KEYS.contains(&key) {
+        Ok(())
+    } else {
+        Err(format!(
+            "許可されていないシークレットキーです: {key}"
+        ))
+    }
+}
+
 #[tauri::command]
 fn set_secret_cmd(key: String, value: String) -> Result<(), String> {
+    validate_user_secret_key(&key)?;
     secrets::set_secret(&key, &value)
 }
 
@@ -3229,9 +3260,10 @@ async fn send_webhook_cmd(state: State<'_, AppState>, note_id: String) -> Result
 }
 
 #[tauri::command]
-fn get_mcp_config_preview(state: State<AppState>) -> String {
+fn get_mcp_config_preview(app: tauri::AppHandle, state: State<AppState>) -> String {
+    let resource_dir = app.path().resource_dir().ok();
     let data = lock_data(state.inner());
-    integrations::build_mcp_config_preview(&data.settings)
+    integrations::build_mcp_config_preview(&data.settings, resource_dir.as_deref())
 }
 
 #[tauri::command]
@@ -5106,5 +5138,31 @@ mod tests {
         drop(g2);
         // Dropping the last guard clears any remaining grace period immediately.
         assert!(!map.is_protected("n-guard"));
+    }
+
+    #[test]
+    fn set_secret_cmd_allowlist_permits_user_keys_and_blocks_internal_keys() {
+        for key in ALLOWED_USER_SECRET_KEYS {
+            assert!(
+                validate_user_secret_key(key).is_ok(),
+                "expected allowed key: {key}"
+            );
+        }
+        assert_eq!(ALLOWED_USER_SECRET_KEYS.len(), 17);
+        for blocked in [
+            "",
+            "__notelet_master_key__",
+            "audio_encryption_key",
+            "sync.tailscale.auth_token",
+            "sync.d1.api_token",
+            "sync_configured",
+            "openai_api_key ",
+            "unknown_key",
+        ] {
+            assert!(
+                validate_user_secret_key(blocked).is_err(),
+                "expected rejected key: {blocked:?}"
+            );
+        }
     }
 }

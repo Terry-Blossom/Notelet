@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -163,6 +163,8 @@ pub fn synced_content_changed(existing: &Note, incoming: &Note) -> bool {
         || existing.follow_up_draft != incoming.follow_up_draft
         || existing.pinned != incoming.pinned
         || existing.summary_history != incoming.summary_history
+        || existing.language != incoming.language
+        || existing.imported_notion_page_id != incoming.imported_notion_page_id
 }
 
 pub fn presence_visible_to_peer(
@@ -914,6 +916,103 @@ pub fn sync_cycle_mutex() -> &'static tokio::sync::Mutex<()> {
     SYNC_CYCLE_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn sync_rerun_requested() -> &'static AtomicBool {
+    static RERUN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    &RERUN_REQUESTED
+}
+
+fn sync_done_notify() -> &'static tokio::sync::Notify {
+    static DONE_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    DONE_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+async fn run_coalesced_leader<T, F, Fut>(
+    guard: tokio::sync::MutexGuard<'_, ()>,
+    rerun_requested: &AtomicBool,
+    done_notify: &tokio::sync::Notify,
+    mut op: F,
+) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = (T, bool)>,
+{
+    let result = loop {
+        rerun_requested.store(false, Ordering::SeqCst);
+        let (res, allow_rerun) = op().await;
+        let requested = rerun_requested.swap(false, Ordering::SeqCst);
+        if !allow_rerun || !requested {
+            break res;
+        }
+    };
+    drop(guard);
+    done_notify.notify_waiters();
+    result
+}
+
+async fn run_coalesced<T, F, Fut>(
+    mutex: &tokio::sync::Mutex<()>,
+    rerun_requested: &AtomicBool,
+    done_notify: &tokio::sync::Notify,
+    op: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = (T, bool)>,
+{
+    let mut notified = std::pin::pin!(done_notify.notified());
+    notified.as_mut().enable();
+
+    if let Ok(guard) = mutex.try_lock() {
+        return Some(run_coalesced_leader(guard, rerun_requested, done_notify, op).await);
+    }
+
+    rerun_requested.store(true, Ordering::SeqCst);
+    // Re-check once in case the previous leader dropped the guard before we set the flag.
+    if let Ok(guard) = mutex.try_lock() {
+        return Some(run_coalesced_leader(guard, rerun_requested, done_notify, op).await);
+    }
+
+    notified.await;
+    None
+}
+
+fn mark_push_batch_failed(
+    guard: &mut AppDataSnapshot,
+    push_batch: &[RemoteNote],
+    pushed_local_updated_at: &HashMap<String, String>,
+    err: &str,
+    active_recording_note_id: Option<&str>,
+    protected_note_ids: Option<&HashSet<String>>,
+) -> bool {
+    let mut changed = false;
+    let batch_ids: HashSet<&str> = push_batch
+        .iter()
+        .filter(|r| !r.deleted)
+        .map(|r| r.id.as_str())
+        .collect();
+    for note in &mut guard.notes {
+        if !batch_ids.contains(note.id.as_str()) {
+            continue;
+        }
+        let Some(pushed_ts) = pushed_local_updated_at.get(&note.id) else {
+            continue;
+        };
+        if note.updated_at != *pushed_ts {
+            continue;
+        }
+        if is_note_protected(&note.id, active_recording_note_id, protected_note_ids) {
+            continue;
+        }
+        let is_dirty = matches!(note.sync.status.as_str(), "local" | "pending" | "failed");
+        if !is_dirty {
+            continue;
+        }
+        mark_sync_failed(note, err.to_string());
+        changed = true;
+    }
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_sync_changes(
     guard: &mut AppDataSnapshot,
@@ -1053,11 +1152,13 @@ fn apply_sync_changes(
             }
             let mut removed_notion_page_id = None;
             if let Some(local) = guard.notes.iter().find(|n| n.id == remote.id) {
-                let remote_has_ts = parse_rfc3339_utc(&remote.updated_at).is_some();
-                if local.sync.status == "pending"
-                    && remote_has_ts
-                    && compare_timestamps(&local.updated_at, &remote.updated_at)
-                        == std::cmp::Ordering::Greater
+                let ord = compare_timestamps(&remote.updated_at, &local.updated_at);
+                let local_unsynced = matches!(
+                    local.sync.status.as_str(),
+                    "local" | "pending" | "failed"
+                );
+                if ord == std::cmp::Ordering::Less
+                    || (local_unsynced && ord == std::cmp::Ordering::Equal)
                 {
                     continue;
                 }
@@ -1403,7 +1504,52 @@ pub async fn run_sync_cycle_with_options(
     _device_name: &str,
     force_manifest: bool,
 ) -> Result<SyncCycleResult, String> {
-    let _sync_guard = sync_cycle_mutex().lock().await;
+    let coalesced = run_coalesced(
+        sync_cycle_mutex(),
+        sync_rerun_requested(),
+        sync_done_notify(),
+        || async {
+            let res = run_sync_cycle_once(
+                data,
+                active_recording_note_id,
+                sync_protection,
+                device_id,
+                force_manifest,
+            )
+            .await;
+            let allow_rerun = res.is_ok();
+            (res, allow_rerun)
+        },
+    )
+    .await;
+
+    match coalesced {
+        Some(res) => res,
+        None => {
+            let snap = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Ok(SyncCycleResult {
+                snapshot: snap,
+                last_sync_at: storage::kv_get("last_sync_at")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty()),
+                last_error: storage::kv_get("last_sync_error")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty()),
+                changed: false,
+            })
+        }
+    }
+}
+
+async fn run_sync_cycle_once(
+    data: &Arc<Mutex<AppDataSnapshot>>,
+    active_recording_note_id: Option<&Mutex<Option<String>>>,
+    sync_protection: Option<&SyncProtectionMap>,
+    device_id: &str,
+    force_manifest: bool,
+) -> Result<SyncCycleResult, String> {
     let (settings, folders, popup_chat_sessions, chat_history, deleted_notes, notes_snapshot) = {
         let guard = data.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -1551,6 +1697,35 @@ pub async fn run_sync_cycle_with_options(
     {
         Ok(outcome) => outcome,
         Err(e) => {
+            let active_rec_id = active_recording_note_id
+                .and_then(|m| m.lock().unwrap_or_else(|err| err.into_inner()).clone());
+            let protected_ids = sync_protection.map(SyncProtectionMap::snapshot_active);
+            let did_mark = {
+                let mut guard = data.lock().unwrap_or_else(|err| err.into_inner());
+                let changed = mark_push_batch_failed(
+                    &mut guard,
+                    &push_batch,
+                    &pushed_local_updated_at,
+                    &e,
+                    active_rec_id.as_deref(),
+                    protected_ids.as_ref(),
+                );
+                if changed {
+                    if let Err(save_err) = storage::save_snapshot(&guard) {
+                        eprintln!(
+                            "[notelet] sync failed to persist mark_sync_failed snapshot: {save_err}"
+                        );
+                    }
+                }
+                changed
+            };
+            if did_mark {
+                if let Err(flush_err) = storage::flush_snapshot_sync_checked() {
+                    eprintln!(
+                        "[notelet] sync failed to flush mark_sync_failed snapshot: {flush_err}"
+                    );
+                }
+            }
             let _ = storage::kv_set("last_sync_error", &e);
             return Err(e);
         }
@@ -3371,5 +3546,240 @@ mod tests {
         assert_eq!(snap.notes.len(), 1);
         assert_eq!(snap.notes[0].id, "del-remote");
         assert!(!snap.deleted_notes.iter().any(|d| d.note_id == "del-remote"));
+    }
+
+    #[tokio::test]
+    async fn run_coalesced_runs_at_most_one_extra_cycle_for_concurrent_waiters() {
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        let rerun = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        let leader_mutex = Arc::clone(&mutex);
+        let leader_rerun = Arc::clone(&rerun);
+        let leader_notify = Arc::clone(&notify);
+        let leader_active = Arc::clone(&active);
+        let leader_max = Arc::clone(&max_active);
+        let leader_runs = Arc::clone(&runs);
+        let leader_started = Arc::clone(&started);
+        let leader = tokio::spawn(async move {
+            run_coalesced(&leader_mutex, &leader_rerun, &leader_notify, || {
+                let active = Arc::clone(&leader_active);
+                let max = Arc::clone(&leader_max);
+                let runs = Arc::clone(&leader_runs);
+                let started = Arc::clone(&leader_started);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(cur, Ordering::SeqCst);
+                    let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        started.notify_waiters();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    (n, true)
+                }
+            })
+            .await
+        });
+
+        started.notified().await;
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let m = Arc::clone(&mutex);
+            let r = Arc::clone(&rerun);
+            let n = Arc::clone(&notify);
+            let runs_w = Arc::clone(&runs);
+            waiters.push(tokio::spawn(async move {
+                run_coalesced(&m, &r, &n, || {
+                    let runs_inner = Arc::clone(&runs_w);
+                    async move {
+                        let k = runs_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                        (k, true)
+                    }
+                })
+                .await
+            }));
+        }
+
+        let leader_res = leader.await.unwrap();
+        assert_eq!(leader_res, Some(2));
+        for w in waiters {
+            assert_eq!(w.await.unwrap(), None);
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn synced_content_changed_detects_tags_action_items_pinned_language_and_notion_id() {
+        let base = test_note("2026-12-16T00:00:00.000Z");
+        assert!(!synced_content_changed(&base, &base.clone()));
+
+        let mut tags = base.clone();
+        tags.tags.push("重要".to_string());
+        assert!(synced_content_changed(&base, &tags));
+
+        let mut actions = base.clone();
+        actions.action_items.push(crate::models::ActionItem {
+            id: "a1".to_string(),
+            text: "確認".to_string(),
+            assignee: "自分".to_string(),
+            done: false,
+        });
+        assert!(synced_content_changed(&base, &actions));
+
+        let mut pinned = base.clone();
+        pinned.pinned = true;
+        assert!(synced_content_changed(&base, &pinned));
+
+        let mut lang = base.clone();
+        lang.language = "en".to_string();
+        assert!(synced_content_changed(&base, &lang));
+
+        let mut notion = base.clone();
+        notion.imported_notion_page_id = Some("page-123".to_string());
+        assert!(synced_content_changed(&base, &notion));
+    }
+
+    #[test]
+    fn old_remote_tombstone_never_deletes_newer_local_note_regardless_of_status() {
+        let settings = AppSettings::default();
+        let make = |id: &str, status: &str, ts: &str| {
+            let mut n = with_content(test_note(ts));
+            n.id = id.to_string();
+            n.sync.status = status.to_string();
+            n
+        };
+        let mut snap = AppDataSnapshot {
+            notes: vec![
+                make("n-local", "local", "2026-12-16T00:05:00.000Z"),
+                make("n-pending", "pending", "2026-12-16T00:05:00.000Z"),
+                make("n-failed", "failed", "2026-12-16T00:05:00.000Z"),
+                make("n-eq-local", "local", "2026-12-16T00:02:00.000Z"),
+                make("n-eq-synced", "synced", "2026-12-16T00:02:00.000Z"),
+                make("n-older", "pending", "2026-12-16T00:01:00.000Z"),
+            ],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: settings.clone(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+        let pulled = ["n-local", "n-pending", "n-failed", "n-eq-local", "n-eq-synced", "n-older"]
+            .into_iter()
+            .map(|id| RemoteNote {
+                id: id.to_string(),
+                updated_at: "2026-12-16T00:02:00.000Z".to_string(),
+                deleted: true,
+                device_id: "other".to_string(),
+                payload: json!({}),
+            })
+            .collect();
+
+        let changed = apply_sync_changes(
+            &mut snap,
+            &settings,
+            "local",
+            &[],
+            &HashMap::new(),
+            &PushBatchOutcome::default(),
+            pulled,
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        assert!(changed);
+        assert!(snap.notes.iter().any(|n| n.id == "n-local"));
+        assert!(snap.notes.iter().any(|n| n.id == "n-pending"));
+        assert!(snap.notes.iter().any(|n| n.id == "n-failed"));
+        assert!(snap.notes.iter().any(|n| n.id == "n-eq-local"));
+        assert!(!snap.notes.iter().any(|n| n.id == "n-eq-synced"));
+        assert!(!snap.notes.iter().any(|n| n.id == "n-older"));
+    }
+
+    #[test]
+    fn mark_push_batch_failed_marks_eligible_notes_and_respects_guards() {
+        let make = |id: &str, status: &str, ts: &str| {
+            let mut n = with_content(test_note(ts));
+            n.id = id.to_string();
+            n.sync.status = status.to_string();
+            n
+        };
+        let mut snap = AppDataSnapshot {
+            notes: vec![
+                make("n-local", "local", "2026-12-16T00:00:00.000Z"),
+                make("n-pending", "pending", "2026-12-16T00:00:00.000Z"),
+                make("n-edited", "pending", "2026-12-16T00:01:00.000Z"),
+                make("n-rec", "pending", "2026-12-16T00:00:00.000Z"),
+                make("n-prot", "pending", "2026-12-16T00:00:00.000Z"),
+                make("n-synced", "synced", "2026-12-16T00:00:00.000Z"),
+            ],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: AppSettings::default(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+        let ids = ["n-local", "n-pending", "n-edited", "n-rec", "n-prot", "n-synced"];
+        let mut push_batch: Vec<RemoteNote> = ids
+            .iter()
+            .map(|id| RemoteNote {
+                id: (*id).to_string(),
+                updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+                deleted: false,
+                device_id: "local".to_string(),
+                payload: json!({}),
+            })
+            .collect();
+        push_batch.push(RemoteNote {
+            id: "deleted-note".to_string(),
+            updated_at: "2026-12-16T00:00:00.000Z".to_string(),
+            deleted: true,
+            device_id: "local".to_string(),
+            payload: json!({}),
+        });
+        let pushed_ts: HashMap<String, String> = ids
+            .iter()
+            .map(|id| ((*id).to_string(), "2026-12-16T00:00:00.000Z".to_string()))
+            .collect();
+        let protected = HashSet::from(["n-prot".to_string()]);
+
+        let changed = mark_push_batch_failed(
+            &mut snap,
+            &push_batch,
+            &pushed_ts,
+            "connection reset",
+            Some("n-rec"),
+            Some(&protected),
+        );
+        assert!(changed);
+
+        for id in ["n-local", "n-pending"] {
+            let n = snap.notes.iter().find(|n| n.id == id).unwrap();
+            assert_eq!(n.sync.status, "failed");
+            assert_eq!(n.sync.retry_count, 1);
+            assert!(n.sync.next_retry_at.is_some());
+            assert_eq!(n.sync.error.as_deref(), Some("connection reset"));
+        }
+        for id in ["n-edited", "n-rec", "n-prot"] {
+            let n = snap.notes.iter().find(|n| n.id == id).unwrap();
+            assert_eq!(n.sync.status, "pending");
+            assert_eq!(n.sync.retry_count, 0);
+        }
+        assert_eq!(
+            snap.notes.iter().find(|n| n.id == "n-synced").unwrap().sync.status,
+            "synced"
+        );
     }
 }
