@@ -25,7 +25,9 @@ use audio::AudioManager;
 use models::AppDataSnapshot;
 use std::sync::{Arc, Mutex};
 use crate::sync::engine::{run_sync_and_emit, SyncEngine};
-use tauri::{Emitter, Manager};
+#[cfg(desktop)]
+use tauri::Emitter;
+use tauri::Manager;
 #[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
