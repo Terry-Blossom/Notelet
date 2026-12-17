@@ -83,7 +83,7 @@ export interface RemoteRecordingInfo {
   heartbeat_at: string;
 }
 
-export type SyncStatus = 'local' | 'pending' | 'synced' | 'failed';
+export type SyncStatus = 'local' | 'pending' | 'synced' | 'failed' | 'conflict';
 
 export interface SyncState {
   status: SyncStatus;
@@ -91,6 +91,65 @@ export interface SyncState {
   error: string | null;
   retry_count?: number;
   next_retry_at?: string | null;
+  remote_version?: number;
+  local_rev?: number;
+}
+
+export type SyncSseState = 'connected' | 'reconnecting' | 'offline' | 'unsupported';
+
+export interface SyncSseStatusEvent {
+  state: SyncSseState;
+  server_version?: string | null;
+  latest_seq?: number | null;
+  error?: string | null;
+}
+
+export interface PresenceUpdatedEvent {
+  action: 'upsert' | 'delete';
+  note_id: string;
+  device_id: string;
+  device_name?: string;
+  heartbeat_at?: string;
+}
+
+export interface SyncHandshakeInfo {
+  protocol_version: number;
+  server_version: string;
+  server_time?: string | null;
+  latest_seq: number;
+  auth_required: boolean;
+  auth_ok?: boolean;
+  features: string[];
+  entity_counts: Record<string, number>;
+  v2_supported?: boolean;
+}
+
+export type SyncConflictStrategy = 'keep_local' | 'use_remote' | 'keep_both';
+
+export interface SyncConflictRecord {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  reason: string;
+  server_version: number;
+  local_payload: string | Record<string, unknown>;
+  remote_payload: string | Record<string, unknown>;
+  local_updated_at: string;
+  remote_updated_at: string;
+  created_at: string;
+}
+
+export interface SyncDiagnostics {
+  sse_state: SyncSseState;
+  server_version: string | null;
+  protocol_version: number | null;
+  v2_supported: boolean;
+  outbox_pending_count: number;
+  outbox_retry_count: number;
+  conflict_count: number;
+  last_sync_at: string | null;
+  last_error_redacted: string | null;
+  last_server_seq: number;
 }
 
 export interface ProviderField {

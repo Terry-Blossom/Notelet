@@ -29,6 +29,7 @@ import {
   SecretStatus,
   StorageStats,
   SummaryPreset,
+  SyncSseStatusEvent,
   SyncStatusEvent,
   UpdateCheckResult,
 } from '../types';
@@ -80,6 +81,10 @@ interface SettingsViewProps {
   effectiveSourceMode?: AudioSourceMode;
   onSelectSourceMode?: (mode: AudioSourceMode) => Promise<void> | void;
   syncStatus?: SyncStatusEvent | null;
+  sseStatus?: SyncSseStatusEvent | null;
+  conflictCount?: number;
+  onOpenConflicts?: () => void;
+  onConflictsChanged?: () => Promise<void> | void;
   onBeforeSync?: () => Promise<void> | void;
   onSyncSnapshot?: (snapshot: AppDataSnapshot) => void;
   onRefreshAll?: () => Promise<void> | void;
@@ -131,6 +136,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   effectiveSourceMode,
   onSelectSourceMode,
   syncStatus,
+  sseStatus,
+  conflictCount,
+  onOpenConflicts,
+  onConflictsChanged,
   onBeforeSync,
   onSyncSnapshot,
   onRefreshAll,
@@ -1186,7 +1195,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {selectedCloudProvider === 'notelet_server' ? (
                           <div className="stack-sm">
                             <div className="text-muted" style={{ fontSize: '12px' }}>
-                              {t('「設定 ＞ 同期 ＞ Notelet-Server (Tailscale)」に登録したサーバーURLとトークンを使用します。')}
+                              {t('「設定 ＞ 同期 ＞ セルフホストサーバー (Notelet-Server)」に登録したサーバーURLとトークンを使用します。')}
                             </div>
                             <div className="stack-xs">
                               <label className="text-muted" style={{ fontSize: '12px', fontWeight: 600 }}>
@@ -2004,6 +2013,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <SyncSettingsPanel
             settings={settings}
             syncStatus={syncStatus}
+            sseStatus={sseStatus}
+            conflictCount={conflictCount}
+            onOpenConflicts={onOpenConflicts}
+            onConflictsChanged={onConflictsChanged}
             onBeforeSync={onBeforeSync}
             onSyncSnapshot={onSyncSnapshot}
             onConfigSaved={onRefreshAll}

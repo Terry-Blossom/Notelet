@@ -381,7 +381,7 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
     expect(await screen.findByText('別端末から同期されたノート')).toBeInTheDocument();
   });
 
-  it('prevents concurrent sync_now calls between 3s polling and visibilitychange resume', async () => {
+  it('prevents concurrent sync_now calls between 15s fallback polling and visibilitychange resume', async () => {
     vi.useFakeTimers();
     let resolveSync: ((snap: AppDataSnapshot) => void) | null = null;
     const snap: AppDataSnapshot = {
@@ -423,9 +423,9 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
       await Promise.resolve();
     });
 
-    // Advance 3s to trigger polling sync_now (stays in-flight)
+    // Advance 15s to trigger fallback polling sync_now (stays in-flight)
     await act(async () => {
-      vi.advanceTimersByTime(3000);
+      vi.advanceTimersByTime(15000);
       await Promise.resolve();
     });
     expect(syncNowCount).toBe(1);

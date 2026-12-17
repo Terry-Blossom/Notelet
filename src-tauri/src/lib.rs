@@ -49,6 +49,7 @@ struct AppState {
     active_recording_note_id: Arc<Mutex<Option<String>>>,
     sync_protection: Arc<crate::sync::engine::SyncProtectionMap>,
     sync_engine: Arc<SyncEngine>,
+    sse_manager: Arc<crate::sync::sse::SseManager>,
     soniox_ws_tx: Mutex<Option<tokio::sync::mpsc::Sender<asr::SonioxStreamMsg>>>,
     soniox_ws_result: Mutex<Option<tokio::sync::oneshot::Receiver<asr::SonioxRealtimeSessionResult>>>,
 }
@@ -412,6 +413,7 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
         let existing = &data.notes[ix];
         merge_stale_persist_note(existing, &mut note);
         if synced_content_changed(existing, &note) {
+            note.sync.local_rev = existing.sync.local_rev.max(note.sync.local_rev).saturating_add(1);
             if sync_configured(&settings_for_sync) {
                 if note.sync.status == "synced" || note.sync.status == "local" {
                     mark_sync_pending(&mut note);
@@ -424,9 +426,15 @@ fn persist_note(app: &tauri::AppHandle, state: &State<AppState>, mut note: Note)
             } else {
                 clear_sync_retry(&mut note);
             }
+        } else {
+            note.sync.local_rev = existing.sync.local_rev.max(note.sync.local_rev);
+            note.sync.remote_version = existing.sync.remote_version.max(note.sync.remote_version);
         }
-    } else if sync_configured(&settings_for_sync) && note.sync.status == "local" {
-        mark_sync_pending(&mut note);
+    } else {
+        note.sync.local_rev = note.sync.local_rev.max(1);
+        if sync_configured(&settings_for_sync) && note.sync.status == "local" {
+            mark_sync_pending(&mut note);
+        }
     }
 
     let flush_now =
@@ -482,54 +490,122 @@ fn delete_note(app: tauri::AppHandle, state: State<AppState>, note_id: String) -
     Ok(snap)
 }
 
+fn enqueue_entity_delete_outbox(entity_type: &str, entity_id: &str, base_version: Option<u64>) {
+    let now = crate::sync::utc_now_rfc3339();
+    let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+        entity_type: entity_type.to_string(),
+        entity_id: entity_id.to_string(),
+        op: "delete".to_string(),
+        local_rev: 1,
+        base_version,
+        idempotency_key: format!("del:{entity_type}:{entity_id}:{}", uuid::Uuid::new_v4()),
+        retry_count: 0,
+        next_retry_at: None,
+        last_error: None,
+        updated_at: now,
+    });
+}
+
 #[tauri::command]
 fn save_dictionary_entry(
+    app: tauri::AppHandle,
     state: State<AppState>,
-    entry: DictionaryEntry,
+    mut entry: DictionaryEntry,
 ) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let should_sync = sync_configured(&data.settings);
+    if let Some(existing) = data.dictionary.iter().find(|d| d.id == entry.id) {
+        entry.remote_version = existing.remote_version.max(entry.remote_version);
+    }
+    entry.updated_at = crate::sync::utc_now_rfc3339();
     storage::upsert_dictionary(&mut data, entry);
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
 fn delete_dictionary_entry(
+    app: tauri::AppHandle,
     state: State<AppState>,
     entry_id: String,
 ) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let should_sync = sync_configured(&data.settings);
+    let prev_ver = data
+        .dictionary
+        .iter()
+        .find(|d| d.id == entry_id)
+        .map(|d| d.remote_version)
+        .filter(|&v| v > 0);
+    let before = data.dictionary.len();
     data.dictionary.retain(|d| d.id != entry_id);
+    let deleted = data.dictionary.len() < before;
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if deleted && should_sync {
+        enqueue_entity_delete_outbox(crate::sync::v2::ENTITY_DICTIONARY, &entry_id, prev_ver);
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn save_recipe(state: State<AppState>, recipe: Recipe) -> Result<AppDataSnapshot, String> {
+fn save_recipe(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    mut recipe: Recipe,
+) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let should_sync = sync_configured(&data.settings);
     if let Some(existing) = data.recipes.iter_mut().find(|r| r.id == recipe.id) {
+        recipe.remote_version = existing.remote_version.max(recipe.remote_version);
+        recipe.updated_at = crate::sync::utc_now_rfc3339();
         *existing = recipe;
     } else {
+        recipe.updated_at = crate::sync::utc_now_rfc3339();
         data.recipes.push(recipe);
     }
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn save_folder(state: State<AppState>, folder: Folder) -> Result<AppDataSnapshot, String> {
+fn save_folder(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    folder: Folder,
+) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
-    let clean = Folder {
+    let should_sync = sync_configured(&data.settings);
+    let mut clean = Folder {
         is_shared: false,
+        updated_at: crate::sync::utc_now_rfc3339(),
         ..folder
     };
     if let Some(existing) = data.folders.iter_mut().find(|f| f.id == clean.id) {
+        clean.remote_version = existing.remote_version.max(clean.remote_version);
         *existing = clean;
     } else {
         data.folders.push(clean);
     }
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if should_sync {
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -543,13 +619,22 @@ fn delete_folder(
         return Err("既定のスペースは削除できません。".to_string());
     }
     let sync_on = sync_configured(&data.settings);
+    let prev_ver = data
+        .folders
+        .iter()
+        .find(|f| f.id == folder_id)
+        .map(|f| f.remote_version)
+        .filter(|&v| v > 0);
     let now = crate::sync::utc_now_rfc3339();
     let mut moved_any = false;
+    let before = data.folders.len();
     data.folders.retain(|f| f.id != folder_id);
+    let removed_folder = data.folders.len() < before;
     for note in data.notes.iter_mut() {
         if note.folder_id == folder_id {
             note.folder_id = "personal".to_string();
             bump_monotonic_updated_at(&mut note.updated_at, &now);
+            note.sync.local_rev = note.sync.local_rev.saturating_add(1);
             if sync_on {
                 mark_sync_pending(note);
             } else if note.sync.status == "synced" {
@@ -565,29 +650,69 @@ fn delete_folder(
     let snap = data.clone();
     drop(data);
     storage::flush_snapshot_sync();
-    if moved_any && sync_on {
+    if removed_folder && sync_on {
+        enqueue_entity_delete_outbox(crate::sync::v2::ENTITY_FOLDER, &folder_id, prev_ver);
+    }
+    if (moved_any || removed_folder) && sync_on {
         schedule_sync_after_change(&app);
     }
     Ok(snap)
 }
 
 #[tauri::command]
-fn clear_chat_history(state: State<AppState>) -> Result<AppDataSnapshot, String> {
+fn clear_chat_history(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let sync_on = sync_configured(&data.settings);
+    let removed_ids: Vec<String> = data.chat_history.iter().map(|h| h.id.clone()).collect();
     data.chat_history.clear();
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if sync_on && !removed_ids.is_empty() {
+        for id in removed_ids {
+            enqueue_entity_delete_outbox(
+                crate::sync::v2::ENTITY_CHAT,
+                &format!("history:{id}"),
+                None,
+            );
+        }
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
 fn delete_chat_history_items(
+    app: tauri::AppHandle,
     state: State<AppState>,
     item_ids: Vec<String>,
 ) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let sync_on = sync_configured(&data.settings);
+    let removed_ids: Vec<String> = data
+        .chat_history
+        .iter()
+        .filter(|item| item_ids.contains(&item.id))
+        .map(|item| item.id.clone())
+        .collect();
     data.chat_history.retain(|item| !item_ids.contains(&item.id));
     storage::save_snapshot(&data)?;
-    Ok(data.clone())
+    let snap = data.clone();
+    drop(data);
+    if sync_on && !removed_ids.is_empty() {
+        for id in removed_ids {
+            enqueue_entity_delete_outbox(
+                crate::sync::v2::ENTITY_CHAT,
+                &format!("history:{id}"),
+                None,
+            );
+        }
+        schedule_sync_after_change(&app);
+    }
+    Ok(snap)
 }
 
 fn note_chat_sessions_for(
@@ -673,12 +798,27 @@ fn save_popup_chat_sessions(
     sessions: Vec<models::PopupChatSession>,
 ) -> Result<AppDataSnapshot, String> {
     let mut data = lock_data(state.inner());
+    let next_ids: std::collections::HashSet<String> =
+        sessions.iter().take(100).map(|s| s.id.clone()).collect();
+    let removed_ids: Vec<String> = data
+        .popup_chat_sessions
+        .iter()
+        .filter(|s| !next_ids.contains(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
     apply_popup_chat_sessions_update(&mut data, sessions);
     storage::save_snapshot(&data)?;
     let should_sync = sync_configured(&data.settings);
     let snap = data.clone();
     drop(data);
     if should_sync {
+        for id in removed_ids {
+            enqueue_entity_delete_outbox(
+                crate::sync::v2::ENTITY_CHAT,
+                &format!("popup:{id}"),
+                None,
+            );
+        }
         schedule_sync_after_change(&app);
     }
     Ok(snap)
@@ -3008,6 +3148,7 @@ fn apply_sync_settings(
 // フラットに送る。Tauri が cloudOnlyMode → cloud_only_mode に対応付ける。
 #[tauri::command]
 fn sync_set_config(
+    app: tauri::AppHandle,
     state: State<AppState>,
     provider: String,
     values: BTreeMap<String, String>,
@@ -3030,9 +3171,11 @@ fn sync_set_config(
         }
     }
     storage::save_snapshot(&data)?;
-    // 接続先やプロバイダ変更時に古いカーソル・スキーマ初期化キャッシュをリセットする。
+    drop(data);
+    // 接続先やプロバイダ変更時に古いカーソル・スキーマ初期化キャッシュ・handshake キャッシュをリセットする。
     let _ = storage::kv_delete("sync_cursor");
     crate::sync::engine::invalidate_schema_cache();
+    state.sse_manager.start_or_restart(app);
     Ok(())
 }
 
@@ -3045,6 +3188,567 @@ async fn sync_test_connection(state: State<'_, AppState>) -> Result<(), String> 
     let provider = crate::sync::engine::build_provider(&settings)?
         .ok_or_else(|| "同期プロバイダが未設定です。".to_string())?;
     provider.test_connection().await
+}
+
+fn active_tailscale_url_and_token(settings: &AppSettings) -> (Option<String>, String) {
+    if crate::sync::normalize_provider_id(&settings.sync_provider)
+        != crate::sync::tailscale::PROVIDER_ID
+    {
+        return (None, String::new());
+    }
+    let url = settings
+        .sync_values
+        .get("server_url")
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let token = crate::sync::load_provider_secrets(crate::sync::tailscale::PROVIDER_ID)
+        .ok()
+        .and_then(|(m, _)| m.get("auth_token").cloned())
+        .unwrap_or_default();
+    (url, token)
+}
+
+#[tauri::command]
+async fn test_sync_connection_detail(
+    state: State<'_, AppState>,
+) -> Result<models::SyncHandshakeInfo, String> {
+    let settings = {
+        let data = lock_data(state.inner());
+        data.settings.clone()
+    };
+    let provider_id = crate::sync::normalize_provider_id(&settings.sync_provider);
+    if provider_id == "none" {
+        return Err("同期プロバイダが未設定です。".to_string());
+    }
+    if provider_id == crate::sync::tailscale::PROVIDER_ID {
+        let (secret_values, _) = crate::sync::load_provider_secrets(&provider_id)?;
+        let ts = crate::sync::tailscale::TailscaleServerProvider::from_config(
+            &settings.sync_values,
+            &secret_values,
+        )?;
+        match crate::sync::v2::handshake(&ts).await? {
+            Some(info) => {
+                crate::sync::v2::record_cached_handshake(ts.base_url(), info.clone());
+                return Ok(info);
+            }
+            None => {
+                use crate::sync::SyncProvider;
+                ts.test_connection().await?;
+                let fallback = models::SyncHandshakeInfo {
+                    v2_supported: false,
+                    protocol_version: 1,
+                    server_version: "legacy".to_string(),
+                    auth_ok: true,
+                    ..Default::default()
+                };
+                crate::sync::v2::record_cached_handshake(ts.base_url(), fallback.clone());
+                return Ok(fallback);
+            }
+        }
+    }
+    let provider = crate::sync::engine::build_provider(&settings)?
+        .ok_or_else(|| "同期プロバイダが未設定です。".to_string())?;
+    provider.test_connection().await?;
+    Ok(models::SyncHandshakeInfo {
+        v2_supported: false,
+        protocol_version: 1,
+        server_version: provider.info().name,
+        auth_ok: true,
+        ..Default::default()
+    })
+}
+
+#[tauri::command]
+fn get_sync_diagnostics(state: State<AppState>) -> Result<models::SyncDiagnostics, String> {
+    let settings = lock_data(state.inner()).settings.clone();
+    let sse = state.sse_manager.status();
+    let (base_url_opt, auth_token) = active_tailscale_url_and_token(&settings);
+    let cached_hs = base_url_opt
+        .as_deref()
+        .and_then(crate::sync::v2::get_cached_handshake);
+    let last_server_seq = base_url_opt
+        .as_deref()
+        .and_then(|u| storage::get_last_server_seq(u).ok())
+        .unwrap_or(0);
+    let (outbox_pending_count, outbox_retry_count) = storage::count_outbox().unwrap_or((0, 0));
+    let conflict_count = storage::count_sync_conflicts().unwrap_or(0);
+    let last_sync_at = storage::kv_get("last_sync_at")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let last_error_redacted = storage::kv_get("last_sync_error")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| crate::sync::redact_secret(&s, &auth_token));
+
+    Ok(models::SyncDiagnostics {
+        sse_state: sse.state,
+        server_version: sse.server_version.or_else(|| {
+            cached_hs
+                .as_ref()
+                .map(|h| h.server_version.clone())
+                .filter(|s| !s.is_empty())
+        }),
+        protocol_version: cached_hs
+            .as_ref()
+            .map(|h| h.protocol_version)
+            .filter(|&v| v > 0),
+        v2_supported: cached_hs.as_ref().is_some_and(|h| h.v2_supported),
+        outbox_pending_count,
+        outbox_retry_count,
+        conflict_count,
+        last_sync_at,
+        last_error_redacted,
+        last_server_seq,
+    })
+}
+
+#[tauri::command]
+fn list_sync_conflicts() -> Result<Vec<models::SyncConflictRecord>, String> {
+    storage::list_sync_conflicts()
+}
+
+fn apply_conflict_resolution(
+    data: &mut AppDataSnapshot,
+    conflict: &models::SyncConflictRecord,
+    strategy: &str,
+) -> Result<(), String> {
+    use crate::sync::v2::{
+        bump_timestamp_after, delete_note_base, remote_payload_to_note, save_note_base,
+        ENTITY_CHAT, ENTITY_DICTIONARY, ENTITY_FOLDER, ENTITY_NOTE, ENTITY_RECIPE,
+    };
+
+    if !matches!(strategy, "keep_local" | "use_remote" | "keep_both") {
+        return Err(format!("不正な競合解決戦略です: {strategy}"));
+    }
+
+    let remote_val: serde_json::Value =
+        serde_json::from_str(&conflict.remote_payload).unwrap_or_else(|_| serde_json::json!({}));
+    let remote_deleted = conflict.reason == "remote_deleted"
+        || remote_val
+            .get("deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let now = crate::sync::utc_now_rfc3339();
+
+    match conflict.entity_type.as_str() {
+        ENTITY_NOTE => {
+            let local_idx = data.notes.iter().position(|n| n.id == conflict.entity_id);
+            match strategy {
+                "keep_local" => {
+                    let Some(idx) = local_idx else {
+                        return Err("対象のローカルノートが見つかりません。".to_string());
+                    };
+                    let note = &mut data.notes[idx];
+                    let next_rev = note.sync.local_rev.saturating_add(1);
+                    note.sync.remote_version = conflict.server_version;
+                    note.sync.local_rev = next_rev;
+                    note.sync.status = "pending".to_string();
+                    note.sync.error = None;
+                    clear_sync_retry(note);
+                    note.updated_at =
+                        bump_timestamp_after(&note.updated_at, &conflict.remote_updated_at);
+                    if !remote_deleted {
+                        let rem = remote_payload_to_note(
+                            &conflict.entity_id,
+                            &conflict.remote_updated_at,
+                            &remote_val,
+                            None,
+                        );
+                        let _ = save_note_base(&rem);
+                    }
+                    let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+                        entity_type: ENTITY_NOTE.to_string(),
+                        entity_id: note.id.clone(),
+                        op: "upsert".to_string(),
+                        local_rev: next_rev,
+                        base_version: Some(conflict.server_version),
+                        idempotency_key: format!(
+                            "note:{}:{}:{}",
+                            note.id,
+                            next_rev,
+                            uuid::Uuid::new_v4()
+                        ),
+                        retry_count: 0,
+                        next_retry_at: None,
+                        last_error: None,
+                        updated_at: note.updated_at.clone(),
+                    });
+                }
+                "use_remote" => {
+                    if remote_deleted {
+                        storage::delete_note(data, &conflict.entity_id);
+                        if let Some(tomb) = data
+                            .deleted_notes
+                            .iter_mut()
+                            .find(|d| d.note_id == conflict.entity_id)
+                        {
+                            tomb.synced = true;
+                        }
+                        let _ = delete_note_base(&conflict.entity_id);
+                    } else {
+                        let fallback = local_idx.map(|i| &data.notes[i]);
+                        let mut rem = remote_payload_to_note(
+                            &conflict.entity_id,
+                            &conflict.remote_updated_at,
+                            &remote_val,
+                            fallback,
+                        );
+                        if let Some(existing) = fallback {
+                            rem.audio_path = existing.audio_path.clone();
+                            rem.audio_encrypted = existing.audio_encrypted;
+                            rem.storage_mode = existing.storage_mode.clone();
+                        }
+                        rem.sync.remote_version = conflict.server_version;
+                        rem.sync.status = "synced".to_string();
+                        rem.sync.error = None;
+                        rem.sync.last_synced_at = Some(if conflict.remote_updated_at.is_empty() {
+                            now.clone()
+                        } else {
+                            conflict.remote_updated_at.clone()
+                        });
+                        clear_sync_retry(&mut rem);
+                        let _ = save_note_base(&rem);
+                        storage::upsert_note(data, rem);
+                    }
+                    let _ = storage::remove_outbox(ENTITY_NOTE, &conflict.entity_id);
+                }
+                "keep_both" => {
+                    if let Some(idx) = local_idx {
+                        let mut copy = data.notes[idx].clone();
+                        copy.id = uuid::Uuid::new_v4().to_string();
+                        copy.title = format!("{} (競合コピー)", copy.title);
+                        copy.created_at = now.clone();
+                        copy.updated_at = now.clone();
+                        copy.audio_path = None;
+                        copy.audio_encrypted = false;
+                        copy.storage_mode = "local".to_string();
+                        copy.sync = models::SyncState {
+                            status: "pending".to_string(),
+                            local_rev: 1,
+                            remote_version: 0,
+                            ..Default::default()
+                        };
+                        let copy_id = copy.id.clone();
+                        let copy_updated = copy.updated_at.clone();
+                        data.notes.insert(0, copy);
+                        let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+                            entity_type: ENTITY_NOTE.to_string(),
+                            entity_id: copy_id.clone(),
+                            op: "upsert".to_string(),
+                            local_rev: 1,
+                            base_version: None,
+                            idempotency_key: format!("note:{copy_id}:1:{}", uuid::Uuid::new_v4()),
+                            retry_count: 0,
+                            next_retry_at: None,
+                            last_error: None,
+                            updated_at: copy_updated,
+                        });
+                    }
+                    apply_conflict_resolution(data, conflict, "use_remote")?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        ENTITY_FOLDER => {
+            if strategy == "keep_local" {
+                let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+                    entity_type: ENTITY_FOLDER.to_string(),
+                    entity_id: conflict.entity_id.clone(),
+                    op: "upsert".to_string(),
+                    local_rev: 1,
+                    base_version: Some(conflict.server_version),
+                    idempotency_key: format!(
+                        "folder:{}:{}",
+                        conflict.entity_id,
+                        uuid::Uuid::new_v4()
+                    ),
+                    retry_count: 0,
+                    next_retry_at: None,
+                    last_error: None,
+                    updated_at: now,
+                });
+            } else {
+                if strategy == "keep_both" {
+                    if let Some(orig) =
+                        data.folders.iter().find(|f| f.id == conflict.entity_id).cloned()
+                    {
+                        let copy_id = format!("folder-{}", uuid::Uuid::new_v4());
+                        data.folders.push(Folder {
+                            id: copy_id.clone(),
+                            name: format!("{} (競合コピー)", orig.name),
+                            is_shared: false,
+                            permission: orig.permission,
+                            updated_at: now.clone(),
+                            remote_version: 0,
+                        });
+                        let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+                            entity_type: ENTITY_FOLDER.to_string(),
+                            entity_id: copy_id.clone(),
+                            op: "upsert".to_string(),
+                            local_rev: 1,
+                            base_version: None,
+                            idempotency_key: format!("folder:{copy_id}:{}", uuid::Uuid::new_v4()),
+                            retry_count: 0,
+                            next_retry_at: None,
+                            last_error: None,
+                            updated_at: now.clone(),
+                        });
+                    }
+                }
+                let ch = crate::sync::v2::V2PulledChange {
+                    server_seq: 0,
+                    entity_type: ENTITY_FOLDER.to_string(),
+                    id: conflict.entity_id.clone(),
+                    version: conflict.server_version,
+                    deleted: remote_deleted,
+                    updated_at: conflict.remote_updated_at.clone(),
+                    device_id: String::new(),
+                    payload: remote_val,
+                };
+                crate::sync::v2::apply_v2_folder_change(&mut data.folders, &ch);
+                let _ = storage::remove_outbox(ENTITY_FOLDER, &conflict.entity_id);
+            }
+        }
+        ENTITY_RECIPE => {
+            if strategy == "keep_local" {
+                let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+                    entity_type: ENTITY_RECIPE.to_string(),
+                    entity_id: conflict.entity_id.clone(),
+                    op: "upsert".to_string(),
+                    local_rev: 1,
+                    base_version: Some(conflict.server_version),
+                    idempotency_key: format!(
+                        "recipe:{}:{}",
+                        conflict.entity_id,
+                        uuid::Uuid::new_v4()
+                    ),
+                    retry_count: 0,
+                    next_retry_at: None,
+                    last_error: None,
+                    updated_at: now,
+                });
+            } else {
+                if strategy == "keep_both" {
+                    if let Some(orig) =
+                        data.recipes.iter().find(|r| r.id == conflict.entity_id).cloned()
+                    {
+                        let copy_id = format!("recipe-{}", uuid::Uuid::new_v4());
+                        data.recipes.push(Recipe {
+                            id: copy_id,
+                            name: format!("{} (競合コピー)", orig.name),
+                            description: orig.description,
+                            prompt: orig.prompt,
+                            is_builtin: false,
+                            updated_at: now.clone(),
+                            remote_version: 0,
+                        });
+                    }
+                }
+                let ch = crate::sync::v2::V2PulledChange {
+                    server_seq: 0,
+                    entity_type: ENTITY_RECIPE.to_string(),
+                    id: conflict.entity_id.clone(),
+                    version: conflict.server_version,
+                    deleted: remote_deleted,
+                    updated_at: conflict.remote_updated_at.clone(),
+                    device_id: String::new(),
+                    payload: remote_val,
+                };
+                crate::sync::v2::apply_v2_recipe_change(&mut data.recipes, &ch);
+                let _ = storage::remove_outbox(ENTITY_RECIPE, &conflict.entity_id);
+            }
+        }
+        ENTITY_DICTIONARY => {
+            if strategy == "keep_local" {
+                let _ = storage::enqueue_outbox(&models::SyncOutboxEntry {
+                    entity_type: ENTITY_DICTIONARY.to_string(),
+                    entity_id: conflict.entity_id.clone(),
+                    op: "upsert".to_string(),
+                    local_rev: 1,
+                    base_version: Some(conflict.server_version),
+                    idempotency_key: format!(
+                        "dict:{}:{}",
+                        conflict.entity_id,
+                        uuid::Uuid::new_v4()
+                    ),
+                    retry_count: 0,
+                    next_retry_at: None,
+                    last_error: None,
+                    updated_at: now,
+                });
+            } else {
+                if strategy == "keep_both" {
+                    if let Some(orig) = data
+                        .dictionary
+                        .iter()
+                        .find(|d| d.id == conflict.entity_id)
+                        .cloned()
+                    {
+                        let copy_id = uuid::Uuid::new_v4().to_string();
+                        data.dictionary.push(DictionaryEntry {
+                            id: copy_id,
+                            term: format!("{} (競合コピー)", orig.term),
+                            reading: orig.reading,
+                            note: orig.note,
+                            scope: orig.scope,
+                            updated_at: now.clone(),
+                            remote_version: 0,
+                        });
+                    }
+                }
+                let ch = crate::sync::v2::V2PulledChange {
+                    server_seq: 0,
+                    entity_type: ENTITY_DICTIONARY.to_string(),
+                    id: conflict.entity_id.clone(),
+                    version: conflict.server_version,
+                    deleted: remote_deleted,
+                    updated_at: conflict.remote_updated_at.clone(),
+                    device_id: String::new(),
+                    payload: remote_val,
+                };
+                crate::sync::v2::apply_v2_dictionary_change(&mut data.dictionary, &ch);
+                let _ = storage::remove_outbox(ENTITY_DICTIONARY, &conflict.entity_id);
+            }
+        }
+        ENTITY_CHAT => {
+            let ch = crate::sync::v2::V2PulledChange {
+                server_seq: 0,
+                entity_type: ENTITY_CHAT.to_string(),
+                id: conflict.entity_id.clone(),
+                version: conflict.server_version,
+                deleted: remote_deleted,
+                updated_at: conflict.remote_updated_at.clone(),
+                device_id: String::new(),
+                payload: remote_val,
+            };
+            if strategy != "keep_local" {
+                crate::sync::v2::apply_v2_chat_change(
+                    &mut data.chat_history,
+                    &mut data.popup_chat_sessions,
+                    &ch,
+                );
+                let _ = storage::remove_outbox(ENTITY_CHAT, &conflict.entity_id);
+            }
+        }
+        other => {
+            return Err(format!("未対応の競合エンティティ種別です: {other}"));
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn resolve_sync_conflict(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    conflict_id: String,
+    strategy: String,
+) -> Result<AppDataSnapshot, String> {
+    let conflict = storage::get_sync_conflict(&conflict_id)?
+        .ok_or_else(|| "指定された競合レコードが見つかりません。".to_string())?;
+    let mut data = lock_data(state.inner());
+    apply_conflict_resolution(&mut data, &conflict, &strategy)?;
+    storage::delete_sync_conflict(&conflict_id)?;
+    storage::append_audit(
+        &mut data,
+        "sync_conflict_resolved",
+        &format!("conflict_id={conflict_id} strategy={strategy}"),
+    );
+    storage::save_snapshot(&data)?;
+    let snap = data.clone();
+    drop(data);
+    storage::flush_snapshot_sync();
+    schedule_sync_after_change(&app);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn force_full_resync(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppDataSnapshot, String> {
+    let _ = resolve_effective_active_recording_note_id(
+        &state.active_recording_note_id,
+        &state.audio,
+    );
+    let data = Arc::clone(&state.data);
+    let active_rec = Arc::clone(&state.active_recording_note_id);
+    let sync_protection = Arc::clone(&state.sync_protection);
+    let (settings, device_id, device_name) = {
+        let mut guard = lock_data(state.inner());
+        let dev = ensure_settings_device_id(&mut guard.settings);
+        (guard.settings.clone(), dev, local_device_name())
+    };
+    let (base_url_opt, _) = active_tailscale_url_and_token(&settings);
+    if let Some(ref base_url) = base_url_opt {
+        let _ = storage::reset_last_server_seq(base_url);
+        let _ = crate::sync::v2::clear_entity_meta_map(base_url);
+    }
+    let _ = storage::kv_delete("sync_cursor");
+    let _ = storage::kv_delete("last_pushed_chats_fp");
+    crate::sync::engine::invalidate_schema_cache();
+    run_sync_and_emit(
+        app,
+        data,
+        Some(active_rec),
+        Some(sync_protection),
+        device_id,
+        device_name,
+        true,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn retry_failed_sync(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppDataSnapshot, String> {
+    let _ = resolve_effective_active_recording_note_id(
+        &state.active_recording_note_id,
+        &state.audio,
+    );
+    let data = Arc::clone(&state.data);
+    let active_rec = Arc::clone(&state.active_recording_note_id);
+    let sync_protection = Arc::clone(&state.sync_protection);
+    let (device_id, device_name) = {
+        let mut guard = lock_data(state.inner());
+        let mut changed = false;
+        for note in &mut guard.notes {
+            if note.sync.status == "failed" {
+                note.sync.status = "pending".to_string();
+                clear_sync_retry(note);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = storage::save_snapshot(&guard);
+        }
+        (
+            ensure_settings_device_id(&mut guard.settings),
+            local_device_name(),
+        )
+    };
+    let _ = storage::reset_all_outbox_retries();
+    run_sync_and_emit(
+        app,
+        data,
+        Some(active_rec),
+        Some(sync_protection),
+        device_id,
+        device_name,
+        false,
+    )
+    .await
+}
+
+#[tauri::command]
+fn restart_sync_sse(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    state.sse_manager.start_or_restart(app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -3816,6 +4520,7 @@ pub fn run() {
         active_recording_note_id: Arc::new(Mutex::new(None)),
         sync_protection: Arc::new(crate::sync::engine::SyncProtectionMap::new()),
         sync_engine: Arc::clone(&sync_engine),
+        sse_manager: Arc::new(crate::sync::sse::SseManager::new()),
         soniox_ws_tx: Mutex::new(None),
         soniox_ws_result: Mutex::new(None),
     };
@@ -3885,7 +4590,10 @@ pub fn run() {
             let sync_data = app.state::<AppState>().data.clone();
             let sync_active_rec = app.state::<AppState>().active_recording_note_id.clone();
             let sync_protection = app.state::<AppState>().sync_protection.clone();
-            // 省電力のため 60 秒定期ポーリングは廃止し、起動時・編集デバウンス・手動同期・画面復帰時のイベント駆動同期のみ行う。
+            // 省電力のため 60 秒定期ポーリングは廃止し、起動時・編集デバウンス・手動同期・画面復帰時および SSE のイベント駆動同期のみ行う。
+            app.state::<AppState>()
+                .sse_manager
+                .start_or_restart(app_handle.clone());
             tauri::async_runtime::spawn({
                 let app_handle = app_handle.clone();
                 let sync_data = Arc::clone(&sync_data);
@@ -4126,6 +4834,13 @@ pub fn run() {
             sync_get_config,
             sync_set_config,
             sync_test_connection,
+            test_sync_connection_detail,
+            get_sync_diagnostics,
+            list_sync_conflicts,
+            resolve_sync_conflict,
+            force_full_resync,
+            retry_failed_sync,
+            restart_sync_sse,
             sync_now,
             fetch_cloud_note_content,
             notion_import_search,
@@ -4162,6 +4877,7 @@ pub fn run() {
         .expect("Notelet のビルド中にエラーが発生しました")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                app_handle.state::<AppState>().sse_manager.stop();
                 app_handle
                     .state::<AppState>()
                     .recording_notification
@@ -4557,6 +5273,8 @@ mod tests {
                 "error",
                 "retry_count",
                 "next_retry_at",
+                "remote_version",
+                "local_rev",
             ],
         );
         assert_json_keys(
@@ -5164,5 +5882,114 @@ mod tests {
                 "expected rejected key: {blocked:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_sync_conflict_supports_keep_local_use_remote_and_keep_both() {
+        let dir = std::env::temp_dir().join(format!("notelet-resolve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("NOTELET_DATA_DIR", &dir);
+
+        let make_note = |id: &str, title: &str, manual: &str| Note {
+            id: id.to_string(),
+            title: title.to_string(),
+            created_at: "2026-12-17T01:00:00.000Z".to_string(),
+            updated_at: "2026-12-17T01:00:00.000Z".to_string(),
+            duration_sec: 10,
+            folder_id: "personal".to_string(),
+            tags: Vec::new(),
+            participants: Vec::new(),
+            manual_notes: manual.to_string(),
+            segments: Vec::new(),
+            summary: String::new(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            follow_up_draft: String::new(),
+            asr_model_id: String::new(),
+            asr_provider_label: String::new(),
+            language: "ja".to_string(),
+            diarization_supported: false,
+            sync: models::SyncState {
+                status: "conflict".to_string(),
+                remote_version: 5,
+                local_rev: 2,
+                ..Default::default()
+            },
+            audio_path: None,
+            audio_encrypted: false,
+            storage_mode: "local".to_string(),
+            pinned: false,
+            summary_history: Vec::new(),
+            transcribe_pending: false,
+            remote_recording: None,
+            imported_notion_page_id: None,
+        };
+
+        let make_snap = |note: Note| AppDataSnapshot {
+            notes: vec![note],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: AppSettings::default(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+
+        let conflict = models::SyncConflictRecord {
+            id: "note:n1".to_string(),
+            entity_type: "note".to_string(),
+            entity_id: "n1".to_string(),
+            reason: "version_mismatch".to_string(),
+            server_version: 5,
+            local_payload: serde_json::to_string(&make_note("n1", "ローカル", "ローカル本文")).unwrap(),
+            remote_payload: serde_json::to_string(&make_note("n1", "サーバー", "サーバー本文")).unwrap(),
+            local_updated_at: "2026-12-17T01:00:00.000Z".to_string(),
+            remote_updated_at: "2026-12-17T01:05:00.000Z".to_string(),
+            created_at: "2026-12-17T01:06:00.000Z".to_string(),
+        };
+
+        // 1. keep_local
+        let mut s_local = make_snap(make_note("n1", "ローカル", "ローカル本文"));
+        apply_conflict_resolution(&mut s_local, &conflict, "keep_local").unwrap();
+        assert_eq!(s_local.notes.len(), 1);
+        assert_eq!(s_local.notes[0].title, "ローカル");
+        assert_eq!(s_local.notes[0].manual_notes, "ローカル本文");
+        assert_eq!(s_local.notes[0].sync.status, "pending");
+        assert_eq!(s_local.notes[0].sync.remote_version, 5);
+        assert_eq!(s_local.notes[0].sync.local_rev, 3);
+        let ob = storage::get_outbox_entry("note", "n1").unwrap().unwrap();
+        assert_eq!(ob.base_version, Some(5));
+
+        // 2. use_remote
+        let mut s_remote = make_snap(make_note("n1", "ローカル", "ローカル本文"));
+        apply_conflict_resolution(&mut s_remote, &conflict, "use_remote").unwrap();
+        assert_eq!(s_remote.notes.len(), 1);
+        assert_eq!(s_remote.notes[0].title, "サーバー");
+        assert_eq!(s_remote.notes[0].manual_notes, "サーバー本文");
+        assert_eq!(s_remote.notes[0].sync.status, "synced");
+        assert_eq!(s_remote.notes[0].sync.remote_version, 5);
+        assert!(storage::get_outbox_entry("note", "n1").unwrap().is_none());
+
+        // 3. keep_both
+        let mut s_both = make_snap(make_note("n1", "ローカル", "ローカル本文"));
+        apply_conflict_resolution(&mut s_both, &conflict, "keep_both").unwrap();
+        assert_eq!(s_both.notes.len(), 2);
+        let copy = s_both.notes.iter().find(|n| n.id != "n1").unwrap();
+        let orig = s_both.notes.iter().find(|n| n.id == "n1").unwrap();
+        assert_eq!(copy.title, "ローカル (競合コピー)");
+        assert_eq!(copy.manual_notes, "ローカル本文");
+        assert_eq!(copy.sync.status, "pending");
+        assert_eq!(orig.title, "サーバー");
+        assert_eq!(orig.manual_notes, "サーバー本文");
+        assert_eq!(orig.sync.status, "synced");
+
+        // 4. invalid strategy rejected
+        assert!(apply_conflict_resolution(&mut s_both, &conflict, "invalid").is_err());
+
+        storage::close_cached_db();
+        std::env::remove_var("NOTELET_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

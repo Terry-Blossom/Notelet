@@ -12,7 +12,7 @@ pub const PROVIDER_ID: &str = "tailscale";
 pub fn provider_info() -> ProviderInfo {
     ProviderInfo {
         id: PROVIDER_ID.to_string(),
-        name: "Notelet-Server (Tailscale)".to_string(),
+        name: "セルフホストサーバー (Notelet-Server)".to_string(),
         fields: vec![
             ProviderField {
                 key: "server_url".to_string(),
@@ -32,9 +32,9 @@ pub fn provider_info() -> ProviderInfo {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-const PUSH_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(45);
 const RETRY_BACKOFF: Duration = Duration::from_millis(300);
-const PUSH_CHUNK_SIZE: usize = 10;
+pub(crate) const PUSH_CHUNK_SIZE: usize = 10;
 
 fn build_tailscale_client(timeout: Duration, no_proxy: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
@@ -44,6 +44,17 @@ fn build_tailscale_client(timeout: Duration, no_proxy: bool) -> reqwest::Client 
         .tcp_keepalive(Some(Duration::from_secs(60)))
         .pool_max_idle_per_host(4)
         .gzip(true);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub(crate) fn build_sse_client(no_proxy: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(Duration::from_secs(30)));
     if no_proxy {
         builder = builder.no_proxy();
     }
@@ -88,11 +99,19 @@ impl TailscaleServerProvider {
         })
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn no_proxy(&self) -> bool {
+        self.no_proxy
+    }
+
     fn build_fresh_client(&self) -> reqwest::Client {
         build_tailscale_client(DEFAULT_TIMEOUT, self.no_proxy)
     }
 
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    pub(crate) fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.auth_token.is_empty() {
             req
         } else {
@@ -100,7 +119,7 @@ impl TailscaleServerProvider {
         }
     }
 
-    fn sanitize(&self, msg: String) -> String {
+    pub(crate) fn sanitize(&self, msg: String) -> String {
         if self.auth_token.is_empty() {
             msg
         } else {
@@ -108,11 +127,11 @@ impl TailscaleServerProvider {
         }
     }
 
-    fn format_reqwest_error(&self, prefix: &str, err: &reqwest::Error) -> String {
+    pub(crate) fn format_reqwest_error(&self, prefix: &str, err: &reqwest::Error) -> String {
         self.sanitize(crate::asr::format_reqwest_error(prefix, err))
     }
 
-    async fn send_with_retry<F>(&self, mut make_req: F) -> Result<reqwest::Response, reqwest::Error>
+    pub(crate) async fn send_with_retry<F>(&self, mut make_req: F) -> Result<reqwest::Response, reqwest::Error>
     where
         F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
     {
@@ -602,7 +621,7 @@ fn is_safe_note_path_segment(id: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -644,7 +663,7 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_http_server(
+    pub(crate) async fn spawn_mock_http_server(
         responses: Vec<(&'static str, String)>,
     ) -> (
         std::net::SocketAddr,
@@ -712,11 +731,18 @@ mod tests {
         (addr, captured)
     }
 
-    fn localhost_provider(addr: std::net::SocketAddr) -> TailscaleServerProvider {
+    pub(crate) fn localhost_provider(addr: std::net::SocketAddr) -> TailscaleServerProvider {
+        localhost_provider_with_token(addr, "")
+    }
+
+    pub(crate) fn localhost_provider_with_token(
+        addr: std::net::SocketAddr,
+        token: &str,
+    ) -> TailscaleServerProvider {
         TailscaleServerProvider {
             client: build_tailscale_client(Duration::from_secs(5), true),
             base_url: format!("http://{addr}"),
-            auth_token: String::new(),
+            auth_token: token.to_string(),
             no_proxy: true,
         }
     }

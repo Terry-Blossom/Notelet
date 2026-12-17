@@ -1,6 +1,6 @@
 use crate::models::{
     AppDataSnapshot, AppSettings, AuditEvent, ChatHistoryItem, DeletedNoteRecord, DictionaryEntry,
-    Folder, Note, PopupChatSession, Recipe,
+    Folder, Note, PopupChatSession, Recipe, SyncConflictRecord, SyncOutboxEntry,
 };
 use crate::secrets;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -239,7 +239,34 @@ fn open_db_at(path: &Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS kv (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS sync_outbox (
+             entity_type TEXT NOT NULL,
+             entity_id TEXT NOT NULL,
+             op TEXT NOT NULL,
+             local_rev INTEGER NOT NULL DEFAULT 0,
+             base_version INTEGER,
+             idempotency_key TEXT NOT NULL,
+             retry_count INTEGER NOT NULL DEFAULT 0,
+             next_retry_at TEXT,
+             last_error TEXT,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (entity_type, entity_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_sync_outbox_next_retry ON sync_outbox (next_retry_at);
+         CREATE TABLE IF NOT EXISTS sync_conflicts (
+             id TEXT PRIMARY KEY,
+             entity_type TEXT NOT NULL,
+             entity_id TEXT NOT NULL,
+             reason TEXT NOT NULL,
+             server_version INTEGER NOT NULL,
+             local_payload TEXT NOT NULL,
+             remote_payload TEXT NOT NULL,
+             local_updated_at TEXT NOT NULL,
+             remote_updated_at TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_conflicts_entity ON sync_conflicts (entity_type, entity_id);",
     )
     .map_err(|e| format!("SQLite スキーマ初期化に失敗: {e}"))?;
     Ok(conn)
@@ -305,6 +332,329 @@ pub fn kv_delete(key: &str) -> Result<(), String> {
     })
 }
 
+pub fn server_url_hash(base_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub fn server_seq_kv_key(base_url: &str) -> String {
+    format!("last_server_seq:{}", server_url_hash(base_url))
+}
+
+pub fn get_last_server_seq(base_url: &str) -> Result<i64, String> {
+    let key = server_seq_kv_key(base_url);
+    Ok(kv_get(&key)?
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|seq| *seq >= 0)
+        .unwrap_or(0))
+}
+
+pub fn set_last_server_seq(base_url: &str, seq: i64) -> Result<(), String> {
+    let key = server_seq_kv_key(base_url);
+    kv_set(&key, &seq.max(0).to_string())
+}
+
+pub fn reset_last_server_seq(base_url: &str) -> Result<(), String> {
+    let key = server_seq_kv_key(base_url);
+    kv_delete(&key)
+}
+
+pub fn enqueue_outbox(entry: &SyncOutboxEntry) -> Result<(), String> {
+    let base_version_i64 = entry.base_version.map(|v| v as i64);
+    let local_rev_i64 = entry.local_rev as i64;
+    with_db(|conn| {
+        conn.execute(
+            "INSERT INTO sync_outbox (
+                 entity_type, entity_id, op, local_rev, base_version,
+                 idempotency_key, retry_count, next_retry_at, last_error, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+                 idempotency_key = CASE
+                     WHEN sync_outbox.op = excluded.op
+                      AND sync_outbox.local_rev = excluded.local_rev
+                      AND sync_outbox.base_version IS excluded.base_version
+                     THEN sync_outbox.idempotency_key
+                     ELSE excluded.idempotency_key
+                 END,
+                 retry_count = CASE
+                     WHEN sync_outbox.op = excluded.op
+                      AND sync_outbox.local_rev = excluded.local_rev
+                      AND sync_outbox.base_version IS excluded.base_version
+                     THEN sync_outbox.retry_count
+                     ELSE excluded.retry_count
+                 END,
+                 next_retry_at = CASE
+                     WHEN sync_outbox.op = excluded.op
+                      AND sync_outbox.local_rev = excluded.local_rev
+                      AND sync_outbox.base_version IS excluded.base_version
+                     THEN sync_outbox.next_retry_at
+                     ELSE excluded.next_retry_at
+                 END,
+                 last_error = CASE
+                     WHEN sync_outbox.op = excluded.op
+                      AND sync_outbox.local_rev = excluded.local_rev
+                      AND sync_outbox.base_version IS excluded.base_version
+                     THEN sync_outbox.last_error
+                     ELSE excluded.last_error
+                 END,
+                 op = excluded.op,
+                 local_rev = excluded.local_rev,
+                 base_version = excluded.base_version,
+                 updated_at = excluded.updated_at",
+            params![
+                entry.entity_type,
+                entry.entity_id,
+                entry.op,
+                local_rev_i64,
+                base_version_i64,
+                entry.idempotency_key,
+                entry.retry_count,
+                entry.next_retry_at,
+                entry.last_error,
+                entry.updated_at,
+            ],
+        )
+        .map_err(|e| format!("sync_outbox 書き込みに失敗: {e}"))?;
+        Ok(())
+    })
+}
+
+pub fn update_outbox_retry(
+    entity_type: &str,
+    entity_id: &str,
+    retry_count: u32,
+    next_retry_at: Option<&str>,
+    last_error: Option<&str>,
+) -> Result<(), String> {
+    with_db(|conn| {
+        conn.execute(
+            "UPDATE sync_outbox
+             SET retry_count = ?3, next_retry_at = ?4, last_error = ?5
+             WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id, retry_count, next_retry_at, last_error],
+        )
+        .map_err(|e| format!("sync_outbox 再試行更新に失敗: {e}"))?;
+        Ok(())
+    })
+}
+
+pub fn reset_all_outbox_retries() -> Result<(), String> {
+    with_db(|conn| {
+        conn.execute(
+            "UPDATE sync_outbox SET next_retry_at = NULL, last_error = NULL",
+            [],
+        )
+        .map_err(|e| format!("sync_outbox 再試行リセットに失敗: {e}"))?;
+        Ok(())
+    })
+}
+
+fn map_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncOutboxEntry> {
+    Ok(SyncOutboxEntry {
+        entity_type: row.get(0)?,
+        entity_id: row.get(1)?,
+        op: row.get(2)?,
+        local_rev: row.get::<_, i64>(3)?.max(0) as u64,
+        base_version: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+        idempotency_key: row.get(5)?,
+        retry_count: row.get::<_, i64>(6)?.max(0) as u32,
+        next_retry_at: row.get(7)?,
+        last_error: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+pub fn get_outbox_entry(
+    entity_type: &str,
+    entity_id: &str,
+) -> Result<Option<SyncOutboxEntry>, String> {
+    with_db(|conn| {
+        conn.query_row(
+            "SELECT entity_type, entity_id, op, local_rev, base_version,
+                    idempotency_key, retry_count, next_retry_at, last_error, updated_at
+             FROM sync_outbox
+             WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
+            map_outbox_row,
+        )
+        .optional()
+        .map_err(|e| format!("sync_outbox 読み込みに失敗: {e}"))
+    })
+}
+
+pub fn list_outbox() -> Result<Vec<SyncOutboxEntry>, String> {
+    with_db(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT entity_type, entity_id, op, local_rev, base_version,
+                        idempotency_key, retry_count, next_retry_at, last_error, updated_at
+                 FROM sync_outbox
+                 ORDER BY updated_at ASC, entity_type ASC, entity_id ASC",
+            )
+            .map_err(|e| format!("sync_outbox 一覧準備に失敗: {e}"))?;
+        let rows = stmt
+            .query_map([], map_outbox_row)
+            .map_err(|e| format!("sync_outbox 一覧取得に失敗: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("sync_outbox 行解析に失敗: {e}"))?);
+        }
+        Ok(out)
+    })
+}
+
+pub fn remove_outbox(entity_type: &str, entity_id: &str) -> Result<(), String> {
+    with_db(|conn| {
+        conn.execute(
+            "DELETE FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
+        )
+        .map_err(|e| format!("sync_outbox 削除に失敗: {e}"))?;
+        Ok(())
+    })
+}
+
+/// Returns `(pending_count, retry_count)`.
+pub fn count_outbox() -> Result<(u64, u64), String> {
+    with_db(|conn| {
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+            .map_err(|e| format!("sync_outbox 件数取得に失敗: {e}"))?;
+        let retry: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_outbox WHERE retry_count > 0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("sync_outbox 再試行件数取得に失敗: {e}"))?;
+        Ok((pending.max(0) as u64, retry.max(0) as u64))
+    })
+}
+
+fn map_conflict_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncConflictRecord> {
+    Ok(SyncConflictRecord {
+        id: row.get(0)?,
+        entity_type: row.get(1)?,
+        entity_id: row.get(2)?,
+        reason: row.get(3)?,
+        server_version: row.get::<_, i64>(4)?.max(0) as u64,
+        local_payload: row.get(5)?,
+        remote_payload: row.get(6)?,
+        local_updated_at: row.get(7)?,
+        remote_updated_at: row.get(8)?,
+        created_at: row.get(9)?,
+    })
+}
+
+pub fn upsert_sync_conflict(record: &SyncConflictRecord) -> Result<(), String> {
+    with_db(|conn| {
+        conn.execute(
+            "INSERT INTO sync_conflicts (
+                 id, entity_type, entity_id, reason, server_version,
+                 local_payload, remote_payload, local_updated_at, remote_updated_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+                 reason = excluded.reason,
+                 server_version = excluded.server_version,
+                 local_payload = excluded.local_payload,
+                 remote_payload = excluded.remote_payload,
+                 local_updated_at = excluded.local_updated_at,
+                 remote_updated_at = excluded.remote_updated_at,
+                 created_at = excluded.created_at",
+            params![
+                record.id,
+                record.entity_type,
+                record.entity_id,
+                record.reason,
+                record.server_version as i64,
+                record.local_payload,
+                record.remote_payload,
+                record.local_updated_at,
+                record.remote_updated_at,
+                record.created_at,
+            ],
+        )
+        .map_err(|e| format!("sync_conflicts 保存に失敗: {e}"))?;
+        Ok(())
+    })
+}
+
+pub fn list_sync_conflicts() -> Result<Vec<SyncConflictRecord>, String> {
+    with_db(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, entity_type, entity_id, reason, server_version,
+                        local_payload, remote_payload, local_updated_at, remote_updated_at, created_at
+                 FROM sync_conflicts
+                 ORDER BY created_at DESC, entity_type ASC, entity_id ASC",
+            )
+            .map_err(|e| format!("sync_conflicts 一覧準備に失敗: {e}"))?;
+        let rows = stmt
+            .query_map([], map_conflict_row)
+            .map_err(|e| format!("sync_conflicts 一覧取得に失敗: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("sync_conflicts 行解析に失敗: {e}"))?);
+        }
+        Ok(out)
+    })
+}
+
+pub fn get_sync_conflict(conflict_id: &str) -> Result<Option<SyncConflictRecord>, String> {
+    with_db(|conn| {
+        conn.query_row(
+            "SELECT id, entity_type, entity_id, reason, server_version,
+                    local_payload, remote_payload, local_updated_at, remote_updated_at, created_at
+             FROM sync_conflicts
+             WHERE id = ?1",
+            params![conflict_id],
+            map_conflict_row,
+        )
+        .optional()
+        .map_err(|e| format!("sync_conflicts 読み込みに失敗: {e}"))
+    })
+}
+
+pub fn delete_sync_conflict(conflict_id: &str) -> Result<bool, String> {
+    with_db(|conn| {
+        let rows = conn
+            .execute(
+                "DELETE FROM sync_conflicts WHERE id = ?1",
+                params![conflict_id],
+            )
+            .map_err(|e| format!("sync_conflicts 削除に失敗: {e}"))?;
+        Ok(rows > 0)
+    })
+}
+
+pub fn delete_sync_conflict_by_entity(entity_type: &str, entity_id: &str) -> Result<bool, String> {
+    with_db(|conn| {
+        let rows = conn
+            .execute(
+                "DELETE FROM sync_conflicts WHERE entity_type = ?1 AND entity_id = ?2",
+                params![entity_type, entity_id],
+            )
+            .map_err(|e| format!("sync_conflicts 削除に失敗: {e}"))?;
+        Ok(rows > 0)
+    })
+}
+
+pub fn count_sync_conflicts() -> Result<u64, String> {
+    with_db(|conn| {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_conflicts", [], |r| r.get(0))
+            .map_err(|e| format!("sync_conflicts 件数取得に失敗: {e}"))?;
+        Ok(count.max(0) as u64)
+    })
+}
+
 pub(crate) fn default_folders() -> Vec<Folder> {
     vec![
         Folder {
@@ -312,12 +662,16 @@ pub(crate) fn default_folders() -> Vec<Folder> {
             name: "一般".to_string(),
             is_shared: false,
             permission: "owner".to_string(),
+            updated_at: String::new(),
+            remote_version: 0,
         },
         Folder {
             id: "meeting".to_string(),
             name: "会議".to_string(),
             is_shared: false,
             permission: "owner".to_string(),
+            updated_at: String::new(),
+            remote_version: 0,
         },
     ]
 }
@@ -330,6 +684,8 @@ pub(crate) fn default_recipes() -> Vec<Recipe> {
             description: "議題・決定事項・担当者付きアクション項目に整理します".to_string(),
             prompt: "以下の文字起こしと手入力メモから、1) 概要（3行以内）、2) 決定事項、3) アクション項目（担当者と期限が会話に出た場合のみ記載）を日本語で整理してください。会話にない情報は推測で補わないでください。".to_string(),
             is_builtin: true,
+            updated_at: String::new(),
+            remote_version: 0,
         },
         Recipe {
             id: "recipe-1on1".to_string(),
@@ -337,6 +693,8 @@ pub(crate) fn default_recipes() -> Vec<Recipe> {
             description: "話された論点、困りごと、次の行動を抽出します".to_string(),
             prompt: "1on1の記録から、相談されたトピック、共有された事実、合意した次のステップを簡潔にまとめてください。".to_string(),
             is_builtin: true,
+            updated_at: String::new(),
+            remote_version: 0,
         },
         Recipe {
             id: "recipe-customer".to_string(),
@@ -344,6 +702,8 @@ pub(crate) fn default_recipes() -> Vec<Recipe> {
             description: "要望・課題・導入条件を構造化します".to_string(),
             prompt: "顧客ヒアリングの文字起こしから、現在の課題、要望された機能や条件、次回までの宿題を抽出してください。".to_string(),
             is_builtin: true,
+            updated_at: String::new(),
+            remote_version: 0,
         },
     ]
 }
@@ -992,6 +1352,8 @@ fn note_persistence_version(note: &Note) -> String {
         note.sync.error,
         note.sync.retry_count,
         note.sync.next_retry_at,
+        note.sync.remote_version,
+        note.sync.local_rev,
         note.remote_recording,
         note.imported_notion_page_id,
     ])
@@ -2720,6 +3082,8 @@ mod migration_tests {
                 name: "一般".to_string(),
                 is_shared: false,
                 permission: "owner".to_string(),
+                updated_at: String::new(),
+                remote_version: 0,
             }],
             dictionary: Vec::new(),
             recipes: Vec::new(),
@@ -3170,5 +3534,94 @@ mod migration_tests {
         std::env::remove_var("NOTELET_DATA_DIR");
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn sync_outbox_conflicts_and_per_url_server_seq_crud() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("notelet-sync-v2-store-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("NOTELET_DATA_DIR", &dir);
+
+        // Outbox enqueue preserves idempotency_key for same (op, local_rev, base_version)
+        let e1 = SyncOutboxEntry {
+            entity_type: "note".to_string(),
+            entity_id: "n1".to_string(),
+            op: "upsert".to_string(),
+            local_rev: 1,
+            base_version: Some(2),
+            idempotency_key: "key-1".to_string(),
+            retry_count: 0,
+            next_retry_at: None,
+            last_error: None,
+            updated_at: "2026-12-17T01:00:00.000Z".to_string(),
+        };
+        enqueue_outbox(&e1).unwrap();
+        let mut e1_dup = e1.clone();
+        e1_dup.idempotency_key = "key-should-not-replace".to_string();
+        enqueue_outbox(&e1_dup).unwrap();
+        assert_eq!(
+            get_outbox_entry("note", "n1").unwrap().unwrap().idempotency_key,
+            "key-1"
+        );
+        assert_eq!(count_outbox().unwrap(), (1, 0));
+
+        update_outbox_retry("note", "n1", 2, Some("2026-12-17T02:00:00.000Z"), Some("boom")).unwrap();
+        assert_eq!(count_outbox().unwrap(), (1, 1));
+
+        // Bumping local_rev resets retry & accepts new idempotency_key
+        let mut e2 = e1.clone();
+        e2.local_rev = 2;
+        e2.idempotency_key = "key-2".to_string();
+        enqueue_outbox(&e2).unwrap();
+        let loaded = get_outbox_entry("note", "n1").unwrap().unwrap();
+        assert_eq!(loaded.idempotency_key, "key-2");
+        assert_eq!(loaded.retry_count, 0);
+        assert_eq!(count_outbox().unwrap(), (1, 0));
+
+        // Remove outbox
+        remove_outbox("note", "n1").unwrap();
+        assert_eq!(count_outbox().unwrap(), (0, 0));
+
+        // Conflicts CRUD (upsert by (entity_type, entity_id))
+        let c1 = SyncConflictRecord {
+            id: "c-1".to_string(),
+            entity_type: "note".to_string(),
+            entity_id: "n1".to_string(),
+            reason: "version_mismatch".to_string(),
+            server_version: 5,
+            local_payload: r#"{"title":"local"}"#.to_string(),
+            remote_payload: r#"{"title":"remote"}"#.to_string(),
+            local_updated_at: "2026-12-17T01:00:00.000Z".to_string(),
+            remote_updated_at: "2026-12-17T01:01:00.000Z".to_string(),
+            created_at: "2026-12-17T01:02:00.000Z".to_string(),
+        };
+        upsert_sync_conflict(&c1).unwrap();
+        let mut c1_upd = c1.clone();
+        c1_upd.id = "c-2".to_string();
+        c1_upd.server_version = 6;
+        upsert_sync_conflict(&c1_upd).unwrap();
+        let list = list_sync_conflicts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "c-1");
+        assert_eq!(list[0].server_version, 6);
+        assert_eq!(get_sync_conflict("c-1").unwrap().unwrap().server_version, 6);
+        assert!(delete_sync_conflict("c-1").unwrap());
+        assert_eq!(count_sync_conflicts().unwrap(), 0);
+
+        // Per-server-URL seq cursor isolation
+        set_last_server_seq("https://server-a.example.com/", 100).unwrap();
+        set_last_server_seq("https://server-b.example.com", 42).unwrap();
+        assert_eq!(get_last_server_seq("https://server-a.example.com").unwrap(), 100);
+        assert_eq!(get_last_server_seq("https://SERVER-A.EXAMPLE.COM/").unwrap(), 100);
+        assert_eq!(get_last_server_seq("https://server-b.example.com/").unwrap(), 42);
+        assert_eq!(get_last_server_seq("https://server-c.example.com").unwrap(), 0);
+        reset_last_server_seq("https://server-a.example.com").unwrap();
+        assert_eq!(get_last_server_seq("https://server-a.example.com").unwrap(), 0);
+        assert_eq!(get_last_server_seq("https://server-b.example.com").unwrap(), 42);
+
+        close_cached_db();
+        std::env::remove_var("NOTELET_DATA_DIR");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

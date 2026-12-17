@@ -2661,6 +2661,8 @@ mod tests {
             name: "一般".to_string(),
             is_shared: false,
             permission: "owner".to_string(),
+            updated_at: String::new(),
+            remote_version: 0,
         }];
 
         let (ans, specs) = chat_with_notes_and_actions_with_config(
@@ -3168,6 +3170,8 @@ mod tests {
             name: "一般".to_string(),
             is_shared: false,
             permission: "owner".to_string(),
+            updated_at: String::new(),
+            remote_version: 0,
         }];
         let prompts = build_chat_prompts(
             &notes,

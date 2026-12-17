@@ -1,5 +1,5 @@
 import React from 'react';
-import { Cloud, CloudOff, HardDrive, Loader2 } from 'lucide-react';
+import { AlertTriangle, Cloud, CloudOff, HardDrive, Loader2 } from 'lucide-react';
 import { Note, SyncState } from '../types';
 import { t } from '../i18n';
 
@@ -13,6 +13,49 @@ interface SyncBadgeProps {
 export const SyncBadge: React.FC<SyncBadgeProps> = ({ sync, storageMode, onClick, disabled }) => {
   const status = sync?.status ?? 'local';
   const isCloudOnly = storageMode === 'cloud_only';
+
+  if (status === 'conflict') {
+    const label = t('競合');
+    const title = sync?.error
+      ? t('同期競合: {0}', [sync.error])
+      : t('同期競合があります（クリックして解決）');
+    const style: React.CSSProperties = {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '4px',
+      fontSize: '12px',
+      fontWeight: 600,
+      color: 'var(--warning)',
+      backgroundColor: 'var(--warning-bg)',
+      border: '1px solid var(--warning-border)',
+      borderRadius: 'var(--radius-pill)',
+      padding: '2px 8px',
+      lineHeight: 1.4,
+      flexShrink: 0,
+      cursor: onClick ? 'pointer' : undefined,
+    };
+    if (onClick) {
+      return (
+        <button
+          type="button"
+          title={title}
+          aria-label={label}
+          disabled={disabled}
+          onClick={onClick}
+          style={style}
+        >
+          <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" />
+          <span>{label}</span>
+        </button>
+      );
+    }
+    return (
+      <span title={title} aria-label={label} style={style}>
+        <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" />
+        <span>{label}</span>
+      </span>
+    );
+  }
 
   if (status === 'failed') {
     const label = t('同期失敗');

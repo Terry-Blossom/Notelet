@@ -124,7 +124,7 @@ pub struct RemoteRecordingInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct SyncState {
     #[serde(default = "default_sync_status")]
-    pub status: String, // "local" | "pending" | "synced" | "failed"
+    pub status: String, // "local" | "pending" | "synced" | "failed" | "conflict"
     #[serde(default)]
     pub last_synced_at: Option<String>,
     #[serde(default, alias = "last_error")]
@@ -133,6 +133,74 @@ pub struct SyncState {
     pub retry_count: u32,
     #[serde(default)]
     pub next_retry_at: Option<String>,
+    #[serde(default)]
+    pub remote_version: u64,
+    #[serde(default)]
+    pub local_rev: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncOutboxEntry {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub op: String, // "upsert" | "delete"
+    pub local_rev: u64,
+    pub base_version: Option<u64>,
+    pub idempotency_key: String,
+    pub retry_count: u32,
+    pub next_retry_at: Option<String>,
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncConflictRecord {
+    pub id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub reason: String,
+    pub server_version: u64,
+    pub local_payload: String,
+    pub remote_payload: String,
+    pub local_updated_at: String,
+    pub remote_updated_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SyncHandshakeInfo {
+    #[serde(default)]
+    pub v2_supported: bool,
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub server_version: String,
+    #[serde(default)]
+    pub server_time: Option<String>,
+    #[serde(default)]
+    pub latest_seq: i64,
+    #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default)]
+    pub auth_ok: bool,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub entity_counts: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SyncDiagnostics {
+    pub sse_state: String, // "connected" | "reconnecting" | "offline" | "unsupported"
+    pub server_version: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub v2_supported: bool,
+    pub outbox_pending_count: u64,
+    pub outbox_retry_count: u64,
+    pub conflict_count: u64,
+    pub last_sync_at: Option<String>,
+    pub last_error_redacted: Option<String>,
+    pub last_server_seq: i64,
 }
 
 fn default_sync_status() -> String {
@@ -239,6 +307,10 @@ pub struct Folder {
     pub name: String,
     pub is_shared: bool,
     pub permission: String, // "owner" | "editor" | "viewer"
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub remote_version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +320,10 @@ pub struct DictionaryEntry {
     pub reading: String,
     pub note: String,
     pub scope: String, // "personal" | "workspace"
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub remote_version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +333,10 @@ pub struct Recipe {
     pub description: String,
     pub prompt: String,
     pub is_builtin: bool,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub remote_version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +659,47 @@ mod tests {
         value.as_object_mut().unwrap().remove("audio_source_mode");
         let settings: AppSettings = serde_json::from_value(value).unwrap();
         assert_eq!(settings.audio_source_mode, super::AudioSourceMode::Mic);
+    }
+
+    #[test]
+    fn sync_v2_metadata_defaults_remain_backwards_compatible() {
+        let sync_val = serde_json::json!({ "status": "conflict" });
+        let sync: super::SyncState = serde_json::from_value(sync_val).unwrap();
+        assert_eq!(sync.status, "conflict");
+        assert_eq!(sync.remote_version, 0);
+        assert_eq!(sync.local_rev, 0);
+
+        let folder: super::Folder = serde_json::from_value(serde_json::json!({
+            "id": "f1",
+            "name": "一般",
+            "is_shared": false,
+            "permission": "owner"
+        }))
+        .unwrap();
+        assert_eq!(folder.updated_at, "");
+        assert_eq!(folder.remote_version, 0);
+
+        let dict: super::DictionaryEntry = serde_json::from_value(serde_json::json!({
+            "id": "d1",
+            "term": "Notelet",
+            "reading": "ノートレット",
+            "note": "",
+            "scope": "personal"
+        }))
+        .unwrap();
+        assert_eq!(dict.updated_at, "");
+        assert_eq!(dict.remote_version, 0);
+
+        let recipe: super::Recipe = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "name": "標準",
+            "description": "",
+            "prompt": "",
+            "is_builtin": true
+        }))
+        .unwrap();
+        assert_eq!(recipe.updated_at, "");
+        assert_eq!(recipe.remote_version, 0);
     }
 }
 

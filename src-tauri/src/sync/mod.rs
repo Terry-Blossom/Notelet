@@ -2,7 +2,9 @@
 
 pub mod d1;
 pub mod engine;
+pub mod sse;
 pub mod tailscale;
+pub mod v2;
 
 use crate::secrets;
 use chrono::{DateTime, SecondsFormat, Utc};
