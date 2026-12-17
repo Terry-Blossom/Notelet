@@ -8,6 +8,7 @@ mod chat_actions;
 #[cfg(desktop)]
 mod desktop_integration;
 mod integrations;
+pub mod island_overlay;
 mod llm;
 pub mod models;
 pub mod net_security;
@@ -497,7 +498,7 @@ pub fn run() {
             commands::llm::cancel_chat_cmd,
             commands::recording::start_mic_test_cmd,
             commands::recording::stop_mic_test_cmd,
-            
+            island_overlay::island_overlay_control,
         ])
         .build(tauri::generate_context!())
         .expect("Notelet のビルド中にエラーが発生しました")

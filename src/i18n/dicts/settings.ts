@@ -229,6 +229,17 @@ export const dict: Record<string, string> = {
   'ロック画面に文字起こし内容を表示': 'Show transcript on lock screen',
   'OFF のときはロック画面に「録音中」だけを表示します（既定 OFF）。':
     'When off, only "Recording" is shown on the lock screen (default off).',
+  '録音中のライブアラート': 'Live alert while recording',
+  '録音中に他アプリの上部へ波形と経過時間を常時表示します（既定 OFF）。':
+    'While recording, a waveform and elapsed time stay on top of other apps (default off).',
+  '表示をタップすると展開し、一時停止・再開・停止を操作できます。':
+    'Tap it to expand and pause, resume or stop the recording.',
+  'この端末の Android バージョンではフローティング表示に対応していません。':
+    'This Android version does not support the floating alert.',
+  'オーバーレイ権限が必要です': 'Overlay permission required',
+  '「他のアプリの上に重ねて表示」を許可するとアイランドが表示されます。':
+    'Allow "Display over other apps" to show the island.',
+  '権限を許可する': 'Grant permission',
 
   // Storage
   ストレージ管理: 'Storage',

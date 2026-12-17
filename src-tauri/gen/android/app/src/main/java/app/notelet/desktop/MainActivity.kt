@@ -7,8 +7,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
@@ -27,6 +29,9 @@ class MainActivity : TauriActivity() {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     currentActivity = WeakReference(this)
+
+    // 録音中フローティング・アイランドの監視スレッドを起動し、現在の設定・状態を反映する。
+    IslandOverlayBridge.arm(applicationContext)
 
     mediaProjectionLauncher = registerForActivityResult(
       ActivityResultContracts.StartActivityForResult()
@@ -68,6 +73,8 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     currentActivity = WeakReference(this)
+    // 権限許可画面から戻った直後などにアイランドの状態を反映し直す。
+    IslandOverlayBridge.arm(applicationContext)
   }
 
   override fun onDestroy() {
@@ -230,6 +237,32 @@ class MainActivity : TauriActivity() {
         data = null,
         errorCode = "permission_denied",
       )
+    }
+
+    /**
+     * フローティング・アイランド用のオーバーレイ権限（SYSTEM_ALERT_WINDOW）を要求する。
+     * 通常の権限ダイアログでは付与できないため、設定画面（ACTION_MANAGE_OVERLAY_PERMISSION）を開く。
+     */
+    @JvmStatic
+    fun requestOverlayPermission() {
+      val activity = currentActivity?.get() ?: return
+      if (Settings.canDrawOverlays(activity)) {
+        return
+      }
+      activity.runOnUiThread {
+        if (activity.isFinishing || activity.isDestroyed) {
+          return@runOnUiThread
+        }
+        try {
+          val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${activity.packageName}"),
+          )
+          activity.startActivity(intent)
+        } catch (e: Exception) {
+          Log.w(TAG, "Failed to open overlay permission settings", e)
+        }
+      }
     }
 
     fun requestNotificationPermissionIfNeeded() {
