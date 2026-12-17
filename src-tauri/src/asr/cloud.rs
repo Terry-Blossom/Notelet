@@ -373,7 +373,8 @@ pub async fn list_cloud_asr_models(provider: &AsrProviderKind, settings: &AppSet
         }
         AsrProviderKind::NoteletServer => {
             let base = endpoint.ok_or_else(|| "Notelet-Server の接続先URLが未設定です。".to_string())?;
-            let url = format!("{}/v1/models", trim_trailing_slash(&base));
+            let parsed = crate::net_security::validate_http_url(&base, "Notelet-Server")?;
+            let url = format!("{}/v1/models", trim_trailing_slash(parsed.as_str()));
             let resp = client.get(&url).send().await.map_err(|e| format!("Notelet-Server: {e}"))?;
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();

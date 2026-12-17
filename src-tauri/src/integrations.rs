@@ -107,15 +107,6 @@ pub fn list_adapters(settings: &AppSettings) -> Vec<IntegrationAdapterInfo> {
             description: "ノート内のアクション項目を GitHub Issue / Linear / Jira へワンクリック起票します。".into(),
             required_config: "各サービスの API トークンとリポジトリ/チーム/プロジェクト設定".into(),
         },
-        IntegrationAdapterInfo {
-            id: "docs_storage".into(),
-            name: "Google Docs / Drive / OneDrive / OneNote / Gmail".into(),
-            category: "ドキュメント・メール".into(),
-            status: "unimplemented".into(),
-            min_plan: PlanTier::Business,
-            description: "外部ドキュメント・下書き連携用アダプター枠（未実装）。フォローアップメールはローカル下書き生成後にコピーして利用できます。".into(),
-            required_config: "Google / Microsoft OAuth（未実装）".into(),
-        },
     ]
 }
 
@@ -175,10 +166,17 @@ fn resolve_mcp_scope(settings: &AppSettings) -> &str {
     }
 }
 
-pub fn build_mcp_config_preview(settings: &AppSettings) -> String {
-    let scope_val = resolve_mcp_scope(settings);
-    let server_path = std::env::current_exe()
-        .ok()
+fn resolve_mcp_server_path(
+    resource_dir: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(res_dir) = resource_dir {
+        let bundled = res_dir.join("mcp-server").join("index.mjs");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    current_exe
         .and_then(|exe| {
             let parent = exe.parent()?;
             let direct = parent.join("mcp-server").join("index.mjs");
@@ -190,7 +188,16 @@ pub fn build_mcp_config_preview(settings: &AppSettings) -> String {
                 .map(|p| p.join("Resources").join("mcp-server").join("index.mjs"))
                 .filter(|p| p.exists())
         })
-        .unwrap_or_else(|| std::path::PathBuf::from("mcp-server/index.mjs"));
+        .unwrap_or_else(|| std::path::PathBuf::from("mcp-server/index.mjs"))
+}
+
+pub fn build_mcp_config_preview(
+    settings: &AppSettings,
+    resource_dir: Option<&std::path::Path>,
+) -> String {
+    let scope_val = resolve_mcp_scope(settings);
+    let exe = std::env::current_exe().ok();
+    let server_path = resolve_mcp_server_path(resource_dir, exe.as_deref());
 
     serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -564,7 +571,7 @@ mod tests {
     fn build_mcp_config_preview_defaults_to_workspace_scope() {
         let default_settings = AppSettings::default();
         let parsed: serde_json::Value =
-            serde_json::from_str(&build_mcp_config_preview(&default_settings)).unwrap();
+            serde_json::from_str(&build_mcp_config_preview(&default_settings, None)).unwrap();
         let args = parsed["mcpServers"]["notelet"]["args"].as_array().unwrap();
         let scope_idx = args.iter().position(|v| v == "--scope").unwrap();
         assert_eq!(args[scope_idx + 1], "workspace");
@@ -576,7 +583,7 @@ mod tests {
             ..AppSettings::default()
         };
         let parsed_legacy: serde_json::Value =
-            serde_json::from_str(&build_mcp_config_preview(&legacy)).unwrap();
+            serde_json::from_str(&build_mcp_config_preview(&legacy, None)).unwrap();
         let legacy_args = parsed_legacy["mcpServers"]["notelet"]["args"]
             .as_array()
             .unwrap();
@@ -590,7 +597,7 @@ mod tests {
             ..AppSettings::default()
         };
         let parsed_custom: serde_json::Value =
-            serde_json::from_str(&build_mcp_config_preview(&custom)).unwrap();
+            serde_json::from_str(&build_mcp_config_preview(&custom, None)).unwrap();
         let custom_args = parsed_custom["mcpServers"]["notelet"]["args"]
             .as_array()
             .unwrap();
@@ -603,7 +610,7 @@ mod tests {
             ..AppSettings::default()
         };
         let parsed_ent_30d: serde_json::Value =
-            serde_json::from_str(&build_mcp_config_preview(&ent_30d)).unwrap();
+            serde_json::from_str(&build_mcp_config_preview(&ent_30d, None)).unwrap();
         let ent_args = parsed_ent_30d["mcpServers"]["notelet"]["args"]
             .as_array()
             .unwrap();
@@ -620,6 +627,50 @@ mod tests {
         assert_eq!(parse_ics_datetime("日本語テスト日時文字列"), "日本語テスト日時文字列");
         assert_eq!(parse_ics_datetime("ABCD1234T567890Z"), "ABCD1234T567890Z");
         assert_eq!(parse_ics_datetime("  "), "");
+    }
+
+    #[test]
+    fn list_adapters_hides_unimplemented_docs_storage_stub() {
+        let adapters = list_adapters(&AppSettings::default());
+        assert!(!adapters.iter().any(|a| a.id == "docs_storage"));
+        assert!(!adapters.iter().any(|a| a.status == "unimplemented"));
+    }
+
+    #[test]
+    fn resolve_mcp_server_path_prefers_resource_dir_then_exe_fallbacks() {
+        let base = std::env::temp_dir().join(format!("notelet_mcp_path_{}", uuid::Uuid::new_v4()));
+        let res_dir = base.join("resources");
+        let exe_dir = base.join("bin");
+        let res_script = res_dir.join("mcp-server").join("index.mjs");
+        let exe_script = exe_dir.join("mcp-server").join("index.mjs");
+        std::fs::create_dir_all(res_script.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(exe_script.parent().unwrap()).unwrap();
+        std::fs::write(&res_script, "// res").unwrap();
+        std::fs::write(&exe_script, "// exe").unwrap();
+        let fake_exe = exe_dir.join("notelet");
+
+        assert_eq!(
+            resolve_mcp_server_path(Some(&res_dir), Some(&fake_exe)),
+            res_script
+        );
+        assert_eq!(
+            resolve_mcp_server_path(Some(&base.join("missing")), Some(&fake_exe)),
+            exe_script
+        );
+        let mac_exe = base.join("MacOS").join("notelet");
+        assert!(resolve_mcp_server_path(None, Some(&mac_exe))
+            .ends_with(std::path::Path::new("mcp-server").join("index.mjs")));
+        let empty_dir =
+            std::env::temp_dir().join(format!("notelet_mcp_empty_{}", uuid::Uuid::new_v4()));
+        assert_eq!(
+            resolve_mcp_server_path(
+                Some(&empty_dir.join("missing")),
+                Some(&empty_dir.join("other/notelet"))
+            ),
+            std::path::PathBuf::from("mcp-server/index.mjs")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

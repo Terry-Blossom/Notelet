@@ -613,6 +613,57 @@ describe('#137: Local-first launch (#104 gate removed), SyncBadge, and cloud-onl
     expect(mergedBodyDiff.notes[0].summary_history).toHaveLength(1);
   });
 
+  it('detects language and imported_notion_page_id diffs even at equal updated_at (#164)', () => {
+    const baseNote: Note = {
+      ...createEmptyNote('personal'),
+      id: 'note-meta-diff-1',
+      title: 'フィールド差分テスト',
+      language: 'ja',
+      imported_notion_page_id: null,
+      updated_at: '2026-12-01T00:00:00.000Z',
+      sync: {
+        status: 'synced',
+        last_synced_at: '2026-12-01T00:05:00.000Z',
+        error: null,
+      },
+    };
+    const prev: AppDataSnapshot = {
+      notes: [baseNote],
+      folders: [{ id: 'personal', name: '一般', is_shared: false, permission: 'owner' }],
+      dictionary: [],
+      recipes: [],
+      settings: makeSettings({ sync_provider: 'd1' }),
+      audit_logs: [],
+      chat_history: [],
+      popup_chat_sessions: [],
+    };
+
+    // undefined vs null for optional imported_notion_page_id is treated as equal
+    expect(syncedContentChanged(baseNote, { ...baseNote, imported_notion_page_id: undefined })).toBe(
+      false
+    );
+    expect(syncedContentChanged(baseNote, { ...baseNote, language: 'en' })).toBe(true);
+    expect(
+      syncedContentChanged(baseNote, { ...baseNote, imported_notion_page_id: 'notion-page-123' })
+    ).toBe(true);
+
+    const incomingLangDiff: AppDataSnapshot = {
+      ...prev,
+      notes: [{ ...baseNote, language: 'en' }],
+    };
+    const mergedLang = mergeSyncedSnapshot(prev, incomingLangDiff);
+    expect(mergedLang).not.toBe(prev);
+    expect(mergedLang.notes[0].language).toBe('en');
+
+    const incomingNotionIdDiff: AppDataSnapshot = {
+      ...prev,
+      notes: [{ ...baseNote, imported_notion_page_id: 'notion-page-123' }],
+    };
+    const mergedNotionId = mergeSyncedSnapshot(prev, incomingNotionIdDiff);
+    expect(mergedNotionId).not.toBe(prev);
+    expect(mergedNotionId.notes[0].imported_notion_page_id).toBe('notion-page-123');
+  });
+
   it('does not roll back pending local rename when fetch_cloud_note_content returns old title', async () => {
     const cloudOnlyPending: Note = {
       ...createEmptyNote('personal'),

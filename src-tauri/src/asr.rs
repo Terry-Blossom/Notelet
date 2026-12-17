@@ -2434,15 +2434,18 @@ pub async fn transcribe_wav_with_progress(
             Ok((segs, false, model.name))
         }
         AsrProviderKind::NoteletServer => {
-            let server_url = settings
+            let raw_server_url = settings
                 .sync_values
                 .get("server_url")
-                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     "Notelet-Server の URL が未設定です。設定＞同期＞Notelet-Server (Tailscale) で設定してください。"
                         .to_string()
                 })?;
+            let parsed_server_url =
+                crate::net_security::validate_http_url(raw_server_url, "Notelet-Server")?;
+            let server_url = parsed_server_url.as_str().trim_end_matches('/').to_string();
             let token = secrets::get_secret("sync.tailscale.auth_token")?
                 .unwrap_or_default()
                 .trim()

@@ -343,6 +343,13 @@ fn has_existing_encrypted_data_in(dir: &Path) -> bool {
     !can_generate_new_master_key(has_encrypted_vault, has_encrypted_audio)
 }
 
+/// Windows always keeps a DPAPI-protected fallback copy.
+/// Non-Windows avoids writing a plaintext Base64 master key when the OS keychain succeeded,
+/// falling back to the 0600 file only when the keychain is unavailable or errored.
+fn should_write_master_key_fallback(is_windows: bool, keyring_succeeded: bool) -> bool {
+    is_windows || !keyring_succeeded
+}
+
 fn get_or_create_secret_cipher_key_in<G, S>(
     dir: &Path,
     keyring_get: G,
@@ -350,7 +357,7 @@ fn get_or_create_secret_cipher_key_in<G, S>(
 ) -> Result<[u8; 32], String>
 where
     G: FnOnce() -> Option<String>,
-    S: FnOnce(&str),
+    S: FnOnce(&str) -> bool,
 {
     ensure_legacy_migration();
     let _guard = vault_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -367,13 +374,15 @@ where
             if bytes.len() == 32 {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(&bytes);
-                let fallback_path = master_key_fallback_path_in(dir);
-                let already_synced = matches!(
-                    read_master_key_file_with_meta(&fallback_path),
-                    Some((existing, false)) if existing == key
-                );
-                if !already_synced {
-                    write_protected_master_key_fallback_in(dir, encoded.trim());
+                if should_write_master_key_fallback(cfg!(windows), true) {
+                    let fallback_path = master_key_fallback_path_in(dir);
+                    let already_synced = matches!(
+                        read_master_key_file_with_meta(&fallback_path),
+                        Some((existing, false)) if existing == key
+                    );
+                    if !already_synced {
+                        write_protected_master_key_fallback_in(dir, encoded.trim());
+                    }
                 }
                 let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
                 caches.entry(dir.to_path_buf()).or_default().master_key = Some(key);
@@ -384,7 +393,7 @@ where
 
     if let Some(key) = read_protected_master_key_fallback_in(dir) {
         let encoded = B64.encode(key);
-        keyring_set(&encoded);
+        let _ = keyring_set(&encoded);
         let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
         caches.entry(dir.to_path_buf()).or_default().master_key = Some(key);
         return Ok(key);
@@ -397,11 +406,19 @@ where
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
     let encoded = B64.encode(key);
-    write_protected_master_key_fallback_in(dir, &encoded);
-    keyring_set(&encoded);
+    let stored_in_keyring = keyring_set(&encoded);
+    if should_write_master_key_fallback(cfg!(windows), stored_in_keyring) {
+        write_protected_master_key_fallback_in(dir, &encoded);
+    }
     let mut caches = secrets_cache().lock().unwrap_or_else(|e| e.into_inner());
     caches.entry(dir.to_path_buf()).or_default().master_key = Some(key);
     Ok(key)
+}
+
+fn store_master_key_in_keyring(encoded: &str) -> bool {
+    Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT)
+        .and_then(|key_entry| key_entry.set_password(encoded))
+        .is_ok()
 }
 
 fn get_or_create_secret_cipher_key_for_dir(dir: &Path) -> Result<[u8; 32], String> {
@@ -413,11 +430,7 @@ fn get_or_create_secret_cipher_key_for_dir(dir: &Path) -> Result<[u8; 32], Strin
                 .get_password()
                 .ok()
         },
-        |encoded| {
-            if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
-                let _ = key_entry.set_password(encoded);
-            }
-        },
+        store_master_key_in_keyring,
     )
 }
 
@@ -494,7 +507,7 @@ fn set_secret_in<G, S, E>(
 ) -> Result<(), String>
 where
     G: FnOnce() -> Option<String>,
-    S: FnOnce(&str),
+    S: FnOnce(&str) -> bool,
     E: FnOnce(&str),
 {
     let cleaned = sanitize_secret_value(key, value);
@@ -534,11 +547,7 @@ pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
                 .get_password()
                 .ok()
         },
-        |encoded| {
-            if let Ok(key_entry) = Entry::new(SERVICE_NAME, KEYCHAIN_ACCOUNT) {
-                let _ = key_entry.set_password(encoded);
-            }
-        },
+        store_master_key_in_keyring,
         |encrypted| {
             if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
                 let _ = entry.set_password(encrypted);
@@ -757,7 +766,7 @@ mod tests {
             "openai_api_key",
             "Bearer sk-cached-123",
             || Some(B64.encode([7u8; 32])),
-            |_| {},
+            |_| true,
             |_| {},
         )
         .unwrap();
@@ -827,7 +836,7 @@ mod tests {
                 keyring_gets.fetch_add(1, Ordering::SeqCst);
                 None
             },
-            |_| {},
+            |_| false,
         )
         .unwrap();
         let mtime_after_first = fs::metadata(&key_path).unwrap().modified().unwrap();
@@ -837,7 +846,7 @@ mod tests {
                 keyring_gets.fetch_add(1, Ordering::SeqCst);
                 None
             },
-            |_| {},
+            |_| false,
         )
         .unwrap();
         let mtime_after_second = fs::metadata(&key_path).unwrap().modified().unwrap();
@@ -865,5 +874,43 @@ mod tests {
         assert!(!deleted.load(Ordering::SeqCst));
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn non_windows_skips_plaintext_master_key_fallback_when_keyring_succeeds() {
+        assert!(should_write_master_key_fallback(true, true));
+        assert!(should_write_master_key_fallback(true, false));
+        assert!(!should_write_master_key_fallback(false, true));
+        assert!(should_write_master_key_fallback(false, false));
+
+        #[cfg(not(windows))]
+        {
+            let dir_ok =
+                std::env::temp_dir().join(format!("notelet_mkey_ok_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir_ok).unwrap();
+            let k_read = get_or_create_secret_cipher_key_in(
+                &dir_ok,
+                || Some(B64.encode([21u8; 32])),
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(k_read, [21u8; 32]);
+            assert!(!master_key_fallback_path_in(&dir_ok).exists());
+            let _ = fs::remove_dir_all(&dir_ok);
+
+            let dir_new_ok =
+                std::env::temp_dir().join(format!("notelet_mkey_new_ok_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir_new_ok).unwrap();
+            let _ = get_or_create_secret_cipher_key_in(&dir_new_ok, || None, |_| true).unwrap();
+            assert!(!master_key_fallback_path_in(&dir_new_ok).exists());
+            let _ = fs::remove_dir_all(&dir_new_ok);
+
+            let dir_new_fail = std::env::temp_dir()
+                .join(format!("notelet_mkey_new_fail_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir_new_fail).unwrap();
+            let _ = get_or_create_secret_cipher_key_in(&dir_new_fail, || None, |_| false).unwrap();
+            assert!(master_key_fallback_path_in(&dir_new_fail).exists());
+            let _ = fs::remove_dir_all(&dir_new_fail);
+        }
     }
 }
