@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 通知更新の最短間隔（ミリ秒）。Android SystemUI への頻繁な wake-up を防ぐため 5 秒に間引く。
-pub const MIN_UPDATE_INTERVAL_MS: u64 = 5_000;
+/// 通知更新の最短間隔（ミリ秒）。
+/// ライブ表示（経過時間クロノメーター・入力レベル・進捗バー）を 1 秒刻みで追従させるため 1 秒に間引く。
+pub const MIN_UPDATE_INTERVAL_MS: u64 = 1_000;
 
 /// 通知本文に表示する文字起こしの最新行数（BigTextStyle 用）。
 pub const DEFAULT_MAX_LINES: usize = 3;
@@ -13,15 +14,57 @@ pub const MAX_LINE_CHARS: usize = 160;
 /// 内部バッファに保持する直近セグメントの上限。
 const MAX_RETAINED_SEGMENTS: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 通知のライブ表示（クロノメーター・進捗バー・`RecordingLiveState`）に使う録音進行状況。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordingProgress {
+    /// 録音開始時刻（UNIX epoch ミリ秒）。`Notification.setWhen()` に使う。
+    /// 0 の場合は Kotlin 側が `elapsed_ms` から逆算する。
+    pub started_at_ms: i64,
+    /// 録音開始からの経過時間（ミリ秒）。一時停止中は凍結する。
+    pub elapsed_ms: u64,
+    /// 入力レベル（0.0〜1.0）。
+    pub level: f32,
+}
+
+impl Default for RecordingProgress {
+    fn default() -> Self {
+        Self {
+            started_at_ms: 0,
+            elapsed_ms: 0,
+            level: 0.0,
+        }
+    }
+}
+
+/// 入力 RMS（0.0〜1.0）を見やすい 0.0〜1.0 のレベルへ変換する純粋関数。
+/// 小さな RMS でも波形が潰れないよう `audio.rs` の波形表示と同じ知覚カーブを使う。
+pub fn normalize_input_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms < 0.0015 {
+        return 0.0;
+    }
+    (rms * 14.0).sqrt().clamp(0.05, 1.0)
+}
+
+/// 現在時刻（UNIX epoch ミリ秒）。`Notification.setWhen()` の起点に使う。
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NotificationPayload {
     pub title: String,
     pub body: String,
     pub public_text: String,
     pub show_on_lock_screen: bool,
+    /// 一時停止中か（通知アクションの表示切替・クロノメーター停止・進捗固定に使う）。
+    pub paused: bool,
+    pub progress: RecordingProgress,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ThrottleDecision {
     /// 即時に通知を更新してよい。
     EmitNow(NotificationPayload),
@@ -68,11 +111,29 @@ pub fn format_recent_transcript_lines(segments: &[String], max_lines: usize) -> 
 }
 
 /// UI 言語・一時停止状態・ロック画面プライバシー設定から通知ペイロードを構築する純粋関数。
+/// 進行状況（経過時間・入力レベル）は既定値のままにする（MediaProjection 起動時の初期通知用）。
 pub fn build_notification_payload(
     segments: &[String],
     paused: bool,
     ui_language: &str,
     show_on_lock_screen: bool,
+) -> NotificationPayload {
+    build_notification_payload_with_progress(
+        segments,
+        paused,
+        ui_language,
+        show_on_lock_screen,
+        RecordingProgress::default(),
+    )
+}
+
+/// 進行状況（録音開始時刻・経過時間・入力レベル）を含む通知ペイロードを構築する純粋関数。
+pub fn build_notification_payload_with_progress(
+    segments: &[String],
+    paused: bool,
+    ui_language: &str,
+    show_on_lock_screen: bool,
+    progress: RecordingProgress,
 ) -> NotificationPayload {
     let is_en = ui_language.eq_ignore_ascii_case("en");
     let status_label = match (is_en, paused) {
@@ -87,6 +148,8 @@ pub fn build_notification_payload(
         body: format_recent_transcript_lines(segments, DEFAULT_MAX_LINES),
         public_text: status_label.to_string(),
         show_on_lock_screen,
+        paused,
+        progress,
     }
 }
 
@@ -239,6 +302,7 @@ struct ControllerInner {
     paused: bool,
     ui_language: String,
     show_on_lock_screen: bool,
+    progress: RecordingProgress,
     throttler: NotificationThrottler,
 }
 
@@ -285,6 +349,7 @@ impl<S: NotificationSink> RecordingNotificationController<S> {
                 paused: false,
                 ui_language: "ja".to_string(),
                 show_on_lock_screen: false,
+                progress: RecordingProgress::default(),
                 throttler: NotificationThrottler::new(min_interval_ms),
             }),
         }
@@ -305,8 +370,19 @@ impl<S: NotificationSink> RecordingNotificationController<S> {
             inner.paused = false;
             inner.ui_language = ui_language.to_string();
             inner.show_on_lock_screen = show_on_lock_screen;
+            inner.progress = RecordingProgress {
+                started_at_ms: unix_now_ms(),
+                elapsed_ms: 0,
+                level: 0.0,
+            };
             inner.throttler.reset();
-            build_notification_payload(&[], false, &inner.ui_language, inner.show_on_lock_screen)
+            build_notification_payload_with_progress(
+                &[],
+                false,
+                &inner.ui_language,
+                inner.show_on_lock_screen,
+                inner.progress,
+            )
         };
         self.sink.start(&payload);
     }
@@ -329,11 +405,12 @@ impl<S: NotificationSink> RecordingNotificationController<S> {
                 let overflow = inner.recent_segments.len() - MAX_RETAINED_SEGMENTS;
                 inner.recent_segments.drain(0..overflow);
             }
-            let payload = build_notification_payload(
+            let payload = build_notification_payload_with_progress(
                 &inner.recent_segments,
                 inner.paused,
                 &inner.ui_language,
                 inner.show_on_lock_screen,
+                inner.progress,
             );
             let now_ms = inner.started_at.elapsed().as_millis() as u64;
             match inner.throttler.submit(payload, now_ms) {
@@ -378,16 +455,63 @@ impl<S: NotificationSink> RecordingNotificationController<S> {
                 return;
             }
             inner.paused = paused;
+            // 一時停止中は入力レベルを 0 に戻す（進捗バーと波形を停止状態に見せる）。
+            if paused {
+                inner.progress.level = 0.0;
+            }
             inner.flush_scheduled = false;
             inner.flush_id = inner.flush_id.wrapping_add(1);
-            let next = build_notification_payload(
+            let next = build_notification_payload_with_progress(
                 &inner.recent_segments,
                 inner.paused,
                 &inner.ui_language,
                 inner.show_on_lock_screen,
+                inner.progress,
             );
             let now_ms = inner.started_at.elapsed().as_millis() as u64;
             inner.throttler.submit_immediate(next, now_ms)
+        };
+        if let Some(p) = payload {
+            self.sink.update(&p);
+        }
+    }
+
+    /// 経過時間・入力レベルの定期更新（ライブ表示用）。
+    ///
+    /// 呼び出し側は 100〜300ms 周期で呼び出してよい。実際の通知更新は
+    /// `NotificationThrottler` が `MIN_UPDATE_INTERVAL_MS` 間隔へ間引く。
+    /// 遅延フラッシュは予約しない（次の tick で確実に再投入されるため）。
+    pub fn on_tick(&self, elapsed_ms: u64, level_rms: f32) {
+        if !self.supported {
+            return;
+        }
+        let payload = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.active {
+                return;
+            }
+            let level = if inner.paused {
+                0.0
+            } else {
+                normalize_input_level(level_rms)
+            };
+            if inner.progress.elapsed_ms == elapsed_ms && inner.progress.level == level {
+                return;
+            }
+            inner.progress.elapsed_ms = elapsed_ms;
+            inner.progress.level = level;
+            let payload = build_notification_payload_with_progress(
+                &inner.recent_segments,
+                inner.paused,
+                &inner.ui_language,
+                inner.show_on_lock_screen,
+                inner.progress,
+            );
+            let now_ms = inner.started_at.elapsed().as_millis() as u64;
+            match inner.throttler.submit(payload, now_ms) {
+                ThrottleDecision::EmitNow(p) => Some(p),
+                ThrottleDecision::Defer { .. } | ThrottleDecision::Skip => None,
+            }
         };
         if let Some(p) = payload {
             self.sink.update(&p);
@@ -411,11 +535,12 @@ impl<S: NotificationSink> RecordingNotificationController<S> {
             inner.show_on_lock_screen = show_on_lock_screen;
             inner.flush_scheduled = false;
             inner.flush_id = inner.flush_id.wrapping_add(1);
-            let next = build_notification_payload(
+            let next = build_notification_payload_with_progress(
                 &inner.recent_segments,
                 inner.paused,
                 &inner.ui_language,
                 inner.show_on_lock_screen,
+                inner.progress,
             );
             let now_ms = inner.started_at.elapsed().as_millis() as u64;
             inner.throttler.submit_immediate(next, now_ms)
@@ -438,12 +563,61 @@ impl<S: NotificationSink> RecordingNotificationController<S> {
             inner.flush_scheduled = false;
             inner.recent_segments.clear();
             inner.paused = false;
+            inner.progress = RecordingProgress::default();
             inner.throttler.reset();
             was_active
         };
         if was_active {
             self.sink.stop();
         }
+    }
+}
+
+/// 通知アクション（一時停止／再開／停止）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+impl NotificationAction {
+    /// Kotlin 側（`RecordingNotificationBridge`）から渡されるアクション文字列を解釈する。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+type ActionHandler = Arc<dyn Fn(NotificationAction) + Send + Sync>;
+
+static ACTION_HANDLER: Mutex<Option<ActionHandler>> = Mutex::new(None);
+
+/// 通知アクションを受け取ったときに実行するハンドラを登録する。
+/// `commands::recording` が `pause_recording` / `resume_recording` / `stop_recording` へ橋渡しする。
+pub fn set_action_handler(handler: ActionHandler) {
+    let mut guard = ACTION_HANDLER.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(handler);
+}
+
+/// 登録済みの通知アクションハンドラを解除する（録音停止時に呼ぶ）。
+pub fn clear_action_handler() {
+    let mut guard = ACTION_HANDLER.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+/// Kotlin 側の通知アクションをハンドラへ配送する。
+pub fn dispatch_action(action: NotificationAction) {
+    let handler = {
+        let guard = ACTION_HANDLER.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    if let Some(handler) = handler {
+        handler(action);
     }
 }
 
@@ -507,11 +681,16 @@ enum FlushStep {
 
 #[cfg(target_os = "android")]
 mod android_bridge {
-    use super::NotificationPayload;
-    use jni::objects::{JClass, JObject, JValue};
-    use jni::JavaVM;
+    use super::{dispatch_action, NotificationAction, NotificationPayload};
+    use jni::objects::{JClass, JObject, JString, JValue};
+    use jni::{JNIEnv, JavaVM};
 
     const BRIDGE_CLASS: &str = "app.notelet.desktop.RecordingNotificationBridge";
+
+    /// `RecordingNotificationBridge.start/update` の JNI シグネチャ。
+    /// `(Context, title, body, publicText, showOnLockScreen: Boolean, paused: Boolean, startedAtMs: Long, elapsedMs: Long, level: Float)V`
+    const PAYLOAD_SIGNATURE: &str =
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZJJF)V";
 
     fn with_bridge_class<F>(call: F)
     where
@@ -575,13 +754,17 @@ mod android_bridge {
             env.call_static_method(
                 bridge_class,
                 method_name,
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+                PAYLOAD_SIGNATURE,
                 &[
                     JValue::Object(context_obj),
                     JValue::Object(&j_title),
                     JValue::Object(&j_body),
                     JValue::Object(&j_public),
                     JValue::Bool(u8::from(payload.show_on_lock_screen)),
+                    JValue::Bool(u8::from(payload.paused)),
+                    JValue::Long(payload.progress.started_at_ms),
+                    JValue::Long(payload.progress.elapsed_ms.min(i64::MAX as u64) as i64),
+                    JValue::Float(payload.progress.level),
                 ],
             )
             .map_err(|e| format!("{method_name} failed: {e}"))?;
@@ -609,6 +792,27 @@ mod android_bridge {
             Ok(())
         });
     }
+
+    /// 通知アクション（一時停止／再開／停止）を Rust 側へ配送する JNI エントリポイント。
+    #[no_mangle]
+    pub extern "system" fn Java_app_notelet_desktop_RecordingNotificationBridge_nativeOnNotificationAction(
+        mut env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        action: JString<'_>,
+    ) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let raw = if action.is_null() {
+                String::new()
+            } else {
+                env.get_string(&action)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            if let Some(parsed) = NotificationAction::parse(&raw) {
+                dispatch_action(parsed);
+            }
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -621,7 +825,50 @@ mod tests {
             body: body.to_string(),
             public_text: "録音中".to_string(),
             show_on_lock_screen,
+            paused: false,
+            progress: RecordingProgress::default(),
         }
+    }
+
+    #[test]
+    fn normalizes_input_level_into_a_visible_zero_to_one_range() {
+        assert_eq!(normalize_input_level(0.0), 0.0);
+        assert_eq!(normalize_input_level(0.001), 0.0);
+        assert_eq!(normalize_input_level(f32::NAN), 0.0);
+        assert_eq!(normalize_input_level(f32::INFINITY), 0.0);
+        assert!(normalize_input_level(0.01) > 0.05);
+        assert_eq!(normalize_input_level(1.0), 1.0);
+        assert_eq!(normalize_input_level(4.0), 1.0);
+    }
+
+    #[test]
+    fn parses_notification_action_strings_from_kotlin() {
+        assert_eq!(
+            NotificationAction::parse("pause"),
+            Some(NotificationAction::Pause)
+        );
+        assert_eq!(
+            NotificationAction::parse(" RESUME "),
+            Some(NotificationAction::Resume)
+        );
+        assert_eq!(
+            NotificationAction::parse("Stop"),
+            Some(NotificationAction::Stop)
+        );
+        assert_eq!(NotificationAction::parse("unknown"), None);
+        assert_eq!(NotificationAction::parse(""), None);
+    }
+
+    #[test]
+    fn builds_payload_with_progress_fields() {
+        let progress = RecordingProgress {
+            started_at_ms: 1_700_000_000_000,
+            elapsed_ms: 12_345,
+            level: 0.5,
+        };
+        let payload = build_notification_payload_with_progress(&[], false, "ja", false, progress);
+        assert_eq!(payload.progress, progress);
+        assert_eq!(payload.title, "録音中");
     }
 
     #[cfg(not(target_os = "android"))]
@@ -722,7 +969,7 @@ mod tests {
         );
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq)]
     enum SinkEvent {
         Start(NotificationPayload),
         Update(NotificationPayload),
@@ -822,5 +1069,78 @@ mod tests {
         // 遅延フラッシュのタイマーが過ぎても停止後は通知を更新しない
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert!(sink.take_events().is_empty());
+    }
+
+    #[test]
+    fn tick_publishes_elapsed_and_level_and_freezes_while_paused() {
+        let sink = Arc::new(MockSink::default());
+        let controller = RecordingNotificationController::with_sink(Arc::clone(&sink), 0);
+
+        controller.on_recording_started("ja", false);
+        let start_events = sink.take_events();
+        assert_eq!(start_events.len(), 1);
+        let started_at_ms = match &start_events[0] {
+            SinkEvent::Start(p) => p.progress.started_at_ms,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(started_at_ms > 0, "開始時刻が設定される");
+
+        // 経過時間・レベルが載った更新が届く
+        controller.on_tick(3_000, 0.2);
+        let events = sink.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SinkEvent::Update(p) => {
+                assert_eq!(p.progress.started_at_ms, started_at_ms);
+                assert_eq!(p.progress.elapsed_ms, 3_000);
+                assert!(p.progress.level > 0.0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 同じ値の再投入はスキップ
+        controller.on_tick(3_000, 0.2);
+        assert!(sink.take_events().is_empty());
+
+        // 一時停止中はレベルが 0 に固定される
+        controller.on_paused_changed(true);
+        let _ = sink.take_events();
+        controller.on_tick(4_000, 0.9);
+        let events = sink.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SinkEvent::Update(p) => {
+                assert!(p.title.contains("一時停止"));
+                assert_eq!(p.progress.level, 0.0);
+                assert_eq!(p.progress.elapsed_ms, 4_000);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 停止後は何もしない
+        controller.on_recording_stopped();
+        let _ = sink.take_events();
+        controller.on_tick(5_000, 0.9);
+        assert!(sink.take_events().is_empty());
+    }
+
+    #[test]
+    fn action_handler_is_dispatched_and_cleared() {
+        let seen = Arc::new(Mutex::new(Vec::<NotificationAction>::new()));
+        let sink_seen = Arc::clone(&seen);
+        set_action_handler(Arc::new(move |action| {
+            sink_seen.lock().unwrap().push(action);
+        }));
+
+        dispatch_action(NotificationAction::Pause);
+        dispatch_action(NotificationAction::Stop);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![NotificationAction::Pause, NotificationAction::Stop]
+        );
+
+        clear_action_handler();
+        dispatch_action(NotificationAction::Resume);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

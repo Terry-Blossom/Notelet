@@ -128,6 +128,12 @@ mod jni_bridge {
         }
     }
 
+    /// MediaProjection 種別で前景サービスを起動し、本体音声キャプチャを開始する。
+    ///
+    /// `notif` のうち JNI で渡すのは `title` / `body` / `public_text` / `show_on_lock_screen` のみ。
+    /// ライブ表示用の進行状況（`progress` / `paused`）は `SystemAudioCaptureBridge.startCapture` の
+    /// シグネチャに含まれないためここでは渡さず、起動直後の
+    /// `RecordingNotificationController::on_tick` による通知更新で追って反映される。
     pub fn start_system_audio_capture(
         include_mic: bool,
         notif: &NotificationPayload,

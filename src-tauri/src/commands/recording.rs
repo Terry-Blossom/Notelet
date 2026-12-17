@@ -86,6 +86,37 @@ pub(crate) fn resolve_effective_active_recording_note_id(
     resolve_active_recording_for_state(active, &rec_state)
 }
 
+/// 通知アクション（一時停止／再開／停止）を Rust 側のコマンドへ橋渡しするハンドラを登録する。
+///
+/// Kotlin の `RecordingNotificationBridge.nativeOnNotificationAction` から呼ばれる。
+/// JNI スレッド上で動くため、実際のコマンド実行は `tauri::async_runtime` へ移譲する。
+fn install_notification_action_handler(app: tauri::AppHandle) {
+    let handle = app.clone();
+    crate::recording_notification::set_action_handler(std::sync::Arc::new(move |action| {
+        let app = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app.state::<AppState>();
+            match action {
+                crate::recording_notification::NotificationAction::Pause => {
+                    if let Err(err) = pause_recording(st).await {
+                        eprintln!("notification pause action failed: {err}");
+                    }
+                }
+                crate::recording_notification::NotificationAction::Resume => {
+                    if let Err(err) = resume_recording(st).await {
+                        eprintln!("notification resume action failed: {err}");
+                    }
+                }
+                crate::recording_notification::NotificationAction::Stop => {
+                    if let Err(err) = stop_recording(app.clone(), st).await {
+                        eprintln!("notification stop action failed: {err}");
+                    }
+                }
+            }
+        });
+    }));
+}
+
 pub(crate) fn spawn_recording_sync_heartbeat(app: tauri::AppHandle, note_id: String, epoch: u64) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
@@ -384,6 +415,8 @@ pub async fn start_recording(
         &settings.ui_language,
         settings.show_transcript_on_lock_screen,
     );
+    // 通知アクション（一時停止／再開／停止）の受け口を登録する。
+    install_notification_action_handler(app.clone());
 
     let target_note_id = note_id.clone().filter(|s| !s.trim().is_empty());
     let epoch = state
@@ -426,9 +459,16 @@ pub async fn start_recording(
                 audio.status()
             };
             let state_name = status.state.clone();
+            let tick_elapsed_ms = status.elapsed_ms;
+            let tick_level_rms = status.level_rms;
             let _ = status_emitter.emit("recording-status", status);
+            // ライブ通知（経過時間クロノメーター・入力レベル・RecordingLiveState）を更新する。
+            // 実際の通知更新は recording_notification 側が 1 秒間隔へ間引く。
+            st.recording_notification
+                .on_tick(tick_elapsed_ms, tick_level_rms);
             if state_name == "idle" || state_name == "error" {
                 st.recording_notification.on_recording_stopped();
+                crate::recording_notification::clear_action_handler();
                 if let Some(cleared_id) = clear_active_recording_if_epoch(
                     &st.active_recording_note_id,
                     &st.recording_epoch,
@@ -1054,6 +1094,7 @@ pub async fn stop_recording(
         let _ = ws_tx.try_send(asr::SonioxStreamMsg::Stop);
     }
     state.recording_notification.on_recording_stopped();
+    crate::recording_notification::clear_action_handler();
     let note_id = {
         let mut active = state
             .active_recording_note_id
