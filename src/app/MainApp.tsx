@@ -28,8 +28,12 @@ import {
   DictionaryEntry,
   IntegrationAdapterInfo,
   Note,
+  PresenceUpdatedEvent,
   RecordingStatus,
   SecretStatus,
+  SyncConflictRecord,
+  SyncConflictStrategy,
+  SyncSseStatusEvent,
   SyncStatusEvent,
   TranscriptSegment,
 } from '../types';
@@ -53,8 +57,11 @@ import {
   apiListAudioDevices,
   apiGetAudioCaptureCapabilities,
   apiListIntegrationAdapters,
+  apiListSyncConflicts,
   apiPauseRecording,
   apiPurgeAllData,
+  apiResolveSyncConflict,
+  apiRestartSyncSse,
   apiResumeRecording,
   apiRestoreBackupSnapshot,
   apiRunRecipe,
@@ -102,7 +109,13 @@ import { HomeView } from '../components/HomeView';
 import { ConfirmDialogHost } from '../components/ConfirmDialog';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { SyncBadge } from '../components/SyncBadge';
+import { ConflictResolutionModal } from '../components/ConflictResolutionModal';
 import { mergeSyncedSnapshot } from '../lib/syncMerge';
+
+function isSelfHostedSyncProvider(provider: string | null | undefined): boolean {
+  const norm = (provider ?? '').trim().toLowerCase();
+  return norm === 'tailscale' || norm === 'notelet_server' || norm === 'notelet-server';
+}
 
 const RecordingView = React.lazy(() =>
   import('../components/RecordingView').then((m) => ({ default: m.RecordingView }))
@@ -492,6 +505,13 @@ export const MainApp: React.FC = () => {
   );
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatusEvent | null>(null);
+  const [sseStatus, setSseStatus] = useState<SyncSseStatusEvent | null>(null);
+  const [conflicts, setConflicts] = useState<SyncConflictRecord[]>([]);
+  const conflictsRef = useRef<SyncConflictRecord[]>(conflicts);
+  conflictsRef.current = conflicts;
+  const [conflictsLoading, setConflictsLoading] = useState(false);
+  const [conflictsError, setConflictsError] = useState<string | null>(null);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const popupSaveSeqRef = React.useRef(0);
   const snapshotRef = useRef(snapshot);
@@ -662,13 +682,61 @@ export const MainApp: React.FC = () => {
     }
   }, [flushBeforeSync, getProtectedBusyIds, hasPendingNoteWork]);
 
+  const refreshConflicts = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await apiListSyncConflicts();
+      setConflicts(list);
+      setConflictsError(null);
+    } catch {
+      // ignore background conflict refresh errors
+    }
+  }, []);
+
+  const openConflictModal = useCallback(async () => {
+    setConflictModalOpen(true);
+    if (!isTauriRuntime()) return;
+    setConflictsLoading(true);
+    setConflictsError(null);
+    try {
+      const list = await apiListSyncConflicts();
+      setConflicts(list);
+    } catch (err) {
+      setConflictsError(sanitizeUserErrorText(err));
+    } finally {
+      setConflictsLoading(false);
+    }
+  }, []);
+
+  const handleResolveConflict = useCallback(
+    async (conflictId: string, strategy: SyncConflictStrategy) => {
+      const snap = await apiResolveSyncConflict(conflictId, strategy);
+      if (snap) {
+        setSnapshot((prev) => mergeSyncedSnapshot(prev, snap, getProtectedBusyIds()));
+      } else {
+        const refreshed = await apiGetSnapshot();
+        if (refreshed) {
+          setSnapshot((prev) => mergeSyncedSnapshot(prev, refreshed, getProtectedBusyIds()));
+        }
+      }
+      await refreshConflicts();
+      setBannerMessage(t('競合を解決しました'), 'info');
+    },
+    [getProtectedBusyIds, refreshConflicts, setBannerMessage]
+  );
+
+  const syncProvider = snapshot.settings.sync_provider;
+  const effectiveSseState = isSelfHostedSyncProvider(syncProvider)
+    ? (sseStatus?.state ?? null)
+    : null;
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const provider = snapshot.settings.sync_provider;
-    if (!provider || provider === 'none') return;
-    const timer = window.setInterval(() => void runRealtimeSync(), 3000);
+    if (!syncProvider || syncProvider === 'none') return;
+    if (effectiveSseState === 'connected') return;
+    const timer = window.setInterval(() => void runRealtimeSync(), 15000);
     return () => window.clearInterval(timer);
-  }, [runRealtimeSync, snapshot.settings.sync_provider]);
+  }, [effectiveSseState, runRealtimeSync, syncProvider]);
 
   const runAutoSummarize = useCallback(
     async (note: Note, settingsOverride?: AppSettings) => {
@@ -748,16 +816,65 @@ export const MainApp: React.FC = () => {
         last_sync_at: payload.last_sync_at ?? null,
         last_error: payload.last_error ?? null,
       });
+      void refreshConflicts();
+    }
+  }, [refreshConflicts]);
+
+  useTauriEvent<SyncSseStatusEvent>('sync-sse-status', (payload) => {
+    if (payload && typeof payload === 'object' && typeof payload.state === 'string') {
+      setSseStatus(payload);
     }
   }, []);
+
+  useTauriEvent<PresenceUpdatedEvent>('presence-updated', (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.note_id !== 'string' || typeof payload.device_id !== 'string') return;
+    const existsLocally = snapshotRef.current.notes.some((n) => n.id === payload.note_id);
+    if (!existsLocally) {
+      void runRealtimeSync();
+      return;
+    }
+    setSnapshot((prev) => {
+      const idx = prev.notes.findIndex((n) => n.id === payload.note_id);
+      if (idx === -1) return prev;
+      const note = prev.notes[idx];
+      const nextRemote =
+        payload.action === 'delete'
+          ? note.remote_recording?.device_id === payload.device_id
+            ? null
+            : (note.remote_recording ?? null)
+          : {
+              device_id: payload.device_id,
+              device_name: payload.device_name || payload.device_id,
+              note_id: payload.note_id,
+              heartbeat_at: payload.heartbeat_at || new Date().toISOString(),
+            };
+      if (
+        (note.remote_recording ?? null)?.device_id === nextRemote?.device_id &&
+        (note.remote_recording ?? null)?.heartbeat_at === nextRemote?.heartbeat_at &&
+        (note.remote_recording ?? null)?.device_name === nextRemote?.device_name
+      ) {
+        return prev;
+      }
+      const nextNotes = prev.notes.slice();
+      nextNotes[idx] = { ...note, remote_recording: nextRemote };
+      return { ...prev, notes: nextNotes };
+    });
+  }, [runRealtimeSync]);
 
   useTauriEvent<AppDataSnapshot>('snapshot-updated', (payload) => {
     if (payload && Array.isArray(payload.notes)) {
       setSnapshot((prev) =>
         mergeSyncedSnapshot(prev, payload, getProtectedBusyIdsRef.current())
       );
+      if (
+        payload.notes.some((n) => n.sync?.status === 'conflict') ||
+        conflictsRef.current.length > 0
+      ) {
+        void refreshConflicts();
+      }
     }
-  }, []);
+  }, [refreshConflicts]);
 
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -765,15 +882,17 @@ export const MainApp: React.FC = () => {
       return;
     }
     try {
-      const [snapRes, mdlRes, devsRes, capsRes, secRes, adpRes, mcpRes] = await Promise.allSettled([
-        apiGetSnapshot(),
-        apiListAsrModels(),
-        apiListAudioDevices(),
-        apiGetAudioCaptureCapabilities(),
-        apiGetSecretStatus(),
-        apiListIntegrationAdapters(),
-        apiGetMcpConfigPreview(),
-      ]);
+      const [snapRes, mdlRes, devsRes, capsRes, secRes, adpRes, mcpRes, conflictsRes] =
+        await Promise.allSettled([
+          apiGetSnapshot(),
+          apiListAsrModels(),
+          apiListAudioDevices(),
+          apiGetAudioCaptureCapabilities(),
+          apiGetSecretStatus(),
+          apiListIntegrationAdapters(),
+          apiGetMcpConfigPreview(),
+          apiListSyncConflicts(),
+        ]);
       if (snapRes.status === 'fulfilled' && snapRes.value) {
         const incoming = snapRes.value;
         setSnapshot((prev) => {
@@ -799,6 +918,9 @@ export const MainApp: React.FC = () => {
       if (secRes.status === 'fulfilled') setSecretStatus(secRes.value ?? null);
       if (adpRes.status === 'fulfilled' && Array.isArray(adpRes.value)) setAdapters(adpRes.value);
       if (mcpRes.status === 'fulfilled' && typeof mcpRes.value === 'string') setMcpPreview(mcpRes.value);
+      if (conflictsRes.status === 'fulfilled' && Array.isArray(conflictsRes.value)) {
+        setConflicts(conflictsRes.value);
+      }
     } finally {
       setInitialLoaded(true);
     }
@@ -1460,21 +1582,33 @@ export const MainApp: React.FC = () => {
       }
     };
     syncVisibilityClass();
+    const resumeSync = () => {
+      if (!isTauriRuntime()) return;
+      const provider = settingsRef.current.sync_provider;
+      if (!provider || provider === 'none') return;
+      if (isSelfHostedSyncProvider(provider)) {
+        void apiRestartSyncSse().catch(() => {});
+      }
+      void runRealtimeSync();
+    };
     const onVisibility = () => {
       syncVisibilityClass();
       if (document.visibilityState === 'hidden') {
         flush();
-      } else if (isTauriRuntime()) {
-        // 60秒定期ポーリング廃止に伴い、アプリ復帰時に差分同期を実行（3秒pollと排他共有）
-        void runRealtimeSync();
+      } else {
+        resumeSync();
       }
     };
     window.addEventListener('beforeunload', flush);
     window.addEventListener('pagehide', flush);
+    window.addEventListener('focus', resumeSync);
+    window.addEventListener('online', resumeSync);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('beforeunload', flush);
       window.removeEventListener('pagehide', flush);
+      window.removeEventListener('focus', resumeSync);
+      window.removeEventListener('online', resumeSync);
       document.removeEventListener('visibilitychange', onVisibility);
       if (typeof document !== 'undefined') {
         document.documentElement.classList.remove('app-hidden');
@@ -1697,6 +1831,10 @@ export const MainApp: React.FC = () => {
             return msg;
           }}
           syncStatus={syncStatus}
+          sseStatus={sseStatus}
+          conflictCount={conflicts.length}
+          onOpenConflicts={() => void openConflictModal()}
+          onConflictsChanged={refreshConflicts}
           onBeforeSync={() => flushBeforeSync()}
           onSyncSnapshot={(nextSnap) =>
             setSnapshot((prev) => mergeSyncedSnapshot(prev, nextSnap, getProtectedBusyIds()))
@@ -1995,17 +2133,35 @@ export const MainApp: React.FC = () => {
                   snapshot.settings.sync_provider && snapshot.settings.sync_provider !== 'none'
                 );
                 const onSyncClick = syncEnabled ? () => void triggerSyncNow() : undefined;
+                const onConflictClick = () => void openConflictModal();
                 if ((view === 'notes' || view === 'editor') && activeNote) {
                   return (
                     <SyncBadge
                       sync={activeNote.sync}
                       storageMode={activeNote.storage_mode}
-                      onClick={onSyncClick}
+                      onClick={
+                        activeNote.sync?.status === 'conflict' ? onConflictClick : onSyncClick
+                      }
                       disabled={syncingNow}
                     />
                   );
                 }
                 if (syncEnabled) {
+                  const conflictNote = snapshot.notes.find((n) => n.sync?.status === 'conflict');
+                  if (conflicts.length > 0 || conflictNote) {
+                    return (
+                      <SyncBadge
+                        sync={{
+                          status: 'conflict',
+                          last_synced_at: conflictNote?.sync?.last_synced_at ?? null,
+                          error: conflictNote?.sync?.error ?? null,
+                        }}
+                        storageMode={snapshot.settings.cloud_only_mode ? 'cloud_only' : 'local'}
+                        onClick={onConflictClick}
+                        disabled={syncingNow}
+                      />
+                    );
+                  }
                   const failedNote = snapshot.notes.find((n) => n.sync?.status === 'failed');
                   if (failedNote) {
                     return (
@@ -2872,6 +3028,14 @@ export const MainApp: React.FC = () => {
           </div>
         </div>
       )}
+      <ConflictResolutionModal
+        open={conflictModalOpen}
+        conflicts={conflicts}
+        loading={conflictsLoading}
+        error={conflictsError}
+        onClose={() => setConflictModalOpen(false)}
+        onResolve={handleResolveConflict}
+      />
       <ConfirmDialogHost />
     </div>
   );

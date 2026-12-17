@@ -818,6 +818,7 @@ pub fn invalidate_schema_cache() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     LAST_MANIFEST_CHECK_MS.store(0, Ordering::Relaxed);
+    super::v2::invalidate_handshake_cache();
 }
 
 /// ハッシュ化された非機密設定からスキーマ初期化キャッシュキーを生成する（トークン類は含めない）。
@@ -1501,7 +1502,7 @@ pub async fn run_sync_cycle_with_options(
     active_recording_note_id: Option<&Mutex<Option<String>>>,
     sync_protection: Option<&SyncProtectionMap>,
     device_id: &str,
-    _device_name: &str,
+    device_name: &str,
     force_manifest: bool,
 ) -> Result<SyncCycleResult, String> {
     let coalesced = run_coalesced(
@@ -1514,6 +1515,7 @@ pub async fn run_sync_cycle_with_options(
                 active_recording_note_id,
                 sync_protection,
                 device_id,
+                device_name,
                 force_manifest,
             )
             .await;
@@ -1548,6 +1550,7 @@ async fn run_sync_cycle_once(
     active_recording_note_id: Option<&Mutex<Option<String>>>,
     sync_protection: Option<&SyncProtectionMap>,
     device_id: &str,
+    device_name: &str,
     force_manifest: bool,
 ) -> Result<SyncCycleResult, String> {
     let (settings, folders, popup_chat_sessions, chat_history, deleted_notes, notes_snapshot) = {
@@ -1578,6 +1581,43 @@ async fn run_sync_cycle_once(
             last_error: None,
             changed,
         });
+    }
+
+    if provider_id == super::tailscale::PROVIDER_ID {
+        if !is_provider_configured(&provider_id, &settings.sync_values) {
+            let e = "同期プロバイダが未設定です。".to_string();
+            let _ = storage::kv_set("last_sync_error", &e);
+            return Err(e);
+        }
+        let (secret_values, _) = load_provider_secrets(&provider_id).inspect_err(|e| {
+            let _ = storage::kv_set("last_sync_error", e);
+        })?;
+        let ts_provider =
+            super::tailscale::TailscaleServerProvider::from_config(&settings.sync_values, &secret_values)
+                .inspect_err(|e| {
+                    let _ = storage::kv_set("last_sync_error", e);
+                })?;
+        match super::v2::probe_handshake_cached(&ts_provider, force_manifest).await {
+            Ok(Some(_handshake)) => {
+                return run_sync_cycle_v2(
+                    &ts_provider,
+                    data,
+                    active_recording_note_id,
+                    sync_protection,
+                    device_id,
+                    device_name,
+                )
+                .await;
+            }
+            Ok(None) => {
+                // Legacy v1 server (404/405): fall back seamlessly to v1 sync below.
+            }
+            Err(e) => {
+                let redacted = ts_provider.sanitize(e);
+                let _ = storage::kv_set("last_sync_error", &redacted);
+                return Err(redacted);
+            }
+        }
     }
 
     let provider = match build_provider(&settings) {
@@ -1871,6 +1911,1363 @@ async fn run_sync_cycle_once(
         let _ = storage::kv_set("last_sync_error", &msg);
         Some(msg)
     };
+
+    let snap = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(SyncCycleResult {
+        snapshot: snap,
+        last_sync_at: Some(synced_at),
+        last_error: partial_error,
+        changed: did_change,
+    })
+}
+
+fn outbox_retry_is_due(entry: &crate::models::SyncOutboxEntry) -> bool {
+    let Some(ref next_at) = entry.next_retry_at else {
+        return true;
+    };
+    DateTime::parse_from_rfc3339(next_at)
+        .map(|dt| dt <= Utc::now())
+        .unwrap_or(true)
+}
+
+fn schedule_next_retry_iso(retry_count: u32) -> String {
+    (Utc::now() + chrono::Duration::milliseconds(sync_retry_delay_ms(retry_count)))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn record_outbox_failure(entity_type: &str, entity_id: &str, error: &str) {
+    let prev_retry = storage::get_outbox_entry(entity_type, entity_id)
+        .ok()
+        .flatten()
+        .map(|e| e.retry_count)
+        .unwrap_or(0);
+    let attempts = prev_retry.saturating_add(1);
+    let next_at = schedule_next_retry_iso(attempts);
+    let _ = storage::update_outbox_retry(
+        entity_type,
+        entity_id,
+        attempts,
+        Some(&next_at),
+        Some(error),
+    );
+}
+
+#[derive(Default)]
+struct V2PushContext {
+    pushed_note_ts: HashMap<String, String>,
+    pushed_deleted_note_ts: HashMap<String, String>,
+    pushed_entity_fps: HashMap<String, String>,
+    pushed_items: Vec<(String, String)>, // (entity_type, id)
+    fetch_failed: Vec<(String, String)>,
+}
+
+fn enqueue_and_make_change(
+    entity_type: &str,
+    entity_id: &str,
+    op: &str,
+    local_rev: u64,
+    base_version: Option<u64>,
+    updated_at: String,
+    payload: Value,
+) -> Option<super::v2::V2ChangeInput> {
+    let candidate_key = format!("{entity_type}:{entity_id}:{local_rev}:{}", uuid::Uuid::new_v4());
+    let entry = crate::models::SyncOutboxEntry {
+        entity_type: entity_type.to_string(),
+        entity_id: entity_id.to_string(),
+        op: op.to_string(),
+        local_rev,
+        base_version,
+        idempotency_key: candidate_key.clone(),
+        retry_count: 0,
+        next_retry_at: None,
+        last_error: None,
+        updated_at: updated_at.clone(),
+    };
+    let effective_key = if storage::enqueue_outbox(&entry).is_ok() {
+        if let Ok(Some(saved)) = storage::get_outbox_entry(entity_type, entity_id) {
+            if !outbox_retry_is_due(&saved) {
+                return None;
+            }
+            saved.idempotency_key
+        } else {
+            candidate_key
+        }
+    } else {
+        candidate_key
+    };
+    Some(super::v2::V2ChangeInput {
+        entity_type: entity_type.to_string(),
+        id: entity_id.to_string(),
+        base_version,
+        idempotency_key: Some(effective_key),
+        deleted: op == "delete",
+        updated_at,
+        payload,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_v2_sync_response(
+    guard: &mut AppDataSnapshot,
+    settings: &AppSettings,
+    base_url: &str,
+    local_device_id: &str,
+    push_ctx: &V2PushContext,
+    resp: &super::v2::V2SyncResponse,
+    entity_meta_map: &mut HashMap<String, super::v2::EntitySyncMeta>,
+    presences: Option<Vec<PresenceInfo>>,
+    active_recording_note_id: Option<&str>,
+    protected_note_ids: Option<&HashSet<String>>,
+    sanitize_err: &dyn Fn(String) -> String,
+) -> (bool, Vec<(String, String)>, bool) {
+    use super::v2::{
+        apply_v2_chat_change, apply_v2_dictionary_change, apply_v2_folder_change,
+        apply_v2_recipe_change, bump_timestamp_after, delete_note_base, entity_meta_map_key,
+        load_note_base, remote_payload_to_note, save_note_base, try_auto_merge_note_conflict,
+        MergeOutcome, ENTITY_CHAT, ENTITY_DICTIONARY, ENTITY_FOLDER, ENTITY_NOTE, ENTITY_RECIPE,
+    };
+
+    let mut did_change = false;
+    let mut needs_followup = false;
+    let mut error_items: Vec<(String, String)> = push_ctx.fetch_failed.clone();
+    let now_synced = utc_now_rfc3339();
+    let mut handled_notes_this_cycle: HashSet<String> = HashSet::new();
+    let mut merged_chats: HashMap<String, Vec<PopupChatSession>> = HashMap::new();
+
+    // 1. Accepted items
+    for acc in &resp.accepted {
+        let meta_key = entity_meta_map_key(&acc.entity_type, &acc.id);
+        match acc.entity_type.as_str() {
+            ENTITY_NOTE => {
+                if let Some(pushed_ts) = push_ctx.pushed_note_ts.get(&acc.id) {
+                    if let Some(note) = guard.notes.iter_mut().find(|n| n.id == acc.id) {
+                        if note.updated_at == *pushed_ts
+                            && !is_note_protected(&note.id, active_recording_note_id, protected_note_ids)
+                            && matches!(note.sync.status.as_str(), "local" | "pending" | "failed")
+                        {
+                            if compare_timestamps(&acc.updated_at, &note.updated_at)
+                                == std::cmp::Ordering::Greater
+                            {
+                                note.updated_at = acc.updated_at.clone();
+                            }
+                            note.sync.remote_version = acc.version;
+                            note.sync.status = "synced".to_string();
+                            note.sync.error = None;
+                            note.sync.last_synced_at = Some(now_synced.clone());
+                            clear_sync_retry(note);
+                            let _ = save_note_base(note);
+                            if settings.cloud_only_mode && sync_configured(settings) {
+                                strip_cloud_only_local_body(note);
+                            }
+                            handled_notes_this_cycle.insert(note.id.clone());
+                            did_change = true;
+                        }
+                    }
+                    let _ = storage::remove_outbox(ENTITY_NOTE, &acc.id);
+                    let _ = storage::delete_sync_conflict_by_entity(ENTITY_NOTE, &acc.id);
+                } else if let Some(del_ts) = push_ctx.pushed_deleted_note_ts.get(&acc.id) {
+                    if let Some(rec) = guard
+                        .deleted_notes
+                        .iter_mut()
+                        .find(|d| d.note_id == acc.id && d.deleted_at == *del_ts)
+                    {
+                        rec.synced = true;
+                        did_change = true;
+                    }
+                    let _ = delete_note_base(&acc.id);
+                    let _ = storage::remove_outbox(ENTITY_NOTE, &acc.id);
+                    let _ = storage::delete_sync_conflict_by_entity(ENTITY_NOTE, &acc.id);
+                }
+            }
+            ENTITY_FOLDER => {
+                if let Some(f) = guard.folders.iter_mut().find(|f| f.id == acc.id) {
+                    f.remote_version = acc.version;
+                    if !acc.updated_at.is_empty() {
+                        f.updated_at = acc.updated_at.clone();
+                    }
+                    did_change = true;
+                }
+                if let Some(fp) = push_ctx.pushed_entity_fps.get(&meta_key) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: fp.clone(),
+                            version: acc.version,
+                        },
+                    );
+                }
+                let _ = storage::remove_outbox(ENTITY_FOLDER, &acc.id);
+                let _ = storage::delete_sync_conflict_by_entity(ENTITY_FOLDER, &acc.id);
+            }
+            ENTITY_RECIPE => {
+                if let Some(r) = guard.recipes.iter_mut().find(|r| r.id == acc.id) {
+                    r.remote_version = acc.version;
+                    if !acc.updated_at.is_empty() {
+                        r.updated_at = acc.updated_at.clone();
+                    }
+                    did_change = true;
+                }
+                if let Some(fp) = push_ctx.pushed_entity_fps.get(&meta_key) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: fp.clone(),
+                            version: acc.version,
+                        },
+                    );
+                }
+                let _ = storage::remove_outbox(ENTITY_RECIPE, &acc.id);
+                let _ = storage::delete_sync_conflict_by_entity(ENTITY_RECIPE, &acc.id);
+            }
+            ENTITY_DICTIONARY => {
+                if let Some(d) = guard.dictionary.iter_mut().find(|d| d.id == acc.id) {
+                    d.remote_version = acc.version;
+                    if !acc.updated_at.is_empty() {
+                        d.updated_at = acc.updated_at.clone();
+                    }
+                    did_change = true;
+                }
+                if let Some(fp) = push_ctx.pushed_entity_fps.get(&meta_key) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: fp.clone(),
+                            version: acc.version,
+                        },
+                    );
+                }
+                let _ = storage::remove_outbox(ENTITY_DICTIONARY, &acc.id);
+                let _ = storage::delete_sync_conflict_by_entity(ENTITY_DICTIONARY, &acc.id);
+            }
+            ENTITY_CHAT => {
+                if let Some(fp) = push_ctx.pushed_entity_fps.get(&meta_key) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: fp.clone(),
+                            version: acc.version,
+                        },
+                    );
+                } else {
+                    entity_meta_map.remove(&meta_key);
+                }
+                let _ = storage::remove_outbox(ENTITY_CHAT, &acc.id);
+                let _ = storage::delete_sync_conflict_by_entity(ENTITY_CHAT, &acc.id);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Failed items
+    for fail in &resp.failed {
+        let clean_err = sanitize_err(fail.error.clone());
+        record_outbox_failure(&fail.entity_type, &fail.id, &clean_err);
+        if fail.entity_type == ENTITY_NOTE {
+            if let Some(pushed_ts) = push_ctx.pushed_note_ts.get(&fail.id) {
+                if let Some(note) = guard.notes.iter_mut().find(|n| n.id == fail.id) {
+                    if note.updated_at == *pushed_ts
+                        && !is_note_protected(&note.id, active_recording_note_id, protected_note_ids)
+                        && matches!(note.sync.status.as_str(), "local" | "pending" | "failed")
+                    {
+                        mark_sync_failed(note, clean_err.clone());
+                        handled_notes_this_cycle.insert(note.id.clone());
+                        did_change = true;
+                    }
+                }
+            }
+        }
+        error_items.push((format!("{}:{}", fail.entity_type, fail.id), clean_err));
+    }
+
+    // 3. Conflicts (3-way auto-merge or persist to sync_conflicts — NEVER silently overwrite!)
+    for conflict in &resp.conflicts {
+        if conflict.entity_type == ENTITY_NOTE {
+            if let Some(pushed_ts) = push_ctx.pushed_note_ts.get(&conflict.id) {
+                if let Some(note) = guard.notes.iter_mut().find(|n| n.id == conflict.id) {
+                    if note.updated_at != *pushed_ts
+                        || is_note_protected(&note.id, active_recording_note_id, protected_note_ids)
+                    {
+                        continue;
+                    }
+                    handled_notes_this_cycle.insert(note.id.clone());
+                    let remote_note = remote_payload_to_note(
+                        &conflict.id,
+                        &conflict.updated_at,
+                        &conflict.payload,
+                        None,
+                    );
+                    let local_json = serde_json::to_string(note).unwrap_or_else(|_| "{}".to_string());
+                    let remote_json = if conflict.deleted {
+                        serde_json::json!({ "id": conflict.id, "deleted": true, "updated_at": conflict.updated_at })
+                            .to_string()
+                    } else {
+                        serde_json::to_string(&conflict.payload)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    };
+                    let save_conflict = |reason: &str, user_msg: &str, note: &mut Note| {
+                        let rec = crate::models::SyncConflictRecord {
+                            id: format!("{}:{}", ENTITY_NOTE, note.id),
+                            entity_type: ENTITY_NOTE.to_string(),
+                            entity_id: note.id.clone(),
+                            reason: reason.to_string(),
+                            server_version: conflict.server_version,
+                            local_payload: local_json.clone(),
+                            remote_payload: remote_json.clone(),
+                            local_updated_at: note.updated_at.clone(),
+                            remote_updated_at: conflict.updated_at.clone(),
+                            created_at: now_synced.clone(),
+                        };
+                        let _ = storage::upsert_sync_conflict(&rec);
+                        let _ = storage::remove_outbox(ENTITY_NOTE, &note.id);
+                        note.sync.status = "conflict".to_string();
+                        note.sync.remote_version = conflict.server_version;
+                        note.sync.error = Some(user_msg.to_string());
+                        clear_sync_retry(note);
+                    };
+
+                    if conflict.reason == "empty_segments_overwrite" {
+                        save_conflict("empty_segments_overwrite", EMPTY_SEGMENTS_OVERWRITE_ERR, note);
+                        error_items.push((note.id.clone(), EMPTY_SEGMENTS_OVERWRITE_ERR.to_string()));
+                        did_change = true;
+                        continue;
+                    }
+                    if conflict.deleted {
+                        let msg = "サーバー側で削除済みのノートと競合しました。競合解決画面で確認してください。";
+                        save_conflict("remote_deleted", msg, note);
+                        error_items.push((note.id.clone(), msg.to_string()));
+                        did_change = true;
+                        continue;
+                    }
+
+                    let base = load_note_base(&note.id);
+                    match try_auto_merge_note_conflict(note, &remote_note, base.as_ref()) {
+                        MergeOutcome::Merged(merged_box) => {
+                            let mut merged = *merged_box;
+                            let next_rev = note.sync.local_rev.saturating_add(1);
+                            merged.sync.remote_version = conflict.server_version;
+                            merged.sync.local_rev = next_rev;
+                            merged.sync.status = "pending".to_string();
+                            merged.sync.error = None;
+                            clear_sync_retry(&mut merged);
+                            merged.updated_at =
+                                bump_timestamp_after(&note.updated_at, &conflict.updated_at);
+                            let _ = save_note_base(&remote_note);
+                            let _ = storage::enqueue_outbox(&crate::models::SyncOutboxEntry {
+                                entity_type: ENTITY_NOTE.to_string(),
+                                entity_id: merged.id.clone(),
+                                op: "upsert".to_string(),
+                                local_rev: next_rev,
+                                base_version: Some(conflict.server_version),
+                                idempotency_key: format!(
+                                    "note:{}:{}:{}",
+                                    merged.id,
+                                    next_rev,
+                                    uuid::Uuid::new_v4()
+                                ),
+                                retry_count: 0,
+                                next_retry_at: None,
+                                last_error: None,
+                                updated_at: merged.updated_at.clone(),
+                            });
+                            let _ = storage::delete_sync_conflict_by_entity(ENTITY_NOTE, &merged.id);
+                            *note = merged;
+                            needs_followup = true;
+                            did_change = true;
+                        }
+                        MergeOutcome::NeedsUserResolution { .. } => {
+                            let msg = "同期競合が発生しました。競合解決画面で内容を確認してください。";
+                            save_conflict(&conflict.reason, msg, note);
+                            error_items.push((note.id.clone(), msg.to_string()));
+                            did_change = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Non-note entity conflict: if content is identical, accept silently; otherwise persist conflict.
+        let meta_key = entity_meta_map_key(&conflict.entity_type, &conflict.id);
+        let identical = !conflict.deleted
+            && match conflict.entity_type.as_str() {
+                ENTITY_FOLDER => serde_json::from_value::<crate::models::Folder>(conflict.payload.clone())
+                    .ok()
+                    .zip(guard.folders.iter().find(|f| f.id == conflict.id))
+                    .is_some_and(|(rem, loc)| {
+                        super::v2::folder_fingerprint(&rem) == super::v2::folder_fingerprint(loc)
+                    }),
+                ENTITY_RECIPE => serde_json::from_value::<crate::models::Recipe>(conflict.payload.clone())
+                    .ok()
+                    .zip(guard.recipes.iter().find(|r| r.id == conflict.id))
+                    .is_some_and(|(rem, loc)| {
+                        super::v2::recipe_fingerprint(&rem) == super::v2::recipe_fingerprint(loc)
+                    }),
+                ENTITY_DICTIONARY => serde_json::from_value::<crate::models::DictionaryEntry>(conflict.payload.clone())
+                    .ok()
+                    .zip(guard.dictionary.iter().find(|d| d.id == conflict.id))
+                    .is_some_and(|(rem, loc)| {
+                        super::v2::dictionary_fingerprint(&rem)
+                            == super::v2::dictionary_fingerprint(loc)
+                    }),
+                _ => false,
+            };
+        if identical {
+            if let Some(fp) = push_ctx.pushed_entity_fps.get(&meta_key) {
+                entity_meta_map.insert(
+                    meta_key,
+                    super::v2::EntitySyncMeta {
+                        fp: fp.clone(),
+                        version: conflict.server_version,
+                    },
+                );
+            }
+            match conflict.entity_type.as_str() {
+                ENTITY_FOLDER => {
+                    if let Some(f) = guard.folders.iter_mut().find(|f| f.id == conflict.id) {
+                        f.remote_version = conflict.server_version;
+                        did_change = true;
+                    }
+                }
+                ENTITY_RECIPE => {
+                    if let Some(r) = guard.recipes.iter_mut().find(|r| r.id == conflict.id) {
+                        r.remote_version = conflict.server_version;
+                        did_change = true;
+                    }
+                }
+                ENTITY_DICTIONARY => {
+                    if let Some(d) = guard.dictionary.iter_mut().find(|d| d.id == conflict.id) {
+                        d.remote_version = conflict.server_version;
+                        did_change = true;
+                    }
+                }
+                _ => {}
+            }
+            let _ = storage::remove_outbox(&conflict.entity_type, &conflict.id);
+            let _ = storage::delete_sync_conflict_by_entity(&conflict.entity_type, &conflict.id);
+            continue;
+        }
+
+        let local_payload = match conflict.entity_type.as_str() {
+            ENTITY_FOLDER => guard
+                .folders
+                .iter()
+                .find(|f| f.id == conflict.id)
+                .and_then(|f| serde_json::to_string(f).ok())
+                .unwrap_or_else(|| "{}".to_string()),
+            ENTITY_RECIPE => guard
+                .recipes
+                .iter()
+                .find(|r| r.id == conflict.id)
+                .and_then(|r| serde_json::to_string(r).ok())
+                .unwrap_or_else(|| "{}".to_string()),
+            ENTITY_DICTIONARY => guard
+                .dictionary
+                .iter()
+                .find(|d| d.id == conflict.id)
+                .and_then(|d| serde_json::to_string(d).ok())
+                .unwrap_or_else(|| "{}".to_string()),
+            _ => "{}".to_string(),
+        };
+        let remote_payload = if conflict.deleted {
+            serde_json::json!({ "id": conflict.id, "deleted": true, "updated_at": conflict.updated_at })
+                .to_string()
+        } else {
+            serde_json::to_string(&conflict.payload).unwrap_or_else(|_| "{}".to_string())
+        };
+        let rec = crate::models::SyncConflictRecord {
+            id: format!("{}:{}", conflict.entity_type, conflict.id),
+            entity_type: conflict.entity_type.clone(),
+            entity_id: conflict.id.clone(),
+            reason: if conflict.deleted {
+                "remote_deleted".to_string()
+            } else {
+                conflict.reason.clone()
+            },
+            server_version: conflict.server_version,
+            local_payload,
+            remote_payload,
+            local_updated_at: String::new(),
+            remote_updated_at: conflict.updated_at.clone(),
+            created_at: now_synced.clone(),
+        };
+        let _ = storage::upsert_sync_conflict(&rec);
+        let _ = storage::remove_outbox(&conflict.entity_type, &conflict.id);
+        error_items.push((
+            format!("{}:{}", conflict.entity_type, conflict.id),
+            "同期競合が発生しました".to_string(),
+        ));
+    }
+
+    // 4. Pulled changes ordered by server_seq ASC (immune to client clock skew!).
+    let mut pulled_changes = resp.changes.clone();
+    pulled_changes.sort_by_key(|c| c.server_seq);
+    for change in &pulled_changes {
+        let meta_key = entity_meta_map_key(&change.entity_type, &change.id);
+        match change.entity_type.as_str() {
+            ENTITY_NOTE => {
+                if is_note_protected(&change.id, active_recording_note_id, protected_note_ids) {
+                    continue;
+                }
+                if handled_notes_this_cycle.contains(&change.id) {
+                    continue;
+                }
+                if change.deleted {
+                    if let Some(local) = guard.notes.iter().find(|n| n.id == change.id) {
+                        if local.sync.status == "conflict" {
+                            continue;
+                        }
+                        if matches!(local.sync.status.as_str(), "local" | "pending" | "failed")
+                            && change.version > local.sync.remote_version
+                        {
+                            // Local unsynced edit collides with remote delete -> record conflict.
+                            let local_json =
+                                serde_json::to_string(local).unwrap_or_else(|_| "{}".to_string());
+                            let rec = crate::models::SyncConflictRecord {
+                                id: format!("{}:{}", ENTITY_NOTE, local.id),
+                                entity_type: ENTITY_NOTE.to_string(),
+                                entity_id: local.id.clone(),
+                                reason: "remote_deleted".to_string(),
+                                server_version: change.version,
+                                local_payload: local_json,
+                                remote_payload: serde_json::json!({
+                                    "id": change.id,
+                                    "deleted": true,
+                                    "updated_at": change.updated_at
+                                })
+                                .to_string(),
+                                local_updated_at: local.updated_at.clone(),
+                                remote_updated_at: change.updated_at.clone(),
+                                created_at: now_synced.clone(),
+                            };
+                            let _ = storage::upsert_sync_conflict(&rec);
+                            let _ = storage::remove_outbox(ENTITY_NOTE, &local.id);
+                            if let Some(n) = guard.notes.iter_mut().find(|n| n.id == change.id) {
+                                n.sync.status = "conflict".to_string();
+                                n.sync.remote_version = change.version;
+                                n.sync.error = Some(
+                                    "サーバー側で削除済みのノートと競合しました。競合解決画面で確認してください。"
+                                        .to_string(),
+                                );
+                            }
+                            did_change = true;
+                            continue;
+                        }
+                    }
+                    let removed_notion_page_id = guard
+                        .notes
+                        .iter()
+                        .find(|n| n.id == change.id)
+                        .and_then(|n| n.imported_notion_page_id.clone());
+                    let before = guard.notes.len();
+                    guard.notes.retain(|n| n.id != change.id);
+                    if guard.notes.len() != before {
+                        did_change = true;
+                    }
+                    if let Some(tomb) = guard
+                        .deleted_notes
+                        .iter_mut()
+                        .find(|d| d.note_id == change.id)
+                    {
+                        if !tomb.synced
+                            || compare_timestamps(&change.updated_at, &tomb.deleted_at)
+                                == std::cmp::Ordering::Greater
+                        {
+                            tomb.deleted_at = change.updated_at.clone();
+                            tomb.synced = true;
+                            did_change = true;
+                        }
+                    } else {
+                        guard.deleted_notes.push(crate::models::DeletedNoteRecord {
+                            note_id: change.id.clone(),
+                            notion_page_id: removed_notion_page_id,
+                            deleted_at: change.updated_at.clone(),
+                            synced: true,
+                        });
+                        did_change = true;
+                    }
+                    let _ = delete_note_base(&change.id);
+                    let _ = storage::remove_outbox(ENTITY_NOTE, &change.id);
+                    continue;
+                }
+
+                // Upsert note from server_seq stream
+                if let Some(existing) = guard.notes.iter_mut().find(|n| n.id == change.id) {
+                    if existing.sync.status == "conflict" {
+                        continue;
+                    }
+                    // Self-echo or already-applied version: skip safely.
+                    if existing.sync.status == "synced"
+                        && existing.sync.remote_version > 0
+                        && change.version <= existing.sync.remote_version
+                    {
+                        continue;
+                    }
+                    if existing.sync.status == "synced" {
+                        // Trust server_seq/version even if peer device clock drifted backward!
+                        if !existing.segments.is_empty()
+                            && payload_segments_empty(&change.payload)
+                            && !payload_allows_clear_segments(&change.payload)
+                        {
+                            continue;
+                        }
+                        if payload_body_is_empty(&change.payload) && !note_body_is_empty(existing) {
+                            continue;
+                        }
+                        let mut chats = Vec::new();
+                        apply_remote_payload(existing, &change.payload, &mut chats);
+                        if !chats.is_empty() {
+                            merged_chats.insert(existing.id.clone(), chats);
+                        }
+                        existing.sync.remote_version = change.version;
+                        existing.sync.status = "synced".to_string();
+                        existing.sync.error = None;
+                        existing.sync.last_synced_at = Some(change.updated_at.clone());
+                        clear_sync_retry(existing);
+                        let _ = save_note_base(existing);
+                        if settings.cloud_only_mode {
+                            strip_cloud_only_local_body(existing);
+                        }
+                        did_change = true;
+                    } else if change.version > existing.sync.remote_version {
+                        // Local unsynced edit + newer remote change arrived -> 3-way merge or conflict!
+                        let remote_note = remote_payload_to_note(
+                            &change.id,
+                            &change.updated_at,
+                            &change.payload,
+                            None,
+                        );
+                        let base = load_note_base(&existing.id);
+                        match try_auto_merge_note_conflict(existing, &remote_note, base.as_ref()) {
+                            MergeOutcome::Merged(merged_box) => {
+                                let mut merged = *merged_box;
+                                let next_rev = existing.sync.local_rev.saturating_add(1);
+                                merged.sync.remote_version = change.version;
+                                merged.sync.local_rev = next_rev;
+                                merged.sync.status = "pending".to_string();
+                                merged.sync.error = None;
+                                clear_sync_retry(&mut merged);
+                                merged.updated_at =
+                                    bump_timestamp_after(&existing.updated_at, &change.updated_at);
+                                let _ = save_note_base(&remote_note);
+                                let _ = storage::enqueue_outbox(&crate::models::SyncOutboxEntry {
+                                    entity_type: ENTITY_NOTE.to_string(),
+                                    entity_id: merged.id.clone(),
+                                    op: "upsert".to_string(),
+                                    local_rev: next_rev,
+                                    base_version: Some(change.version),
+                                    idempotency_key: format!(
+                                        "note:{}:{}:{}",
+                                        merged.id,
+                                        next_rev,
+                                        uuid::Uuid::new_v4()
+                                    ),
+                                    retry_count: 0,
+                                    next_retry_at: None,
+                                    last_error: None,
+                                    updated_at: merged.updated_at.clone(),
+                                });
+                                *existing = merged;
+                                needs_followup = true;
+                                did_change = true;
+                            }
+                            MergeOutcome::NeedsUserResolution { .. } => {
+                                let local_json = serde_json::to_string(existing)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                let remote_json = serde_json::to_string(&change.payload)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                let rec = crate::models::SyncConflictRecord {
+                                    id: format!("{}:{}", ENTITY_NOTE, existing.id),
+                                    entity_type: ENTITY_NOTE.to_string(),
+                                    entity_id: existing.id.clone(),
+                                    reason: "version_mismatch".to_string(),
+                                    server_version: change.version,
+                                    local_payload: local_json,
+                                    remote_payload: remote_json,
+                                    local_updated_at: existing.updated_at.clone(),
+                                    remote_updated_at: change.updated_at.clone(),
+                                    created_at: now_synced.clone(),
+                                };
+                                let _ = storage::upsert_sync_conflict(&rec);
+                                let _ = storage::remove_outbox(ENTITY_NOTE, &existing.id);
+                                existing.sync.status = "conflict".to_string();
+                                existing.sync.remote_version = change.version;
+                                existing.sync.error = Some(
+                                    "同期競合が発生しました。競合解決画面で内容を確認してください。"
+                                        .to_string(),
+                                );
+                                clear_sync_retry(existing);
+                                did_change = true;
+                            }
+                        }
+                    }
+                } else {
+                    // New remote note
+                    if let Some(tomb) = guard
+                        .deleted_notes
+                        .iter()
+                        .find(|d| d.note_id == change.id)
+                    {
+                        if !tomb.synced {
+                            continue;
+                        }
+                        guard.deleted_notes.retain(|d| d.note_id != change.id);
+                    }
+                    let mut note = Note {
+                        id: change.id.clone(),
+                        title: String::new(),
+                        created_at: change.updated_at.clone(),
+                        updated_at: change.updated_at.clone(),
+                        duration_sec: 0,
+                        folder_id: "personal".to_string(),
+                        tags: Vec::new(),
+                        participants: Vec::new(),
+                        manual_notes: String::new(),
+                        segments: Vec::new(),
+                        summary: String::new(),
+                        decisions: Vec::new(),
+                        action_items: Vec::new(),
+                        follow_up_draft: String::new(),
+                        asr_model_id: settings.active_asr_model_id.clone(),
+                        asr_provider_label: String::new(),
+                        language: settings.language.clone(),
+                        diarization_supported: false,
+                        sync: Default::default(),
+                        audio_path: None,
+                        audio_encrypted: false,
+                        storage_mode: if settings.cloud_only_mode {
+                            "cloud_only".to_string()
+                        } else {
+                            "local".to_string()
+                        },
+                        pinned: false,
+                        summary_history: Vec::new(),
+                        transcribe_pending: false,
+                        remote_recording: None,
+                        imported_notion_page_id: None,
+                    };
+                    let mut chats = Vec::new();
+                    apply_remote_payload(&mut note, &change.payload, &mut chats);
+                    note.sync.remote_version = change.version;
+                    note.sync.status = "synced".to_string();
+                    note.sync.last_synced_at = Some(change.updated_at.clone());
+                    let _ = save_note_base(&note);
+                    if settings.cloud_only_mode {
+                        strip_cloud_only_local_body(&mut note);
+                    }
+                    if !chats.is_empty() {
+                        merged_chats.insert(note.id.clone(), chats);
+                    }
+                    guard.notes.push(note);
+                    did_change = true;
+                }
+            }
+            ENTITY_FOLDER => {
+                if storage::get_outbox_entry(ENTITY_FOLDER, &change.id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                if apply_v2_folder_change(&mut guard.folders, change) {
+                    did_change = true;
+                }
+                if change.deleted {
+                    entity_meta_map.remove(&meta_key);
+                } else if let Some(f) = guard.folders.iter().find(|f| f.id == change.id) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: super::v2::folder_fingerprint(f),
+                            version: change.version,
+                        },
+                    );
+                }
+            }
+            ENTITY_RECIPE => {
+                if storage::get_outbox_entry(ENTITY_RECIPE, &change.id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                if apply_v2_recipe_change(&mut guard.recipes, change) {
+                    did_change = true;
+                }
+                if change.deleted {
+                    entity_meta_map.remove(&meta_key);
+                } else if let Some(r) = guard.recipes.iter().find(|r| r.id == change.id) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: super::v2::recipe_fingerprint(r),
+                            version: change.version,
+                        },
+                    );
+                }
+            }
+            ENTITY_DICTIONARY => {
+                if storage::get_outbox_entry(ENTITY_DICTIONARY, &change.id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                if apply_v2_dictionary_change(&mut guard.dictionary, change) {
+                    did_change = true;
+                }
+                if change.deleted {
+                    entity_meta_map.remove(&meta_key);
+                } else if let Some(d) = guard.dictionary.iter().find(|d| d.id == change.id) {
+                    entity_meta_map.insert(
+                        meta_key,
+                        super::v2::EntitySyncMeta {
+                            fp: super::v2::dictionary_fingerprint(d),
+                            version: change.version,
+                        },
+                    );
+                }
+            }
+            ENTITY_CHAT => {
+                if storage::get_outbox_entry(ENTITY_CHAT, &change.id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                if apply_v2_chat_change(
+                    &mut guard.chat_history,
+                    &mut guard.popup_chat_sessions,
+                    change,
+                ) {
+                    did_change = true;
+                }
+                if change.deleted {
+                    entity_meta_map.remove(&meta_key);
+                } else if let Some(raw_id) = change.id.strip_prefix("history:") {
+                    if let Some(h) = guard.chat_history.iter().find(|h| h.id == raw_id) {
+                        entity_meta_map.insert(
+                            meta_key,
+                            super::v2::EntitySyncMeta {
+                                fp: super::v2::chat_history_fingerprint(h),
+                                version: change.version,
+                            },
+                        );
+                    }
+                } else if let Some(raw_id) = change.id.strip_prefix("popup:") {
+                    if let Some(s) = guard.popup_chat_sessions.iter().find(|s| s.id == raw_id) {
+                        entity_meta_map.insert(
+                            meta_key,
+                            super::v2::EntitySyncMeta {
+                                fp: super::v2::popup_chat_fingerprint(s),
+                                version: change.version,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Legacy `payload.chat_sessions` read compatibility on pull
+    for (note_id, chats) in merged_chats {
+        if merge_note_chat_sessions(&mut guard.popup_chat_sessions, &note_id, chats) {
+            did_change = true;
+        }
+    }
+
+    if let Some(presences) = presences {
+        for note in &mut guard.notes {
+            let peer = presences
+                .iter()
+                .find(|p| p.note_id == note.id)
+                .filter(|p| presence_visible_to_peer(p, local_device_id, Utc::now()));
+            let next_rr = peer.map(|p| RemoteRecordingInfo {
+                device_id: p.device_id.clone(),
+                device_name: p.device_name.clone(),
+                note_id: p.note_id.clone(),
+                heartbeat_at: p.heartbeat_at.clone(),
+            });
+            if note.remote_recording != next_rr {
+                note.remote_recording = next_rr;
+                did_change = true;
+            }
+        }
+    }
+
+    if did_change {
+        guard
+            .notes
+            .sort_by(|a, b| compare_timestamps(&b.created_at, &a.created_at));
+    }
+
+    let _ = base_url;
+    (did_change, error_items, needs_followup)
+}
+
+async fn run_sync_cycle_v2(
+    ts_provider: &super::tailscale::TailscaleServerProvider,
+    data: &Arc<Mutex<AppDataSnapshot>>,
+    active_recording_note_id: Option<&Mutex<Option<String>>>,
+    sync_protection: Option<&SyncProtectionMap>,
+    device_id: &str,
+    device_name: &str,
+) -> Result<SyncCycleResult, String> {
+    use super::v2::{
+        chat_history_fingerprint, chat_history_v2_payload, current_platform,
+        dictionary_fingerprint, entity_meta_map_key, folder_fingerprint, load_entity_meta_map,
+        popup_chat_fingerprint, popup_chat_v2_payload, recipe_fingerprint, save_entity_meta_map,
+        ENTITY_CHAT, ENTITY_DICTIONARY, ENTITY_FOLDER, ENTITY_NOTE, ENTITY_RECIPE,
+    };
+
+    let (settings, folders, recipes, dictionary, popup_chat_sessions, chat_history, deleted_notes, notes_snapshot) = {
+        let guard = data.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.settings.clone(),
+            guard.folders.clone(),
+            guard.recipes.clone(),
+            guard.dictionary.clone(),
+            guard.popup_chat_sessions.clone(),
+            guard.chat_history.clone(),
+            guard.deleted_notes.clone(),
+            guard.notes.clone(),
+        )
+    };
+    let folder_name = |folder_id: &str| -> String {
+        folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "一般".to_string())
+    };
+    let base_url = ts_provider.base_url().to_string();
+    let since_seq = storage::get_last_server_seq(&base_url)?;
+    let mut entity_meta_map = load_entity_meta_map(&base_url);
+    let mut push_changes: Vec<super::v2::V2ChangeInput> = Vec::new();
+    let mut push_ctx = V2PushContext::default();
+
+    let protected_before_push = sync_protection.map(SyncProtectionMap::snapshot_active);
+    let active_rec_before_push = active_recording_note_id
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+
+    // 1. Notes (never include duplicate `chat_sessions` inside note payloads on v2!)
+    for note in &notes_snapshot {
+        if is_note_protected(
+            &note.id,
+            active_rec_before_push.as_deref(),
+            protected_before_push.as_ref(),
+        ) {
+            continue;
+        }
+        let status = note.sync.status.as_str();
+        let due = status == "local"
+            || status == "pending"
+            || (status == "failed" && sync_retry_is_due(note));
+        if !due {
+            continue;
+        }
+        let fname = folder_name(&note.folder_id);
+        let base_version = if note.sync.remote_version > 0 {
+            Some(note.sync.remote_version)
+        } else {
+            None
+        };
+        if is_stripped_cloud_only_note(note)
+            || (note.sync.last_synced_at.is_some()
+                && note.segments.is_empty()
+                && !note_body_is_empty(note))
+        {
+            match ts_provider.fetch_note(&note.id).await {
+                Ok(Some(remote)) if !remote.deleted => {
+                    let merged = merge_local_metadata_onto_remote_cloud_only(
+                        note, &remote, device_id, &fname, &[],
+                    );
+                    if let Some(ch) = enqueue_and_make_change(
+                        ENTITY_NOTE,
+                        &note.id,
+                        "upsert",
+                        note.sync.local_rev,
+                        base_version,
+                        merged.updated_at,
+                        merged.payload,
+                    ) {
+                        push_ctx
+                            .pushed_note_ts
+                            .insert(note.id.clone(), note.updated_at.clone());
+                        push_ctx
+                            .pushed_items
+                            .push((ENTITY_NOTE.to_string(), note.id.clone()));
+                        push_changes.push(ch);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    push_ctx
+                        .pushed_note_ts
+                        .insert(note.id.clone(), note.updated_at.clone());
+                    push_ctx.fetch_failed.push((
+                        note.id.clone(),
+                        "クラウド上にノート本文が見つかりません。".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    push_ctx
+                        .pushed_note_ts
+                        .insert(note.id.clone(), note.updated_at.clone());
+                    push_ctx.fetch_failed.push((
+                        note.id.clone(),
+                        ts_provider.sanitize(format!("クラウド本文の取得に失敗しました: {err}")),
+                    ));
+                }
+            }
+            continue;
+        }
+        if !should_push_note(note) {
+            continue;
+        }
+        let payload = note_sync_payload(note, &fname, &[]);
+        if let Some(ch) = enqueue_and_make_change(
+            ENTITY_NOTE,
+            &note.id,
+            "upsert",
+            note.sync.local_rev,
+            base_version,
+            note.updated_at.clone(),
+            payload,
+        ) {
+            push_ctx
+                .pushed_note_ts
+                .insert(note.id.clone(), note.updated_at.clone());
+            push_ctx
+                .pushed_items
+                .push((ENTITY_NOTE.to_string(), note.id.clone()));
+            push_changes.push(ch);
+        }
+    }
+
+    // 2. Deleted note tombstones
+    for deleted in &deleted_notes {
+        if deleted.synced {
+            continue;
+        }
+        if let Some(ch) = enqueue_and_make_change(
+            ENTITY_NOTE,
+            &deleted.note_id,
+            "delete",
+            0,
+            None,
+            deleted.deleted_at.clone(),
+            json!({}),
+        ) {
+            push_ctx
+                .pushed_deleted_note_ts
+                .insert(deleted.note_id.clone(), deleted.deleted_at.clone());
+            push_ctx
+                .pushed_items
+                .push((ENTITY_NOTE.to_string(), deleted.note_id.clone()));
+            push_changes.push(ch);
+        }
+    }
+
+    let now_ts = utc_now_rfc3339();
+    // 3. Folders / Recipes / Dictionary
+    for folder in &folders {
+        let fp = folder_fingerprint(folder);
+        let mk = entity_meta_map_key(ENTITY_FOLDER, &folder.id);
+        let prev = entity_meta_map.get(&mk);
+        if prev.is_some_and(|m| m.fp == fp) {
+            continue;
+        }
+        let base_ver = if folder.remote_version > 0 {
+            Some(folder.remote_version)
+        } else {
+            prev.map(|m| m.version).filter(|&v| v > 0)
+        };
+        let ts = if folder.updated_at.trim().is_empty() {
+            now_ts.clone()
+        } else {
+            folder.updated_at.clone()
+        };
+        if let Ok(payload) = serde_json::to_value(folder) {
+            if let Some(ch) = enqueue_and_make_change(
+                ENTITY_FOLDER,
+                &folder.id,
+                "upsert",
+                0,
+                base_ver,
+                ts,
+                payload,
+            ) {
+                push_ctx.pushed_entity_fps.insert(mk, fp);
+                push_ctx
+                    .pushed_items
+                    .push((ENTITY_FOLDER.to_string(), folder.id.clone()));
+                push_changes.push(ch);
+            }
+        }
+    }
+    for recipe in &recipes {
+        let fp = recipe_fingerprint(recipe);
+        let mk = entity_meta_map_key(ENTITY_RECIPE, &recipe.id);
+        let prev = entity_meta_map.get(&mk);
+        if prev.is_some_and(|m| m.fp == fp) {
+            continue;
+        }
+        let base_ver = if recipe.remote_version > 0 {
+            Some(recipe.remote_version)
+        } else {
+            prev.map(|m| m.version).filter(|&v| v > 0)
+        };
+        let ts = if recipe.updated_at.trim().is_empty() {
+            now_ts.clone()
+        } else {
+            recipe.updated_at.clone()
+        };
+        if let Ok(payload) = serde_json::to_value(recipe) {
+            if let Some(ch) = enqueue_and_make_change(
+                ENTITY_RECIPE,
+                &recipe.id,
+                "upsert",
+                0,
+                base_ver,
+                ts,
+                payload,
+            ) {
+                push_ctx.pushed_entity_fps.insert(mk, fp);
+                push_ctx
+                    .pushed_items
+                    .push((ENTITY_RECIPE.to_string(), recipe.id.clone()));
+                push_changes.push(ch);
+            }
+        }
+    }
+    for entry in &dictionary {
+        let fp = dictionary_fingerprint(entry);
+        let mk = entity_meta_map_key(ENTITY_DICTIONARY, &entry.id);
+        let prev = entity_meta_map.get(&mk);
+        if prev.is_some_and(|m| m.fp == fp) {
+            continue;
+        }
+        let base_ver = if entry.remote_version > 0 {
+            Some(entry.remote_version)
+        } else {
+            prev.map(|m| m.version).filter(|&v| v > 0)
+        };
+        let ts = if entry.updated_at.trim().is_empty() {
+            now_ts.clone()
+        } else {
+            entry.updated_at.clone()
+        };
+        if let Ok(payload) = serde_json::to_value(entry) {
+            if let Some(ch) = enqueue_and_make_change(
+                ENTITY_DICTIONARY,
+                &entry.id,
+                "upsert",
+                0,
+                base_ver,
+                ts,
+                payload,
+            ) {
+                push_ctx.pushed_entity_fps.insert(mk, fp);
+                push_ctx
+                    .pushed_items
+                    .push((ENTITY_DICTIONARY.to_string(), entry.id.clone()));
+                push_changes.push(ch);
+            }
+        }
+    }
+
+    // 4. Unified chats (history + popup)
+    for item in &chat_history {
+        let cid = format!("history:{}", item.id);
+        let fp = chat_history_fingerprint(item);
+        let mk = entity_meta_map_key(ENTITY_CHAT, &cid);
+        let prev = entity_meta_map.get(&mk);
+        if prev.is_some_and(|m| m.fp == fp) {
+            continue;
+        }
+        let base_ver = prev.map(|m| m.version).filter(|&v| v > 0);
+        if let Some(ch) = enqueue_and_make_change(
+            ENTITY_CHAT,
+            &cid,
+            "upsert",
+            0,
+            base_ver,
+            item.timestamp.clone(),
+            chat_history_v2_payload(item),
+        ) {
+            push_ctx.pushed_entity_fps.insert(mk, fp);
+            push_ctx.pushed_items.push((ENTITY_CHAT.to_string(), cid));
+            push_changes.push(ch);
+        }
+    }
+    for session in &popup_chat_sessions {
+        let cid = format!("popup:{}", session.id);
+        let fp = popup_chat_fingerprint(session);
+        let mk = entity_meta_map_key(ENTITY_CHAT, &cid);
+        let prev = entity_meta_map.get(&mk);
+        if prev.is_some_and(|m| m.fp == fp) {
+            continue;
+        }
+        let base_ver = prev.map(|m| m.version).filter(|&v| v > 0);
+        if let Some(ch) = enqueue_and_make_change(
+            ENTITY_CHAT,
+            &cid,
+            "upsert",
+            0,
+            base_ver,
+            session.updated_at.clone(),
+            popup_chat_v2_payload(session),
+        ) {
+            push_ctx.pushed_entity_fps.insert(mk, fp);
+            push_ctx.pushed_items.push((ENTITY_CHAT.to_string(), cid));
+            push_changes.push(ch);
+        }
+    }
+
+    // 5. Pending delete tombstones already queued in sync_outbox for non-note entities
+    if let Ok(outbox_rows) = storage::list_outbox() {
+        for row in outbox_rows {
+            if row.op != "delete" || row.entity_type == ENTITY_NOTE {
+                continue;
+            }
+            if !outbox_retry_is_due(&row) {
+                continue;
+            }
+            push_ctx
+                .pushed_items
+                .push((row.entity_type.clone(), row.entity_id.clone()));
+            push_changes.push(super::v2::V2ChangeInput {
+                entity_type: row.entity_type,
+                id: row.entity_id,
+                base_version: row.base_version,
+                idempotency_key: Some(row.idempotency_key),
+                deleted: true,
+                updated_at: row.updated_at,
+                payload: json!({}),
+            });
+        }
+    }
+
+    let req = super::v2::V2SyncRequest {
+        device_id: device_id.to_string(),
+        device_name: device_name.to_string(),
+        platform: current_platform().to_string(),
+        app_version: super::v2::app_version().to_string(),
+        since_seq,
+        limit: 200,
+        changes: push_changes,
+    };
+
+    let resp = match super::v2::sync_v2(ts_provider, &req).await {
+        Ok(r) => r,
+        Err(e) => {
+            let redacted = ts_provider.sanitize(e);
+            for (et, eid) in &push_ctx.pushed_items {
+                record_outbox_failure(et, eid, &redacted);
+            }
+            let active_rec_id = active_recording_note_id
+                .and_then(|m| m.lock().unwrap_or_else(|err| err.into_inner()).clone());
+            let protected_ids = sync_protection.map(SyncProtectionMap::snapshot_active);
+            let did_mark = {
+                let mut guard = data.lock().unwrap_or_else(|err| err.into_inner());
+                let mut changed = false;
+                for note in &mut guard.notes {
+                    let Some(pushed_ts) = push_ctx.pushed_note_ts.get(&note.id) else {
+                        continue;
+                    };
+                    if note.updated_at != *pushed_ts
+                        || is_note_protected(&note.id, active_rec_id.as_deref(), protected_ids.as_ref())
+                        || !matches!(note.sync.status.as_str(), "local" | "pending" | "failed")
+                    {
+                        continue;
+                    }
+                    mark_sync_failed(note, redacted.clone());
+                    changed = true;
+                }
+                if changed {
+                    let _ = storage::save_snapshot(&guard);
+                }
+                changed
+            };
+            if did_mark {
+                let _ = storage::flush_snapshot_sync_checked();
+            }
+            let _ = storage::kv_set("last_sync_error", &redacted);
+            return Err(redacted);
+        }
+    };
+
+    let presences = if notes_snapshot.is_empty() {
+        None
+    } else {
+        ts_provider.list_presence().await.ok()
+    };
+
+    let active_rec_id = active_recording_note_id
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let protected_ids = sync_protection.map(SyncProtectionMap::snapshot_active);
+
+    let (did_change, error_items, needs_followup) = {
+        let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
+        let res = apply_v2_sync_response(
+            &mut guard,
+            &settings,
+            &base_url,
+            device_id,
+            &push_ctx,
+            &resp,
+            &mut entity_meta_map,
+            presences,
+            active_rec_id.as_deref(),
+            protected_ids.as_ref(),
+            &|s| ts_provider.sanitize(s),
+        );
+        if res.0 {
+            storage::save_snapshot(&guard)?;
+        }
+        res
+    };
+
+    // CRITICAL durability order: flush SQLite snapshot BEFORE advancing last_server_seq!
+    if did_change {
+        storage::flush_snapshot_sync_checked().inspect_err(|e| {
+            let redacted = ts_provider.sanitize(e.clone());
+            let _ = storage::kv_set("last_sync_error", &redacted);
+        })?;
+    }
+
+    let _ = save_entity_meta_map(&base_url, &entity_meta_map);
+    if resp.next_seq > since_seq {
+        storage::set_last_server_seq(&base_url, resp.next_seq)?;
+    }
+
+    let synced_at = utc_now_rfc3339();
+    let _ = storage::kv_set("last_sync_at", &synced_at);
+    let partial_error = if error_items.is_empty() {
+        let _ = storage::kv_delete("last_sync_error");
+        None
+    } else {
+        let msg = ts_provider.sanitize(format!(
+            "{} 件の同期項目でエラーまたは競合が発生しました: {}",
+            error_items.len(),
+            error_items
+                .iter()
+                .map(|(id, err)| format!("{id}: {err}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+        let _ = storage::kv_set("last_sync_error", &msg);
+        Some(msg)
+    };
+
+    if needs_followup {
+        sync_rerun_requested().store(true, Ordering::SeqCst);
+    }
 
     let snap = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(SyncCycleResult {
@@ -3781,5 +5178,173 @@ mod tests {
             snap.notes.iter().find(|n| n.id == "n-synced").unwrap().sync.status,
             "synced"
         );
+    }
+
+    #[test]
+    fn v2_sync_handles_clock_skew_conflicts_auto_merge_and_empty_segments_guard() {
+        let dir = std::env::temp_dir().join(format!("notelet-v2-eng-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("NOTELET_DATA_DIR", &dir);
+
+        let mut base = with_content(test_note("2026-12-17T10:00:00.000Z"));
+        base.sync.status = "synced".to_string();
+        base.sync.remote_version = 3;
+
+        // Note 1: synced note receives a change with a 10-minute-PAST clock timestamp -> MUST still apply via server_seq!
+        let mut n_skew = base.clone();
+        n_skew.id = "n-skew".to_string();
+
+        // Note 2: disjoint metadata edit (local tags) vs remote manual_notes -> auto-merge!
+        let mut n_merge = base.clone();
+        n_merge.id = "n-merge".to_string();
+        super::super::v2::save_note_base(&n_merge).unwrap();
+        n_merge.tags = vec!["local-tag".to_string()];
+        n_merge.sync.status = "pending".to_string();
+        n_merge.sync.local_rev = 1;
+
+        // Note 3: overlapping manual_notes conflict -> MUST save to sync_conflicts and mark status="conflict"!
+        let mut n_conflict = base.clone();
+        n_conflict.id = "n-conflict".to_string();
+        super::super::v2::save_note_base(&n_conflict).unwrap();
+        n_conflict.manual_notes = "ローカル本文編集".to_string();
+        n_conflict.sync.status = "pending".to_string();
+        n_conflict.sync.local_rev = 1;
+
+        // Note 4: empty_segments_overwrite -> MUST preserve local segments and save conflict!
+        let mut n_empty = base.clone();
+        n_empty.id = "n-empty".to_string();
+        n_empty.sync.status = "pending".to_string();
+
+        let settings = AppSettings::default();
+        let mut snap = AppDataSnapshot {
+            notes: vec![n_skew.clone(), n_merge.clone(), n_conflict.clone(), n_empty.clone()],
+            folders: Vec::new(),
+            dictionary: Vec::new(),
+            recipes: Vec::new(),
+            settings: settings.clone(),
+            audit_logs: Vec::new(),
+            chat_history: Vec::new(),
+            popup_chat_sessions: Vec::new(),
+            deleted_notes: Vec::new(),
+        };
+
+        let mut push_ctx = V2PushContext::default();
+        for n in [&n_merge, &n_conflict, &n_empty] {
+            push_ctx.pushed_note_ts.insert(n.id.clone(), n.updated_at.clone());
+        }
+
+        let mut remote_merge_payload = serde_json::to_value(&base).unwrap();
+        remote_merge_payload["id"] = json!("n-merge");
+        remote_merge_payload["manual_notes"] = json!("リモート追記");
+
+        let mut remote_conflict_payload = serde_json::to_value(&base).unwrap();
+        remote_conflict_payload["id"] = json!("n-conflict");
+        remote_conflict_payload["manual_notes"] = json!("リモート競合編集");
+
+        let mut remote_skew_payload = serde_json::to_value(&base).unwrap();
+        remote_skew_payload["id"] = json!("n-skew");
+        remote_skew_payload["summary"] = json!("10分遅れ端末からの更新");
+
+        let resp = super::super::v2::V2SyncResponse {
+            protocol_version: 2,
+            latest_seq: 100,
+            next_seq: 100,
+            has_more: false,
+            accepted: Vec::new(),
+            conflicts: vec![
+                super::super::v2::V2ConflictItem {
+                    entity_type: "note".to_string(),
+                    id: "n-merge".to_string(),
+                    reason: "version_mismatch".to_string(),
+                    server_version: 4,
+                    server_seq: 98,
+                    deleted: false,
+                    updated_at: "2026-12-17T10:01:00.000Z".to_string(),
+                    device_id: "peer".to_string(),
+                    payload: remote_merge_payload,
+                },
+                super::super::v2::V2ConflictItem {
+                    entity_type: "note".to_string(),
+                    id: "n-conflict".to_string(),
+                    reason: "version_mismatch".to_string(),
+                    server_version: 5,
+                    server_seq: 99,
+                    deleted: false,
+                    updated_at: "2026-12-17T10:02:00.000Z".to_string(),
+                    device_id: "peer".to_string(),
+                    payload: remote_conflict_payload,
+                },
+                super::super::v2::V2ConflictItem {
+                    entity_type: "note".to_string(),
+                    id: "n-empty".to_string(),
+                    reason: "empty_segments_overwrite".to_string(),
+                    server_version: 6,
+                    server_seq: 100,
+                    deleted: false,
+                    updated_at: "2026-12-17T10:03:00.000Z".to_string(),
+                    device_id: "peer".to_string(),
+                    payload: json!({ "segments": [] }),
+                },
+            ],
+            failed: Vec::new(),
+            changes: vec![super::super::v2::V2PulledChange {
+                server_seq: 97,
+                entity_type: "note".to_string(),
+                id: "n-skew".to_string(),
+                version: 4,
+                deleted: false,
+                // 10 minutes earlier than local updated_at!
+                updated_at: "2026-12-17T09:50:00.000Z".to_string(),
+                device_id: "skewed-peer".to_string(),
+                payload: remote_skew_payload,
+            }],
+            server_time: "2026-12-17T10:03:01.000Z".to_string(),
+        };
+
+        let mut entity_meta = HashMap::new();
+        let (changed, _errs, followup) = apply_v2_sync_response(
+            &mut snap,
+            &settings,
+            "http://example.invalid",
+            "local-dev",
+            &push_ctx,
+            &resp,
+            &mut entity_meta,
+            None,
+            None,
+            None,
+            &|s| s,
+        );
+        assert!(changed);
+        assert!(followup);
+
+        // Clock-skewed pull applied via server_seq/version
+        let skew_after = snap.notes.iter().find(|n| n.id == "n-skew").unwrap();
+        assert_eq!(skew_after.summary, "10分遅れ端末からの更新");
+        assert_eq!(skew_after.sync.remote_version, 4);
+
+        // Auto-merged note combined tags + remote manual_notes and queued follow-up push
+        let merge_after = snap.notes.iter().find(|n| n.id == "n-merge").unwrap();
+        assert_eq!(merge_after.tags, vec!["local-tag".to_string()]);
+        assert_eq!(merge_after.manual_notes, "リモート追記");
+        assert_eq!(merge_after.sync.status, "pending");
+        assert_eq!(merge_after.sync.remote_version, 4);
+        assert!(storage::get_outbox_entry("note", "n-merge").unwrap().is_some());
+
+        // Overlapping conflict saved to sync_conflicts and NEVER overwritten
+        let conflict_after = snap.notes.iter().find(|n| n.id == "n-conflict").unwrap();
+        assert_eq!(conflict_after.sync.status, "conflict");
+        assert_eq!(conflict_after.manual_notes, "ローカル本文編集");
+        assert!(storage::get_sync_conflict("note:n-conflict").unwrap().is_some());
+
+        // Empty segments overwrite preserved local segments and saved conflict
+        let empty_after = snap.notes.iter().find(|n| n.id == "n-empty").unwrap();
+        assert_eq!(empty_after.sync.status, "conflict");
+        assert_eq!(empty_after.segments.len(), 1);
+        assert!(storage::get_sync_conflict("note:n-empty").unwrap().is_some());
+
+        storage::close_cached_db();
+        std::env::remove_var("NOTELET_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

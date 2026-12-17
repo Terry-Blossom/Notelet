@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   AppDataSnapshot,
   AppSettings,
@@ -20,6 +21,7 @@ import {
   NotionImportResult,
   NotionTarget,
   PopupChatSession,
+  PresenceUpdatedEvent,
   ProviderInfo,
   Recipe,
   RecordingOverlayConfig,
@@ -28,6 +30,11 @@ import {
   SecretStatus,
   StorageStats,
   SyncConfig,
+  SyncConflictRecord,
+  SyncConflictStrategy,
+  SyncDiagnostics,
+  SyncHandshakeInfo,
+  SyncSseStatusEvent,
   TranscriptSegment,
   UpdateCheckResult,
 } from '../types';
@@ -278,6 +285,112 @@ export async function apiSyncSetConfig(params: {
 
 export async function apiSyncTestConnection(): Promise<void> {
   return invoke<void>('sync_test_connection');
+}
+
+const DEFAULT_SYNC_DIAGNOSTICS: SyncDiagnostics = {
+  sse_state: 'offline',
+  server_version: null,
+  protocol_version: null,
+  v2_supported: false,
+  outbox_pending_count: 0,
+  outbox_retry_count: 0,
+  conflict_count: 0,
+  last_sync_at: null,
+  last_error_redacted: null,
+  last_server_seq: 0,
+};
+
+function isMissingTauriCommandError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /unknown command|command .* not found|does not exist/i.test(msg);
+}
+
+export async function apiGetSyncDiagnostics(): Promise<SyncDiagnostics> {
+  if (!isTauriRuntime()) return DEFAULT_SYNC_DIAGNOSTICS;
+  try {
+    const res = await invoke<SyncDiagnostics | null>('get_sync_diagnostics');
+    if (res && typeof res === 'object' && 'sse_state' in res) {
+      return res;
+    }
+    return DEFAULT_SYNC_DIAGNOSTICS;
+  } catch (err) {
+    if (isMissingTauriCommandError(err)) {
+      return DEFAULT_SYNC_DIAGNOSTICS;
+    }
+    throw err;
+  }
+}
+
+export async function apiTestSyncConnectionDetail(): Promise<SyncHandshakeInfo | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<SyncHandshakeInfo | null>('test_sync_connection_detail');
+    if (res && typeof res === 'object' && 'protocol_version' in res) {
+      return res;
+    }
+    // Fallback for legacy mocks/runtimes that do not implement test_sync_connection_detail
+    await invoke<void>('sync_test_connection');
+    return null;
+  } catch (err) {
+    if (isMissingTauriCommandError(err)) {
+      await invoke<void>('sync_test_connection');
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function apiListSyncConflicts(): Promise<SyncConflictRecord[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const res = await invoke<SyncConflictRecord[] | null>('list_sync_conflicts');
+    return Array.isArray(res) ? res : [];
+  } catch (err) {
+    if (isMissingTauriCommandError(err)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+export async function apiResolveSyncConflict(
+  conflictId: string,
+  strategy: SyncConflictStrategy
+): Promise<AppDataSnapshot | null> {
+  return invoke<AppDataSnapshot | null>('resolve_sync_conflict', { conflictId, strategy });
+}
+
+export async function apiForceFullResync(): Promise<AppDataSnapshot | null> {
+  return invoke<AppDataSnapshot | null>('force_full_resync');
+}
+
+export async function apiRetryFailedSync(): Promise<AppDataSnapshot | null> {
+  return invoke<AppDataSnapshot | null>('retry_failed_sync');
+}
+
+export async function apiRestartSyncSse(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('restart_sync_sse');
+  } catch (err) {
+    if (!isMissingTauriCommandError(err)) {
+      throw err;
+    }
+  }
+}
+
+export function onSyncSseStatus(
+  handler: (payload: SyncSseStatusEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<SyncSseStatusEvent>('sync-sse-status', (ev) => handler(ev.payload));
+}
+
+export function onPresenceUpdated(
+  handler: (payload: PresenceUpdatedEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<PresenceUpdatedEvent>('presence-updated', (ev) => handler(ev.payload));
 }
 
 export async function apiSyncNow(): Promise<AppDataSnapshot> {

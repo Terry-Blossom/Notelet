@@ -188,6 +188,8 @@ pub(super) fn apply_chat_actions(
                                 name: fname.to_string(),
                                 is_shared: false,
                                 permission: "owner".to_string(),
+                                updated_at: now.clone(),
+                                remote_version: 0,
                             });
                             Some((new_fid, fname.to_string()))
                         }
@@ -239,6 +241,8 @@ pub(super) fn apply_chat_actions(
                             name: fname.to_string(),
                             is_shared: false,
                             permission: "owner".to_string(),
+                            updated_at: now.clone(),
+                            remote_version: 0,
                         });
                         storage::append_audit(data, "chat_create_folder", fname);
                         results.push(models::ChatActionResult {
@@ -593,12 +597,16 @@ mod tests {
                     name: "一般".to_string(),
                     is_shared: false,
                     permission: "owner".to_string(),
+                    updated_at: String::new(),
+                    remote_version: 0,
                 },
                 Folder {
                     id: "work".to_string(),
                     name: "仕事".to_string(),
                     is_shared: false,
                     permission: "owner".to_string(),
+                    updated_at: String::new(),
+                    remote_version: 0,
                 },
             ],
             dictionary: Vec::new(),
