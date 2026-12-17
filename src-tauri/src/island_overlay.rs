@@ -406,13 +406,15 @@ mod tests {
             permission_granted: true,
         })
         .expect("serialize");
-        let keys: Vec<&str> = json
+        let mut keys: Vec<&str> = json
             .as_object()
             .expect("object")
             .keys()
             .map(|k| k.as_str())
             .collect();
-        assert_eq!(keys, vec!["supported", "enabled", "permission_granted"]);
+        // Object key order is not part of the JSON contract, so compare sorted keys.
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["enabled", "permission_granted", "supported"]);
     }
 
     #[cfg(not(target_os = "android"))]
