@@ -1,4 +1,6 @@
 use crate::{ensure_settings_device_id, local_device_name, lock_data, AppState};
+#[cfg(target_os = "android")]
+use crate::android_audio;
 use crate::asr;
 use crate::audio::{self, AudioManager};
 use crate::audio_server;
@@ -8,6 +10,8 @@ use crate::models::{
     DictionaryEntry, RecordingStatus,
 };
 use crate::overlay;
+#[cfg(target_os = "android")]
+use crate::recording_notification;
 use crate::storage;
 use crate::sync::engine::RECORDING_HEARTBEAT_INTERVAL_SECS;
 use std::sync::Mutex;
