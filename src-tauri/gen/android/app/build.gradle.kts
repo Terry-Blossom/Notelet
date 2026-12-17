@@ -118,6 +118,10 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    // 録音中のライブ通知（NotificationCompat.ProgressStyle / setRequestPromotedOngoing /
+    // setShortCriticalText）は AndroidX Core 1.17 以降で追加された API のため、
+    // appcompat 経由の間接依存に頼らず明示的に固定する。
+    implementation("androidx.core:core:1.17.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")

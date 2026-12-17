@@ -9,6 +9,13 @@ import androidx.core.content.ContextCompat
 object RecordingNotificationBridge {
   private const val TAG = "NoteletRecBridge"
 
+  /**
+   * 通知アクション（一時停止／再開／停止）を Rust 側へ配送する JNI エントリポイント。
+   * 引数は "pause" / "resume" / "stop"。
+   */
+  @JvmStatic
+  external fun nativeOnNotificationAction(action: String)
+
   @JvmStatic
   fun start(
     context: Context,
@@ -16,6 +23,10 @@ object RecordingNotificationBridge {
     body: String,
     publicText: String,
     showOnLockScreen: Boolean,
+    paused: Boolean,
+    startedAtMs: Long,
+    elapsedMs: Long,
+    level: Float,
   ) {
     val appContext = context.applicationContext
     MainActivity.requestNotificationPermissionIfNeeded()
@@ -25,6 +36,10 @@ object RecordingNotificationBridge {
       body = body,
       publicText = publicText,
       showOnLockScreen = showOnLockScreen,
+      paused = paused,
+      startedAtMs = startedAtMs,
+      elapsedMs = elapsedMs,
+      level = level,
     )
     val alreadyRunningWithProjection =
       RecordingNotificationService.isActive() && RecordingNotificationService.isMediaProjectionActive()
@@ -58,6 +73,10 @@ object RecordingNotificationBridge {
     body: String,
     publicText: String,
     showOnLockScreen: Boolean,
+    paused: Boolean,
+    startedAtMs: Long,
+    elapsedMs: Long,
+    level: Float,
   ) {
     val appContext = context.applicationContext
     val state = RecordingNotificationService.NotificationState(
@@ -65,6 +84,10 @@ object RecordingNotificationBridge {
       body = body,
       publicText = publicText,
       showOnLockScreen = showOnLockScreen,
+      paused = paused,
+      startedAtMs = startedAtMs,
+      elapsedMs = elapsedMs,
+      level = level,
     )
     RecordingNotificationService.updateState(state)
     if (!RecordingNotificationService.isActive()) {

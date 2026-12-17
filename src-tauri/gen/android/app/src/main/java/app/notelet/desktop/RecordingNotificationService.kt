@@ -12,11 +12,13 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -103,6 +105,10 @@ class RecordingNotificationService : Service() {
       return START_NOT_STICKY
     }
 
+    // 通知アクション（一時停止／再開／停止）は前景サービス起動後に Rust へ橋渡しする。
+    // PendingIntent.getForegroundService で起動された場合に startForeground が必須のため、この位置で行う。
+    handleNotificationAction(action)
+
     // 起動完了前に録音停止が呼ばれていた場合は即座に前景サービスを解除する。
     if (!active) {
       clearMediaProjectionFlag()
@@ -134,11 +140,35 @@ class RecordingNotificationService : Service() {
     super.onDestroy()
   }
 
+  private fun handleNotificationAction(action: String?) {
+    val mapped = when (action) {
+      ACTION_NOTIFICATION_PAUSE -> "pause"
+      ACTION_NOTIFICATION_RESUME -> "resume"
+      ACTION_NOTIFICATION_STOP -> "stop"
+      else -> return
+    }
+    try {
+      RecordingNotificationBridge.nativeOnNotificationAction(mapped)
+    } catch (e: UnsatisfiedLinkError) {
+      Log.w(TAG, "nativeOnNotificationAction symbol unavailable", e)
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to dispatch notification action ($mapped)", e)
+    }
+  }
+
   data class NotificationState(
     val title: String,
     val body: String,
     val publicText: String,
     val showOnLockScreen: Boolean,
+    /** 一時停止中か（通知アクションの表示切替とクロノメーター停止に使う）。 */
+    val paused: Boolean = false,
+    /** 録音開始時刻（UNIX epoch ミリ秒）。0 の場合は `elapsedMs` から逆算する。 */
+    val startedAtMs: Long = 0L,
+    /** 録音開始からの経過時間（ミリ秒）。一時停止中は凍結する。 */
+    val elapsedMs: Long = 0L,
+    /** 入力レベル（0.0〜1.0）。進捗バーと波形表示に使う。 */
+    val level: Float = 0f,
   )
 
   private class ProjectionReadySignal(val requestId: Long) {
@@ -155,10 +185,23 @@ class RecordingNotificationService : Service() {
       "app.notelet.desktop.action.START_MEDIA_PROJECTION_SERVICE"
     const val ACTION_DOWNGRADE_MICROPHONE =
       "app.notelet.desktop.action.DOWNGRADE_MICROPHONE_SERVICE"
+    const val ACTION_NOTIFICATION_PAUSE = "app.notelet.desktop.action.NOTIFICATION_PAUSE"
+    const val ACTION_NOTIFICATION_RESUME = "app.notelet.desktop.action.NOTIFICATION_RESUME"
+    const val ACTION_NOTIFICATION_STOP = "app.notelet.desktop.action.NOTIFICATION_STOP"
     const val EXTRA_PROJECTION_REQUEST_ID =
       "app.notelet.desktop.extra.PROJECTION_REQUEST_ID"
 
     private const val FOREGROUND_READY_TIMEOUT_MS = 5_000L
+
+    /** 通知アクション用 PendingIntent のリクエストコード（アクションごとに固定して上書きを防ぐ）。 */
+    private const val REQUEST_CODE_TOGGLE = 4101
+    private const val REQUEST_CODE_STOP = 4102
+
+    /** Android 16 (API 36) の Live Updates（ProgressStyle / promoted ongoing / short critical text）。 */
+    private const val API_LEVEL_LIVE_UPDATES = 36
+
+    /** 進捗バーの最大値（入力レベル 0.0〜1.0 を 0〜100 へ写す）。 */
+    private const val PROGRESS_MAX = 100
 
     private val stateLock = Any()
     private val projectionRequestSeq = AtomicLong(0L)
@@ -239,6 +282,8 @@ class RecordingNotificationService : Service() {
           active = markActive
         }
       }
+      // 別ライン（フローティング・アイランド）が読む共有状態を通知更新のたびに同期する。
+      publishLiveState(state)
     }
 
     internal fun markStopped() {
@@ -255,9 +300,39 @@ class RecordingNotificationService : Service() {
         it.ok.set(false)
         it.latch.countDown()
       }
+      // 録音停止時は必ず active = false を書く（アイランドを確実に消すため）。
+      clearLiveState()
     }
 
     internal fun currentState(): NotificationState = synchronized(stateLock) { latestState }
+
+    /**
+     * `RecordingLiveState`（別ラインとの唯一の接点）へ現在の録音状態を書き込む。
+     * `startedAtElapsedRealtime` は `SystemClock.elapsedRealtime()` 基準で、
+     * 経過時間から逆算することで一時停止中の凍結も正しく表現する。
+     */
+    private fun publishLiveState(state: NotificationState) {
+      RecordingLiveState.active = active
+      RecordingLiveState.paused = state.paused
+      RecordingLiveState.startedAtElapsedRealtime =
+        SystemClock.elapsedRealtime() - state.elapsedMs
+      RecordingLiveState.elapsedMs = state.elapsedMs
+      RecordingLiveState.level = state.level
+      RecordingLiveState.latestText = state.body
+        .lineSequence()
+        .lastOrNull { it.isNotBlank() }
+        ?.trim()
+        ?: ""
+    }
+
+    private fun clearLiveState() {
+      RecordingLiveState.active = false
+      RecordingLiveState.paused = false
+      RecordingLiveState.startedAtElapsedRealtime = 0L
+      RecordingLiveState.elapsedMs = 0L
+      RecordingLiveState.level = 0f
+      RecordingLiveState.latestText = ""
+    }
 
     private fun signalProjectionReady(requestId: Long?, success: Boolean) {
       val signal = synchronized(stateLock) {
@@ -313,7 +388,7 @@ class RecordingNotificationService : Service() {
 
       val requestId = projectionRequestSeq.incrementAndGet()
       val signal = ProjectionReadySignal(requestId)
-      synchronized(stateLock) {
+      val publishedState = synchronized(stateLock) {
         // 既に録音通知がアクティブな場合（一時停止からの再開など）は最新状態を保つ。
         if (!active) {
           latestState = initialState
@@ -333,7 +408,9 @@ class RecordingNotificationService : Service() {
           stale.latch.countDown()
         }
         pendingProjectionReady = signal
+        latestState
       }
+      publishLiveState(publishedState)
 
       ensureChannel(appContext)
       val serviceIntent = Intent(appContext, RecordingNotificationService::class.java).apply {
@@ -435,6 +512,78 @@ class RecordingNotificationService : Service() {
         PackageManager.PERMISSION_GRANTED
     }
 
+    private fun formatElapsed(elapsedMs: Long): String {
+      val totalSec = (elapsedMs / 1000L).coerceAtLeast(0L)
+      val hours = totalSec / 3600L
+      val minutes = (totalSec % 3600L) / 60L
+      val seconds = totalSec % 60L
+      return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+      } else {
+        String.format(Locale.US, "%d:%02d", minutes, seconds)
+      }
+    }
+
+    /** Rust 側が生成する通知タイトル（"Recording" / "録音中"）から UI 言語を判定する。 */
+    private fun isEnglishState(state: NotificationState): Boolean =
+      state.title.startsWith("Recording")
+
+    /** ステータスチャップ用の極短テキスト（推奨 7 文字以内）。 */
+    private fun shortCriticalText(state: NotificationState): String {
+      val isEnglish = isEnglishState(state)
+      return when {
+        state.paused -> if (isEnglish) "PAUSED" else "一時停止"
+        else -> if (isEnglish) "REC" else "録音中"
+      }
+    }
+
+    private fun actionPendingIntent(
+      context: Context,
+      action: String,
+      requestCode: Int,
+    ): PendingIntent {
+      val intent = Intent(context, RecordingNotificationService::class.java).apply {
+        this.action = action
+      }
+      val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      // 通知アクションは前景サービス起動中でも getForegroundService を使う。
+      // （サービスが停止済みの場合でも startForeground の義務を満たせる）
+      return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        PendingIntent.getForegroundService(context, requestCode, intent, flags)
+      } else {
+        PendingIntent.getService(context, requestCode, intent, flags)
+      }
+    }
+
+    private fun addRecordingActions(
+      context: Context,
+      builder: NotificationCompat.Builder,
+      state: NotificationState,
+    ) {
+      val isEnglish = isEnglishState(state)
+      val toggleLabel: String
+      val toggleAction: String
+      if (state.paused) {
+        toggleLabel = if (isEnglish) "Resume" else "再開"
+        toggleAction = ACTION_NOTIFICATION_RESUME
+      } else {
+        toggleLabel = if (isEnglish) "Pause" else "一時停止"
+        toggleAction = ACTION_NOTIFICATION_PAUSE
+      }
+      val stopLabel = if (isEnglish) "Stop" else "停止"
+
+      builder.addAction(
+        R.drawable.ic_stat_recording,
+        toggleLabel,
+        actionPendingIntent(context, toggleAction, REQUEST_CODE_TOGGLE),
+      )
+      builder.addAction(
+        R.drawable.ic_stat_recording,
+        stopLabel,
+        actionPendingIntent(context, ACTION_NOTIFICATION_STOP, REQUEST_CODE_STOP),
+      )
+    }
+
     internal fun buildNotification(context: Context, state: NotificationState): Notification {
       ensureChannel(context)
 
@@ -455,6 +604,15 @@ class RecordingNotificationService : Service() {
         trimmedBody.lineSequence().lastOrNull { it.isNotBlank() } ?: state.publicText
       }
 
+      // setWhen() の起点。Rust から開始時刻が届かない経路（MediaProjection 起動時の初期通知）は
+      // 経過時間から逆算する。録音中は OS 側クロノメーターが 1 秒刻みで加算する。
+      val whenMs = if (state.startedAtMs > 0L) {
+        state.startedAtMs
+      } else {
+        System.currentTimeMillis() - state.elapsedMs
+      }
+      val levelPercent = (state.level.coerceIn(0f, 1f) * PROGRESS_MAX).toInt()
+
       val builder = NotificationCompat.Builder(context, CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_stat_recording)
         .setContentTitle(state.title)
@@ -466,14 +624,40 @@ class RecordingNotificationService : Service() {
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        .setWhen(whenMs)
+        .setShowWhen(true)
 
-      if (trimmedBody.isNotEmpty()) {
-        builder.setStyle(
-          NotificationCompat.BigTextStyle()
-            .bigText(trimmedBody)
-            .setBigContentTitle(state.title)
-        )
+      if (state.paused) {
+        // 一時停止中は経過時間が凍結するためクロノメーターを止め、静止テキストで示す。
+        builder.setUsesChronometer(false)
+        builder.setSubText(formatElapsed(state.elapsedMs))
+      } else {
+        builder.setUsesChronometer(true)
       }
+
+      if (Build.VERSION.SDK_INT >= API_LEVEL_LIVE_UPDATES) {
+        // Android 16 (API 36): Live Updates。入力レベルを進捗バーとして見せる。
+        builder.setStyle(
+          NotificationCompat.ProgressStyle()
+            .setStyledByProgress(false)
+            .setProgress(if (state.paused) 0 else levelPercent)
+            .addProgressSegment(NotificationCompat.ProgressStyle.Segment(PROGRESS_MAX))
+        )
+        builder.setRequestPromotedOngoing(true)
+        builder.setShortCriticalText(shortCriticalText(state))
+      } else {
+        // API 36 未満: 既存の BigTextStyle を維持しつつ、クロノメーター＋進捗バーで成立させる。
+        if (trimmedBody.isNotEmpty()) {
+          builder.setStyle(
+            NotificationCompat.BigTextStyle()
+              .bigText(trimmedBody)
+              .setBigContentTitle(state.title)
+          )
+        }
+        builder.setProgress(PROGRESS_MAX, levelPercent, false)
+      }
+
+      addRecordingActions(context, builder, state)
 
       if (state.showOnLockScreen) {
         builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

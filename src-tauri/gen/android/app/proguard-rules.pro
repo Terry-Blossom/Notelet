@@ -24,3 +24,7 @@
 # Keep JNI entry points invoked from Rust (Android recording notification service & system audio capture)
 -keep class app.notelet.desktop.RecordingNotificationBridge { *; }
 -keep class app.notelet.desktop.SystemAudioCaptureBridge { *; }
+# Keep the shared recording live state read by the floating island overlay (cross-feature contract)
+-keep class app.notelet.desktop.RecordingLiveState { *; }
+# Keep the recording notification service (notification actions are delivered as service intents)
+-keep class app.notelet.desktop.RecordingNotificationService { *; }
