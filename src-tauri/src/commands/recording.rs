@@ -46,6 +46,53 @@ pub(crate) async fn clear_recording_heartbeat_for_note(
     crate::sync::engine::clear_recording_presence(&settings, note_id, &device_id).await
 }
 
+pub(crate) fn insert_live_gap(
+    gap_ids: &Mutex<std::collections::HashSet<String>>,
+    note_id: &str,
+) -> bool {
+    if note_id.trim().is_empty() {
+        return false;
+    }
+    gap_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(note_id.to_string())
+}
+
+pub(crate) fn remove_live_gap(
+    gap_ids: &Mutex<std::collections::HashSet<String>>,
+    note_id: &str,
+) -> bool {
+    gap_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(note_id)
+}
+
+pub(crate) fn mark_live_gap(state: &AppState, note_id: Option<&str>) {
+    let resolved = match note_id {
+        Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+        _ => state
+            .active_recording_note_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|id| !id.trim().is_empty()),
+    };
+    let Some(id) = resolved else {
+        return;
+    };
+    if insert_live_gap(&state.live_gap_note_ids, &id) {
+        eprintln!("[live-asr] marked live gap for note_id={id}");
+    }
+}
+
+pub(crate) fn clear_live_gap(state: &AppState, note_id: &str) {
+    if !note_id.trim().is_empty() {
+        remove_live_gap(&state.live_gap_note_ids, note_id);
+    }
+}
+
 pub(crate) fn clear_active_recording_if_epoch(
     active: &Mutex<Option<String>>,
     current_epoch: &std::sync::atomic::AtomicU64,
@@ -495,6 +542,9 @@ pub async fn start_recording(
     }
 
     if !failed_immediately {
+        if let Some(ref id) = target_note_id {
+            clear_live_gap(state.inner(), id);
+        }
         if let Some(note_id) = target_note_id.clone() {
             spawn_recording_sync_heartbeat(app.clone(), note_id, epoch);
         }
@@ -685,7 +735,7 @@ pub async fn start_recording(
                     let job = if queue_mode {
                         if let Some(j) = worker_job.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
-                            worker_stepfun
+                            let dropped = worker_stepfun
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push_bounded(asr::PendingLiveChunk {
@@ -694,6 +744,10 @@ pub async fn start_recording(
                                     chunk_span_ms: j.chunk_span_ms,
                                     attempts: 0,
                                 });
+                            if dropped {
+                                let st = worker_app.state::<AppState>();
+                                mark_live_gap(st.inner(), worker_target_note_id.as_deref());
+                            }
                         }
                         worker_stepfun
                             .lock()
@@ -776,8 +830,9 @@ pub async fn start_recording(
                                 error_reported = true;
                                 let _ = worker_app.emit("live-transcript-error", err.clone());
                             }
+                            let mut requeued = false;
                             if queue_mode && (is_stepfun || is_soniox) && is_transient {
-                                let requeued = worker_stepfun
+                                requeued = worker_stepfun
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .requeue_retry(asr::PendingLiveChunk {
@@ -814,6 +869,10 @@ pub async fn start_recording(
                                     job.attempts
                                 );
                             }
+                            if !requeued {
+                                let st = worker_app.state::<AppState>();
+                                mark_live_gap(st.inner(), worker_target_note_id.as_deref());
+                            }
                             let _ = std::fs::remove_file(&job.chunk_path);
                             if is_transient {
                                 backoff_secs = if backoff_secs == 0 {
@@ -831,13 +890,19 @@ pub async fn start_recording(
                     }
                 }
             }
+            let mut had_dropped_leftover = false;
             if let Some(leftover) = worker_job.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = std::fs::remove_file(&leftover.chunk_path);
+                had_dropped_leftover = true;
             }
-            worker_stepfun
+            let drained_count = worker_stepfun
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .drain_remove_files();
+            if had_dropped_leftover || drained_count > 0 {
+                let st = worker_app.state::<AppState>();
+                mark_live_gap(st.inner(), worker_target_note_id.as_deref());
+            }
         });
 
         loop {
@@ -901,7 +966,7 @@ pub async fn start_recording(
             };
             if let Some((chunk_path, elapsed_ms, _dominant_source)) = chunk_opt {
                 if is_stepfun || is_soniox_chunked {
-                    stepfun_pending
+                    let dropped = stepfun_pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push_bounded(asr::PendingLiveChunk {
@@ -910,6 +975,9 @@ pub async fn start_recording(
                             chunk_span_ms,
                             attempts: 0,
                         });
+                    if dropped {
+                        mark_live_gap(st_ref.inner(), chunk_target_note_id.as_deref());
+                    }
                     notify.notify_one();
                 } else {
                     let replaced = {
