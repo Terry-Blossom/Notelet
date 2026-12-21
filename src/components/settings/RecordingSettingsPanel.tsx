@@ -120,7 +120,7 @@ export const RecordingSettingsPanel: React.FC<RecordingSettingsPanelProps> = ({
           </div>
         </div>
 
-        <div className="settings-row">
+        <div className="settings-row settings-row-inline">
           <label htmlFor="pref-realtime-transcription" className="settings-row-label" style={{ cursor: 'pointer' }}>
             <span className="settings-row-title">
               {t('リアルタイム文字起こしを有効にする')}

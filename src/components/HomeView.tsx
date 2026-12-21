@@ -17,6 +17,7 @@ import { t } from '../i18n';
 import {
   findNoteSearchMatches,
   formatDateTime,
+  formatFolderName,
   formatMs,
   getNoteDateGroup,
   getNotePreviewText,
@@ -166,7 +167,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const activeSpaceName =
     selectedSpaceId === 'all'
       ? t('すべてのスペース')
-      : t(folderNameById.get(selectedSpaceId) ?? 'スペース');
+      : formatFolderName(folderNameById.get(selectedSpaceId) ?? 'スペース');
 
   const groupedNotes = useMemo(() => {
     const order: NoteDateGroupKey[] = ['today', 'yesterday', 'this_week', 'earlier'];
@@ -205,7 +206,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   };
 
   const renderNoteRow = (note: Note) => {
-    const spaceName = t(folderNameById.get(note.folder_id) ?? '個人');
+    const spaceName = formatFolderName(folderNameById.get(note.folder_id) ?? '一般');
     const otherRecording = resolveOtherDeviceRecording(note, localDeviceId);
     const isLocalRecording = recordingNoteId === note.id;
     const matches = deferredSearchQuery.trim() ? findNoteSearchMatches(note, deferredSearchQuery) : [];
@@ -353,7 +354,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     className={`chip-filter ${selectedSpaceId === f.id ? 'active' : ''}`}
                     onClick={() => setSelectedSpaceId(f.id)}
                   >
-                    {t(f.name)} ({count})
+                    {formatFolderName(f.name)} ({count})
                   </button>
                 );
               })}

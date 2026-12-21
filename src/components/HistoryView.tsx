@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { FileText, Loader2, Search, Trash2 } from 'lucide-react';
 import { Folder, Note } from '../types';
-import { formatDateTime, formatMs, getNotePreviewText } from '../lib/format';
+import { formatDateTime, formatFolderName, formatMs, getNotePreviewText } from '../lib/format';
 import { SyncBadge } from './SyncBadge';
 import { t } from '../i18n';
 import { resolveOtherDeviceRecording } from '../lib/remoteRecording';
@@ -69,7 +69,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 className={`chip-filter ${selectedFolderId === folder.id ? 'active' : ''}`}
                 onClick={() => setSelectedFolderId(folder.id)}
               >
-                {folder.name} ({count})
+                {formatFolderName(folder.name)} ({count})
               </button>
             );
           })}
@@ -97,7 +97,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       ) : (
         <div className="flat-list">
           {filteredNotes.map((note) => {
-            const folderName = folders.find((f) => f.id === note.folder_id)?.name ?? t('個人');
+            const folderName = formatFolderName(folders.find((f) => f.id === note.folder_id)?.name ?? '一般');
             const displayTitle = note.title.trim() || t('無題のノート');
             const isNoteRec = recordingNoteId === note.id;
             const otherRecording = resolveOtherDeviceRecording(note, localDeviceId);
@@ -135,7 +135,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     <span className="mono-num">{formatMs(note.duration_sec * 1000)}</span>
                     <span className="note-list-meta-sep" aria-hidden="true">·</span>
                     <span className="mono-num">{t('{0} セグメント', [note.segments.length])}</span>
-                    <span className="status-chip">{t(folderName)}</span>
+                    <span className="status-chip">{folderName}</span>
                   </div>
                 </button>
 

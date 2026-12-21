@@ -1,13 +1,17 @@
 /* Mobile layout — 縦画面・狭幅のときだけ適用。横画面は従来のデスクトップUI。 */
 
 /* Android のステータスバー／ジェスチャーバーと重ならないようにする（横画面含む）。 */
+html.android-runtime {
+  /* env() が 0 を返す WebView でもジェスチャーバーに下部 UI を隠されないよう最低 24px 確保する。 */
+  --android-safe-bottom: max(env(safe-area-inset-bottom, 0px), 24px);
+}
+
 html.android-runtime .app-shell {
   padding-top: env(safe-area-inset-top, 0px);
 }
 
 html.android-runtime .sidebar {
-  /* env() が 0 を返す WebView でもジェスチャーバーに下部ボタンを隠されないよう最低 24px 確保する。 */
-  padding-bottom: calc(var(--sp-3) + max(env(safe-area-inset-bottom, 0px), 24px));
+  padding-bottom: calc(var(--sp-3) + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 
 html.android-runtime .sidebar:not(.collapsed) {
@@ -15,7 +19,7 @@ html.android-runtime .sidebar:not(.collapsed) {
 }
 
 html.android-runtime .main-area {
-  padding-bottom: calc(var(--sp-2) + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(var(--sp-2) + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 
 /* Android WebView では全面 backdrop-filter blur が高負荷なため無効化し、不透明度を高めた背景で代替する。 */
@@ -30,7 +34,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 }
 
 .app-shell.mobile {
-  --mobile-tabbar-height: calc(56px + env(safe-area-inset-bottom, 0px));
+  --mobile-tabbar-height: calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
   --control-sm: 44px;
   --control-md: 44px;
   --control-lg: 48px;
@@ -183,8 +187,8 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
   flex-shrink: 0;
   display: flex;
   align-items: stretch;
-  height: var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px)));
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  height: var(--mobile-tabbar-height, calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px))));
+  padding-bottom: var(--android-safe-bottom, env(safe-area-inset-bottom, 0px));
   background-color: var(--bg-canvas);
   border-top: 1px solid var(--border-subtle);
 }
@@ -318,7 +322,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
-  padding: var(--sp-4) var(--sp-4) calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+  padding: var(--sp-4) var(--sp-4) calc(var(--sp-4) + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
   background-color: var(--bg-canvas);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   box-shadow: var(--shadow-md);
@@ -377,9 +381,11 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 }
 
 .app-shell.mobile .settings-modal-panel {
+  width: 100%;
   max-width: none;
   height: 100%;
   max-height: none;
+  box-sizing: border-box;
   border: none;
   border-radius: 0;
   flex-direction: column;
@@ -446,7 +452,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 }
 
 .app-shell.mobile .settings-body {
-  padding: var(--sp-4) var(--sp-4) calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+  padding: var(--sp-4) var(--sp-4) calc(var(--sp-4) + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
   min-width: 0;
   flex: 1;
   min-height: 0;
@@ -455,6 +461,19 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 .app-shell.mobile .settings-row-control {
   width: 100%;
   justify-content: flex-start;
+}
+
+.app-shell.mobile .settings-row-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 12px;
+}
+
+.app-shell.mobile .settings-row-inline .settings-row-control {
+  width: auto;
+  justify-content: flex-end;
 }
 
 .app-shell.mobile .settings-row-control .select {
@@ -476,7 +495,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 .app-shell.mobile .chat-history-rail {
   position: fixed;
   top: 52px;
-  bottom: var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px)));
+  bottom: var(--mobile-tabbar-height, calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px))));
   left: 0;
   width: min(320px, 86vw);
   max-height: none;
@@ -498,7 +517,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 .app-shell.mobile .chat-history-backdrop.open {
   display: block;
   position: fixed;
-  inset: 52px 0 var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px))) 0;
+  inset: 52px 0 var(--mobile-tabbar-height, calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)))) 0;
   z-index: 40;
   background-color: rgba(0, 0, 0, 0.35);
 }
@@ -532,9 +551,9 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 
 .app-shell.mobile .note-sidebar {
   top: 0;
-  bottom: var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px)));
+  bottom: var(--mobile-tabbar-height, calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px))));
   padding-top: calc(16px + env(safe-area-inset-top, 0px));
-  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(16px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 
 .app-shell.mobile .note-space-container {
@@ -747,7 +766,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
   left: 12px;
   right: 12px;
   top: auto;
-  bottom: calc(var(--mobile-tabbar-height, calc(56px + env(safe-area-inset-bottom, 0px))) + 12px);
+  bottom: calc(var(--mobile-tabbar-height, calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)))) + 12px);
   width: auto;
   min-width: 0;
   max-width: calc(100vw - 24px);
@@ -757,12 +776,12 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 }
 
 .app-shell.mobile .note-chat-fab {
-  bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(68px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
   right: 12px;
 }
 
 .app-shell.mobile .note-toast {
-  bottom: calc(var(--mobile-tabbar-height, 56px) + var(--sp-3));
+  bottom: calc(var(--mobile-tabbar-height, calc(56px + var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)))) + var(--sp-3));
 }
 
 .app-shell.mobile .note-turn-actions {
@@ -775,7 +794,7 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
   max-width: 100%;
   min-height: 44px;
   padding: 4px 8px 4px 14px;
-  max-height: calc(100dvh - 140px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100dvh - 140px - env(safe-area-inset-top, 0px) - var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 
 .app-shell.mobile .rich-memo-toolbar {
@@ -788,6 +807,6 @@ html.android-runtime[data-theme='dark'] .settings-modal-backdrop {
 .app-shell.mobile .modal-panel {
   width: calc(100vw - 24px);
   max-width: calc(100vw - 24px);
-  max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - var(--android-safe-bottom, env(safe-area-inset-bottom, 0px)));
   overflow-y: auto;
 }

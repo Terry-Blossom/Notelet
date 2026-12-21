@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ChevronDown, FileText, Folder as FolderIcon, Loader2, Plus } from 'lucide-react';
 import { Folder, Note } from '../../types';
+import { formatFolderName } from '../../lib/format';
 import { t } from '../../i18n';
 
 interface NoteSidebarProps {
@@ -87,7 +88,7 @@ export const NoteSidebar: React.FC<NoteSidebarProps> = ({
                       textAlign: 'left',
                       fontWeight: 600,
                     }}
-                    title={t('{0}（スペースを開く）', [f.name])}
+                    title={t('{0}（スペースを開く）', [formatFolderName(f.name)])}
                   >
                     <ChevronDown
                       size={14}
@@ -99,7 +100,7 @@ export const NoteSidebar: React.FC<NoteSidebarProps> = ({
                       }}
                     />
                     <FolderIcon size={16} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span className="note-sidebar-item-label">{t(f.name)}</span>
+                    <span className="note-sidebar-item-label">{formatFolderName(f.name)}</span>
                     <span className="text-muted mono-num" style={{ marginLeft: 'auto' }}>
                       {childNotes.length}
                     </span>
@@ -107,8 +108,8 @@ export const NoteSidebar: React.FC<NoteSidebarProps> = ({
                   {onCreateNoteInFolder && (
                     <button
                       type="button"
-                      aria-label={t('{0}に新規ノートを作成', [f.name])}
-                      title={t('{0}に新規ノートを作成', [f.name])}
+                      aria-label={t('{0}に新規ノートを作成', [formatFolderName(f.name)])}
+                      title={t('{0}に新規ノートを作成', [formatFolderName(f.name)])}
                       className="btn btn-ghost btn-icon shrink-0"
                       onClick={() => {
                         onSetViewingFolderId(null);

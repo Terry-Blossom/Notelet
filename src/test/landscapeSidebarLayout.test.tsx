@@ -45,9 +45,14 @@ describe('#126: keep sidebar record/settings buttons visible in short landscape'
   });
 
   it('reserves bottom/left safe area on the Android sidebar even when env() reports 0', () => {
+    const androidRoot = rule(mobileCss, 'html.android-runtime');
+    expect(androidRoot).toMatch(
+      /--android-safe-bottom:\s*max\(env\(safe-area-inset-bottom, 0px\), 24px\)/
+    );
+
     const androidSidebar = rule(mobileCss, 'html.android-runtime .sidebar');
     expect(androidSidebar).toMatch(
-      /padding-bottom:\s*calc\([^;]*max\(env\(safe-area-inset-bottom, 0px\), 24px\)/
+      /padding-bottom:\s*calc\([^;]*var\(--android-safe-bottom, env\(safe-area-inset-bottom, 0px\)\)/
     );
 
     const expandedSidebar = rule(mobileCss, 'html.android-runtime .sidebar:not(.collapsed)');
