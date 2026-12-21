@@ -39,7 +39,7 @@ import {
   SecretStatus,
   TranscriptSegment,
 } from '../types';
-import { formatNoteTimer, sanitizeUserErrorText } from '../lib/format';
+import { formatFolderName, formatNoteTimer, sanitizeUserErrorText } from '../lib/format';
 import { sanitizeMemoHtml } from '../lib/sanitizeHtml';
 import { exportTextFile, formatExportSavedMessage } from '../lib/exportFile';
 import { buildTranscriptExportContent, TranscriptExportFormat } from '../lib/transcriptExport';
@@ -1074,9 +1074,8 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
 
   const activeFolder =
     folders.find((f) => f.id === note.folder_id) ||
-    folders[0] || { id: 'personal', name: t('個人'), is_shared: false, permission: 'owner' as const };
-  const folderDisplayName =
-    activeFolder.id === 'personal' ? t('個人') : activeFolder.name;
+    folders[0] || { id: 'personal', name: t('一般'), is_shared: false, permission: 'owner' as const };
+  const folderDisplayName = formatFolderName(activeFolder.name);
 
   // Smart Category Suggestion ("もしかして：授業" etc.)
   const suggestedCategory = useMemo((): { id: string | null; name: string } | null => {
@@ -1400,7 +1399,7 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
                       }}
                     >
                       <FolderIcon size={15} strokeWidth={1.75} />
-                      <span>{f.id === 'personal' ? t('個人') : t(f.name)}</span>
+                      <span>{formatFolderName(f.name)}</span>
                     </button>
                   ))}
                   {onSaveFolder && (

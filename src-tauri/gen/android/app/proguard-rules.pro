@@ -28,3 +28,9 @@
 -keep class app.notelet.desktop.RecordingLiveState { *; }
 # Keep the recording notification service (notification actions are delivered as service intents)
 -keep class app.notelet.desktop.RecordingNotificationService { *; }
+# Keep JNI entry points invoked from Rust (Android floating island overlay & MainActivity permission prompt)
+-keep class app.notelet.desktop.IslandOverlayBridge { *; }
+-keep class app.notelet.desktop.IslandOverlayService { *; }
+-keepclassmembers class app.notelet.desktop.MainActivity {
+    public static void requestOverlayPermission();
+}

@@ -12,7 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ChatAnswer, Folder, Note, PopupChatMessage } from '../../types';
-import { findNoteSearchMatches, formatDateTime, sanitizeUserErrorText } from '../../lib/format';
+import { findNoteSearchMatches, formatDateTime, formatFolderName, sanitizeUserErrorText } from '../../lib/format';
 import { SyncBadge } from '../SyncBadge';
 import { confirmDeleteDialog } from '../ConfirmDialog';
 import { t } from '../../i18n';
@@ -243,7 +243,7 @@ export const NoteSpaceView: React.FC<NoteSpaceViewProps> = ({
               </form>
             ) : (
               <>
-                <h2 className="page-title">{targetFolder.name}</h2>
+                <h2 className="page-title">{formatFolderName(targetFolder.name)}</h2>
                 {onSaveFolder && (
                   <button
                     type="button"
@@ -292,7 +292,7 @@ export const NoteSpaceView: React.FC<NoteSpaceViewProps> = ({
                 className="btn btn-ghost"
                 onClick={async () => {
                   const ok = await confirmDeleteDialog(
-                    t('スペース「{0}」を削除しますか？', [targetFolder.name]),
+                    t('スペース「{0}」を削除しますか？', [formatFolderName(targetFolder.name)]),
                     t('スペース内のノートは「一般」スペースへ移動されます。')
                   );
                   if (!ok) return;
@@ -333,7 +333,7 @@ export const NoteSpaceView: React.FC<NoteSpaceViewProps> = ({
               >
                 {otherFolders.map((f) => (
                   <option key={f.id} value={f.id}>
-                    {t(f.name)}
+                    {formatFolderName(f.name)}
                   </option>
                 ))}
               </select>
@@ -468,7 +468,7 @@ export const NoteSpaceView: React.FC<NoteSpaceViewProps> = ({
                   >
                     {otherFolders.map((f) => (
                       <option key={f.id} value={f.id}>
-                        {t(f.name)}
+                        {formatFolderName(f.name)}
                       </option>
                     ))}
                   </select>
@@ -648,10 +648,10 @@ export const NoteSpaceView: React.FC<NoteSpaceViewProps> = ({
           {renderChatPopup(`space:${targetFolder.id}`, spaceChatBusy, true)}
           <div className={`note-composer-box ${chatPopupOpen ? 'popup-open' : ''}`}>
             <textarea
-              aria-label={t('{0}について何でも質問', [targetFolder.name])}
+              aria-label={t('{0}について何でも質問', [formatFolderName(targetFolder.name)])}
               className="note-composer-input"
               rows={1}
-              placeholder={t('{0}について何でも質問', [targetFolder.name])}
+              placeholder={t('{0}について何でも質問', [formatFolderName(targetFolder.name)])}
               value={spaceChatQuestion}
               onClick={onOpenChatPopup}
               onFocus={onOpenChatPopup}

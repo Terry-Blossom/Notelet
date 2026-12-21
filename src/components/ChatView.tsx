@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AppSettings, ChatActionProposal, ChatActionResult, ChatAnswer, ChatCitation, ChatHistoryItem, Folder, Note } from '../types';
-import { formatDateTime, sanitizeUserErrorText } from '../lib/format';
+import { formatDateTime, formatFolderName, sanitizeUserErrorText } from '../lib/format';
 import { StreamingMarkdownArticle } from './StreamingMarkdownArticle';
 import { ChatActionProposalCard } from './ChatActionProposalCard';
 import { confirmActionDialog, confirmDeleteDialog } from './ConfirmDialog';
@@ -203,7 +203,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const activeSpaceName =
     selectedSpaceId === 'all'
       ? t('すべてのスペース')
-      : folders.find((f) => f.id === selectedSpaceId)?.name ?? t('スペース');
+      : formatFolderName(folders.find((f) => f.id === selectedSpaceId)?.name ?? 'スペース');
 
   const allSelected =
     filteredHistory.length > 0 && filteredHistory.every((h) => selectedIds.includes(h.id));
@@ -514,7 +514,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   className={`chip-filter ${selectedSpaceId === f.id ? 'active' : ''}`}
                   onClick={() => setSelectedSpaceId(f.id)}
                 >
-                  {f.name} ({count})
+                  {formatFolderName(f.name)} ({count})
                 </button>
               );
             })}

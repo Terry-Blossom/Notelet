@@ -117,6 +117,9 @@ export const dict: Record<string, string> = {
     'Models are grouped by engine. Choose the one that fits your use.',
   'ASRモデルが未選択です。利用するモデルを選択してください。': 'No ASR model selected. Choose a model to use.',
   '認識言語（全モデル共通）': 'Recognition language (all models)',
+  'リアルタイム文字起こしを有効にする': 'Enable live transcription',
+  'ON: 録音中に 1 セッション WebSocket でリアルタイム文字起こし（完了後の二重送信なし）。OFF: 非リアルタイム（録音停止後にまとめて文字起こし）。':
+    'ON: Transcribe live over a single WebSocket session while recording (no duplicate upload when done). OFF: Transcribe once after recording stops.',
   '日本語 (ja)': 'Japanese (ja)',
   '英語 (en)': 'English (en)',
   自動判定: 'Auto-detect',

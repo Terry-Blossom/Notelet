@@ -1,6 +1,12 @@
 import { t } from '../i18n';
 import { Note } from '../types';
 
+/** フォルダ／スペース名の表示用ヘルパー（既定名を現在のロケールへ翻訳する）。 */
+export function formatFolderName(name?: string | null): string {
+  const trimmed = name?.trim() ?? '';
+  return trimmed ? t(trimmed) : t('一般');
+}
+
 export function formatMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const hrs = Math.floor(totalSec / 3600);
