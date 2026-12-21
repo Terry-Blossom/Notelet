@@ -632,6 +632,7 @@ export const MainApp: React.FC = () => {
     effectiveSourceMode,
     localDeviceId,
     transcribing,
+    transcribingNoteId,
     transcribeProgress,
     transcribeError,
     recordingStartError,
@@ -1703,8 +1704,12 @@ export const MainApp: React.FC = () => {
             initialSearchQuery={pendingSearchQuery || undefined}
             openNoteSeq={openNoteSeq}
             pendingSeekMs={pendingSeekMs}
-            transcribing={transcribing && (!recordingNoteId || activeNote.id === recordingNoteId)}
-            transcribeProgress={transcribeProgress}
+            transcribing={
+              transcribing && Boolean(transcribingNoteId) && activeNote.id === transcribingNoteId
+            }
+            transcribeProgress={
+              transcribeProgress?.note_id === activeNote.id ? transcribeProgress : null
+            }
             transcribeError={transcribeError}
             externalSummarizing={Boolean(autoSummarizingByNote[activeNote.id])}
             externalSummaryError={summaryErrorByNote[activeNote.id] ?? null}

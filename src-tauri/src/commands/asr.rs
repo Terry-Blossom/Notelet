@@ -527,15 +527,8 @@ pub async fn transcribe_recording(
             note.audio_path = latest.audio_path.clone();
             note.audio_encrypted = latest.audio_encrypted;
         }
-        if new_segments.is_empty() && !latest.segments.is_empty() {
-            note.segments = latest.segments.clone();
-        } else if append_audio && !latest.segments.is_empty() && !new_segments.is_empty() {
-            let mut merged = latest.segments.clone();
-            merged.extend(new_segments);
-            note.segments = merged;
-        } else {
-            note.segments = new_segments;
-        }
+        note.segments =
+            finalize_note_segments(&latest.segments, new_segments, append_audio, &live_segments);
         note.duration_sec = computed_duration_sec;
         apply_transcription_result_to_note(latest, note);
         bump_monotonic_updated_at(&mut latest.updated_at, &now_ts);
@@ -622,6 +615,41 @@ pub(crate) fn merge_live_segments(
             target.push(seg.clone());
         }
     }
+}
+
+/// Resolve final note segments when persisting transcription output.
+///
+/// - Preserves `latest_segments` if `new_segments` is empty (avoid empty overwrites).
+/// - Replaces `latest_segments` when `append_audio` is false.
+/// - When appending, strips live draft IDs from this recording session out of
+///   `latest_segments` before merging `new_segments` with ID deduplication.
+pub(crate) fn finalize_note_segments(
+    latest_segments: &[models::TranscriptSegment],
+    new_segments: Vec<models::TranscriptSegment>,
+    append_audio: bool,
+    live_segments: &[models::TranscriptSegment],
+) -> Vec<models::TranscriptSegment> {
+    if new_segments.is_empty() && !latest_segments.is_empty() {
+        return latest_segments.to_vec();
+    }
+    if !append_audio {
+        return new_segments;
+    }
+    if !latest_segments.is_empty() && !new_segments.is_empty() {
+        let live_ids: std::collections::HashSet<&str> = live_segments
+            .iter()
+            .filter(|s| !s.id.is_empty())
+            .map(|s| s.id.as_str())
+            .collect();
+        let mut base: Vec<models::TranscriptSegment> = latest_segments
+            .iter()
+            .filter(|s| s.id.is_empty() || !live_ids.contains(s.id.as_str()))
+            .cloned()
+            .collect();
+        merge_live_segments(&mut base, &new_segments);
+        return base;
+    }
+    new_segments
 }
 
 #[tauri::command]
@@ -842,5 +870,94 @@ pub(crate) mod tests {
             crate::sync::parse_rfc3339_millis(&latest.updated_at)
                 > crate::sync::parse_rfc3339_millis("2026-12-10T02:00:00.000Z")
         );
+    }
+
+    #[test]
+    fn finalize_note_segments_replaces_live_draft_when_not_appending() {
+        let live = vec![make_segment("live-1", "draft-1"), make_segment("live-2", "draft-2")];
+        let latest = live.clone();
+        let finalized = vec![
+            make_segment("final-1", "clean-1"),
+            make_segment("final-2", "clean-2"),
+        ];
+
+        let result = finalize_note_segments(&latest, finalized.clone(), false, &live);
+        assert_eq!(result, finalized);
+    }
+
+    #[test]
+    fn finalize_note_segments_append_strips_session_live_ids_and_avoids_duplicates_for_new_and_same_uuids() {
+        let prior = vec![make_segment("prev-1", "previous session")];
+        let live = vec![
+            make_segment("live-1", "draft-1"),
+            make_segment("live-2", "draft-2"),
+        ];
+        let mut latest = prior.clone();
+        latest.extend(live.clone());
+        latest.push(make_segment("", "unindexed note segment"));
+
+        // Case 1: finalized segments use new UUIDs
+        let finalized_new_ids = vec![
+            make_segment("final-1", "final-1-text"),
+            make_segment("final-2", "final-2-text"),
+        ];
+        let res_new = finalize_note_segments(&latest, finalized_new_ids, true, &live);
+        assert_eq!(
+            res_new
+                .iter()
+                .map(|s| (s.id.as_str(), s.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("prev-1", "previous session"),
+                ("", "unindexed note segment"),
+                ("final-1", "final-1-text"),
+                ("final-2", "final-2-text"),
+            ]
+        );
+
+        // Case 2: finalized segments reuse the same UUIDs as live_segments (including a duplicate inside new_segments)
+        let finalized_same_ids = vec![
+            make_segment("live-1", "final-live-1"),
+            make_segment("live-2", "final-live-2"),
+            make_segment("live-1", "dup-live-1"),
+        ];
+        let res_same = finalize_note_segments(&latest, finalized_same_ids, true, &live);
+        assert_eq!(
+            res_same
+                .iter()
+                .map(|s| (s.id.as_str(), s.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("prev-1", "previous session"),
+                ("", "unindexed note segment"),
+                ("live-1", "final-live-1"),
+                ("live-2", "final-live-2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn finalize_note_segments_preserves_existing_when_new_is_empty() {
+        let existing = vec![make_segment("seg-1", "keep-1"), make_segment("seg-2", "keep-2")];
+        let res_replace = finalize_note_segments(&existing, Vec::new(), false, &existing);
+        assert_eq!(res_replace, existing);
+
+        let res_append = finalize_note_segments(&existing, Vec::new(), true, &existing);
+        assert_eq!(res_append, existing);
+    }
+
+    #[test]
+    fn finalize_note_segments_append_with_only_live_segments_in_latest_replaces_cleanly() {
+        let live = vec![
+            make_segment("live-1", "draft-1"),
+            make_segment("live-2", "draft-2"),
+        ];
+        let finalized = vec![
+            make_segment("final-1", "final-1"),
+            make_segment("final-2", "final-2"),
+        ];
+
+        let res = finalize_note_segments(&live, finalized.clone(), true, &live);
+        assert_eq!(res, finalized);
     }
 }

@@ -719,11 +719,22 @@ export const NoteEditorView: React.FC<NoteEditorViewProps> = ({
         : 'unavailable';
 
   const displayedSegments = useMemo(() => {
-    if (isRecording) {
-      const merged = [...effectiveNote.segments, ...externalLiveSegments, ...localFallbackSegments];
-      if (merged.length > 0) return merged;
+    if (!isRecording) return effectiveNote.segments;
+    const seen = new Set<string>();
+    const merged: TranscriptSegment[] = [];
+    for (const seg of [
+      ...effectiveNote.segments,
+      ...externalLiveSegments,
+      ...localFallbackSegments,
+    ]) {
+      const id = seg.id?.trim();
+      if (id) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      merged.push(seg);
     }
-    return effectiveNote.segments;
+    return merged.length > 0 ? merged : effectiveNote.segments;
   }, [isRecording, externalLiveSegments, localFallbackSegments, effectiveNote.segments]);
 
   const totalDurationMs = useMemo(() => {
