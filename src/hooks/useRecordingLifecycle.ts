@@ -98,6 +98,7 @@ export function useRecordingLifecycle({
 }: UseRecordingLifecycleOptions) {
   const resumingPendingRef = useRef(false);
   const realtimeWasUsedRef = useRef(false);
+  const recordingHadExistingContentRef = useRef(false);
   const [sourceMode, setSourceMode] = useState<AudioSourceMode>('mic');
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [recStatus, setRecStatus] = useState<RecordingStatus>(INITIAL_RECORDING_STATUS);
@@ -115,6 +116,9 @@ export function useRecordingLifecycle({
   const startRecordingRef = useRef<(voiceTyping?: boolean) => Promise<void>>(async () => {});
   const stopAndFinishRef = useRef<() => Promise<void>>(async () => {});
   const [transcribing, setTranscribing] = useState(false);
+  const [transcribingNoteId, setTranscribingNoteId] = useState<string | null>(null);
+  const transcribingNoteIdRef = useRef<string | null>(null);
+  transcribingNoteIdRef.current = transcribingNoteId;
   const [transcribeProgress, setTranscribeProgress] = useState<{
     note_id: string;
     progress: number;
@@ -337,6 +341,13 @@ export function useRecordingLifecycle({
         'asr-transcribe-progress',
         (ev) => {
           if (ev.payload) {
+            if (
+              transcribingNoteIdRef.current &&
+              ev.payload.note_id &&
+              ev.payload.note_id !== transcribingNoteIdRef.current
+            ) {
+              return;
+            }
             setTranscribeProgress(ev.payload.progress >= 100 ? null : ev.payload);
           }
         }
@@ -414,6 +425,8 @@ export function useRecordingLifecycle({
     startRecordingInFlightRef.current = true;
     try {
       voiceTypingRef.current = voiceTyping;
+      recordingHadExistingContentRef.current = false;
+      setTranscribeProgress(null);
       setTranscribeError(null);
       setLiveManualNotes('');
       setLiveSegments([]);
@@ -459,10 +472,14 @@ export function useRecordingLifecycle({
     try {
       voiceTypingRef.current = false;
       realtimeWasUsedRef.current = false;
+      setTranscribeProgress(null);
       setTranscribeError(null);
       setLiveSegments([]);
       const resolvedNote = targetNote ?? activeNote;
       const resolvedNoteId = resolvedNote?.id || activeNoteId;
+      recordingHadExistingContentRef.current = Boolean(
+        (resolvedNote?.segments.length ?? 0) > 0 || resolvedNote?.audio_path?.trim()
+      );
       recordingBaseManualNotesRef.current = resolvedNote?.manual_notes ?? '';
       setRecordingNoteId(resolvedNoteId);
       if (!isTauriRuntime()) return;
@@ -477,6 +494,7 @@ export function useRecordingLifecycle({
     } catch (e) {
       if (recStateRef.current !== 'recording' && recStateRef.current !== 'paused') {
         recordingNoteIdRef.current = null;
+        recordingHadExistingContentRef.current = false;
         setRecordingNoteId(null);
       }
       setBannerMessage(sanitizeUserErrorText(e), 'error');
@@ -487,6 +505,8 @@ export function useRecordingLifecycle({
 
   const handleStartRecordingWithTitle = async (title: string) => {
     if (!ensureRecordingAsrReady()) return;
+    recordingHadExistingContentRef.current = false;
+    setTranscribeProgress(null);
     const note = createEmptyNote(recordingSpaceId || 'personal');
     note.title = title;
     if (isTauriRuntime()) {
@@ -522,6 +542,8 @@ export function useRecordingLifecycle({
       return;
     }
     setRecStatus(INITIAL_RECORDING_STATUS);
+    const hadExistingContent = recordingHadExistingContentRef.current;
+    recordingHadExistingContentRef.current = false;
     const latestSnap = snapshotRef.current;
     const latestRecNoteId = preStopRecordingNoteId || recordingNoteIdRef.current;
     const latestActiveNoteId = activeNoteIdRef.current;
@@ -585,6 +607,9 @@ export function useRecordingLifecycle({
       }
 
       if (finalStatus.temp_wav_path) {
+        transcribingNoteIdRef.current = targetNote.id;
+        setTranscribingNoteId(targetNote.id);
+        setTranscribeProgress(null);
         setTranscribing(true);
         setTranscribeError(null);
         let noteForAutoSummary: Note | null = null;
@@ -593,7 +618,7 @@ export function useRecordingLifecycle({
           const updatedNote = await apiTranscribeRecording(
             finalStatus.temp_wav_path,
             targetNote.id,
-            Boolean(existing),
+            hadExistingContent,
             capturedLiveSegments,
             realtimeUsed
           );
@@ -649,6 +674,9 @@ export function useRecordingLifecycle({
           }));
         } finally {
           finalizingNoteIdsRef.current.delete(targetNote.id);
+          transcribingNoteIdRef.current = null;
+          setTranscribingNoteId(null);
+          setTranscribeProgress(null);
           setTranscribing(false);
         }
         if (noteForAutoSummary) {
@@ -685,6 +713,9 @@ export function useRecordingLifecycle({
 
   const handleRetranscribeNote = async (noteId: string) => {
     if (!isTauriRuntime()) return;
+    transcribingNoteIdRef.current = noteId;
+    setTranscribingNoteId(noteId);
+    setTranscribeProgress(null);
     setTranscribing(true);
     setTranscribeError(null);
     finalizingNoteIdsRef.current.add(noteId);
@@ -700,6 +731,9 @@ export function useRecordingLifecycle({
       setTranscribeError(String(err));
     } finally {
       finalizingNoteIdsRef.current.delete(noteId);
+      transcribingNoteIdRef.current = null;
+      setTranscribingNoteId(null);
+      setTranscribeProgress(null);
       setTranscribing(false);
     }
     if (completedNote) {
@@ -723,6 +757,9 @@ export function useRecordingLifecycle({
     const nextSnap = await apiSaveNote(newNote);
     setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
     setActiveNoteId(newNote.id);
+    transcribingNoteIdRef.current = newNote.id;
+    setTranscribingNoteId(newNote.id);
+    setTranscribeProgress(null);
     setTranscribing(true);
     let completedNote: Note | null = null;
     try {
@@ -738,6 +775,9 @@ export function useRecordingLifecycle({
     } catch (err) {
       setTranscribeError(String(err));
     } finally {
+      transcribingNoteIdRef.current = null;
+      setTranscribingNoteId(null);
+      setTranscribeProgress(null);
       setTranscribing(false);
     }
     if (completedNote) {
@@ -761,6 +801,9 @@ export function useRecordingLifecycle({
     const nextSnap = await apiSaveNote(newNote);
     setSnapshot((prev) => mergePreservingBusyNotes(prev, nextSnap));
     setActiveNoteId(newNote.id);
+    transcribingNoteIdRef.current = newNote.id;
+    setTranscribingNoteId(newNote.id);
+    setTranscribeProgress(null);
     setTranscribing(true);
     let completedNote: Note | null = null;
     try {
@@ -774,6 +817,9 @@ export function useRecordingLifecycle({
     } catch (err) {
       setTranscribeError(String(err));
     } finally {
+      transcribingNoteIdRef.current = null;
+      setTranscribingNoteId(null);
+      setTranscribeProgress(null);
       setTranscribing(false);
     }
     if (completedNote) {
@@ -818,6 +864,7 @@ export function useRecordingLifecycle({
     effectiveSourceMode,
     localDeviceId,
     transcribing,
+    transcribingNoteId,
     transcribeProgress,
     transcribeError,
     recordingStartError,
