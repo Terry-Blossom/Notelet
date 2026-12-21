@@ -553,14 +553,17 @@ pub struct LiveChunkQueue {
 
 #[allow(dead_code)]
 impl LiveChunkQueue {
-    pub fn push_bounded(&mut self, job: PendingLiveChunk) {
+    pub fn push_bounded(&mut self, job: PendingLiveChunk) -> bool {
+        let mut dropped = false;
         self.inner.push_back(job);
         while self.inner.len() > MAX_LIVE_CHUNK_QUEUE {
             if let Some(old) = self.inner.pop_front() {
                 let _ = std::fs::remove_file(&old.chunk_path);
                 eprintln!("[stepfun] live chunk queue full; dropped oldest pending chunk");
+                dropped = true;
             }
         }
+        dropped
     }
 
     pub fn pop_front(&mut self) -> Option<PendingLiveChunk> {
@@ -591,10 +594,13 @@ impl LiveChunkQueue {
         self.inner.len()
     }
 
-    pub fn drain_remove_files(&mut self) {
+    pub fn drain_remove_files(&mut self) -> usize {
+        let mut count = 0;
         while let Some(old) = self.inner.pop_front() {
             let _ = std::fs::remove_file(&old.chunk_path);
+            count += 1;
         }
+        count
     }
 }
 
@@ -1048,17 +1054,29 @@ mod tests {
         let mut q = LiveChunkQueue::default();
         let dir = std::env::temp_dir().join(format!("stepfun_q_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        let mut dropped_count = 0usize;
         for i in 0..MAX_LIVE_CHUNK_QUEUE + 3 {
             let p = dir.join(format!("c{i}.wav"));
             fs::write(&p, b"x").unwrap();
-            q.push_bounded(PendingLiveChunk {
+            let dropped = q.push_bounded(PendingLiveChunk {
                 chunk_path: p,
                 elapsed_ms: i as u64 * 1000,
                 chunk_span_ms: 5000,
                 attempts: 0,
             });
+            if i < MAX_LIVE_CHUNK_QUEUE {
+                assert!(!dropped, "unexpected drop at index {i}");
+            } else {
+                assert!(dropped, "expected drop at index {i}");
+                dropped_count += 1;
+            }
         }
-        assert!(q.len() <= MAX_LIVE_CHUNK_QUEUE);
+        assert_eq!(dropped_count, 3);
+        assert_eq!(q.len(), MAX_LIVE_CHUNK_QUEUE);
+        let drained = q.drain_remove_files();
+        assert_eq!(drained, MAX_LIVE_CHUNK_QUEUE);
+        assert!(q.is_empty());
+        assert_eq!(q.drain_remove_files(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

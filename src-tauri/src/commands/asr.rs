@@ -108,6 +108,18 @@ pub(crate) fn remove_managed_temp_recording(path_str: &str) {
     }
 }
 
+pub(crate) fn should_skip_full_transcribe(
+    realtime_used: bool,
+    has_live_segments: bool,
+    had_live_gap: bool,
+) -> bool {
+    realtime_used && has_live_segments && !had_live_gap
+}
+
+fn take_live_gap(state: &AppState, note_id: &str) -> bool {
+    crate::commands::recording::remove_live_gap(&state.live_gap_note_ids, note_id)
+}
+
 pub(crate) fn apply_transcription_result_to_note(latest: &mut Note, note: Note) {
     latest.segments = note.segments;
     latest.audio_path = note.audio_path;
@@ -278,10 +290,12 @@ pub async fn transcribe_recording(
     let live_segments = live_segments.unwrap_or_default();
     let realtime_used = realtime_used.unwrap_or(false);
     let has_live_segments = !live_segments.is_empty();
+    let had_live_gap = take_live_gap(state.inner(), &note.id);
+    let ws_result_opt = if had_live_gap { None } else { ws_result_opt };
 
     let transcribe_res = if let Some(ws_res) = ws_result_opt {
         Ok((ws_res.segments, true, ws_res.model_label))
-    } else if realtime_used && has_live_segments {
+    } else if should_skip_full_transcribe(realtime_used, has_live_segments, had_live_gap) {
         let _ = app.emit(
             "asr-transcribe-progress",
             serde_json::json!({
@@ -306,12 +320,17 @@ pub async fn transcribe_recording(
             None
         };
         let transcribe_input = trimmed_vad_path.as_deref().unwrap_or(&path);
+        let progress_label = if had_live_gap {
+            "欠落区間を補完するため全体を再文字起こし中..."
+        } else {
+            "文字起こし中..."
+        };
         let _ = app.emit(
             "asr-transcribe-progress",
             serde_json::json!({
                 "note_id": note.id,
                 "progress": 20,
-                "label": "文字起こし中..."
+                "label": progress_label
             }),
         );
         {
@@ -776,6 +795,35 @@ pub(crate) mod tests {
         assert_eq!(latest.duration_sec, 12);
         assert_eq!(latest.manual_notes, "keep");
         assert_eq!(latest.segments.len(), 1);
+    }
+
+    #[test]
+    fn should_skip_full_transcribe_respects_live_gap() {
+        assert!(!should_skip_full_transcribe(false, false, false));
+        assert!(!should_skip_full_transcribe(false, false, true));
+        assert!(!should_skip_full_transcribe(false, true, false));
+        assert!(!should_skip_full_transcribe(false, true, true));
+        assert!(!should_skip_full_transcribe(true, false, false));
+        assert!(!should_skip_full_transcribe(true, false, true));
+        assert!(should_skip_full_transcribe(true, true, false));
+        assert!(!should_skip_full_transcribe(true, true, true));
+    }
+
+    #[test]
+    fn live_gap_flag_insert_remove_clear_lifecycle() {
+        let gap_ids = std::sync::Mutex::new(std::collections::HashSet::new());
+
+        assert!(!crate::commands::recording::insert_live_gap(&gap_ids, "   "));
+        assert!(crate::commands::recording::insert_live_gap(&gap_ids, "note-1"));
+        assert!(!crate::commands::recording::insert_live_gap(&gap_ids, "note-1"));
+        assert!(crate::commands::recording::insert_live_gap(&gap_ids, "note-2"));
+
+        assert!(crate::commands::recording::remove_live_gap(&gap_ids, "note-1"));
+        assert!(!crate::commands::recording::remove_live_gap(&gap_ids, "note-1"));
+        assert!(!crate::commands::recording::remove_live_gap(&gap_ids, "missing"));
+
+        assert!(crate::commands::recording::remove_live_gap(&gap_ids, "note-2"));
+        assert!(gap_ids.lock().unwrap().is_empty());
     }
 
     #[test]

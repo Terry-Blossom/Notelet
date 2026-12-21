@@ -46,6 +46,7 @@ pub(crate) struct AppState {
     pub(crate) sse_manager: Arc<crate::sync::sse::SseManager>,
     pub(crate) soniox_ws_tx: Mutex<Option<tokio::sync::mpsc::Sender<asr::SonioxStreamMsg>>>,
     pub(crate) soniox_ws_result: Mutex<Option<tokio::sync::oneshot::Receiver<asr::SonioxRealtimeSessionResult>>>,
+    pub(crate) live_gap_note_ids: Mutex<std::collections::HashSet<String>>,
 }
 
 pub(crate) fn lock_data(state: &AppState) -> std::sync::MutexGuard<'_, AppDataSnapshot> {
@@ -148,6 +149,7 @@ pub fn run() {
         sse_manager: Arc::new(crate::sync::sse::SseManager::new()),
         soniox_ws_tx: Mutex::new(None),
         soniox_ws_result: Mutex::new(None),
+        live_gap_note_ids: Mutex::new(std::collections::HashSet::new()),
     };
 
     let builder = tauri::Builder::default();
