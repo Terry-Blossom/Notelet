@@ -71,7 +71,12 @@ pub fn note_context_text(note: &Note) -> String {
 
 const DEFAULT_LLM_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_LLM_CONNECT_TIMEOUT_MS: u64 = 20_000;
-const DEFAULT_LLM_POOL_IDLE_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_LLM_POOL_IDLE_TIMEOUT_SECS: u64 = 15;
+const LLM_TRANSIENT_DISCONNECT_MAX_RETRIES: u32 = 2;
+#[cfg(not(test))]
+const LLM_RETRY_BACKOFF_MS: &[u64] = &[300, 800];
+#[cfg(test)]
+const LLM_RETRY_BACKOFF_MS: &[u64] = &[10, 20];
 const LONG_PROMPT_STREAM_THRESHOLD_CHARS: usize = 12_000;
 const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 120_000;
 const SUMMARY_CHUNK_THRESHOLD_CHARS: usize = 24_000;
@@ -277,6 +282,112 @@ fn format_llm_timeout_error(formatted: &str, timeout_ms: u64) -> String {
     let clean = sanitize_error_message(formatted);
     let hint = format_timeout_hint(timeout_ms);
     format!("{clean}{hint}")
+}
+
+fn is_transient_llm_disconnect_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("[timeout")
+        || lower.contains("タイムアウトしました")
+        || lower.contains("timeout")
+    {
+        return false;
+    }
+    crate::asr::is_soniox_transient_disconnect(msg)
+        || lower.contains("unexpected-eof")
+        || lower.contains("incomplete message")
+        || lower.contains("connection closed before message completed")
+        || lower.contains("end of file before message length reached")
+        || lower.contains("sendrequest")
+}
+
+fn format_llm_disconnect_hint() -> &'static str {
+    " — 接続が途中で切断されました（再試行後も解消しませんでした）。ネットワーク状態やプロキシ・エンドポイントの安定性を確認して再度お試しください。"
+}
+
+fn format_llm_disconnect_error(msg: &str) -> String {
+    let clean = sanitize_error_message(msg);
+    if clean.contains("接続が途中で切断されました") {
+        clean
+    } else {
+        format!("{clean}{}", format_llm_disconnect_hint())
+    }
+}
+
+fn llm_retry_backoff(attempt: u32) -> std::time::Duration {
+    let idx = (attempt as usize).min(LLM_RETRY_BACKOFF_MS.len().saturating_sub(1));
+    std::time::Duration::from_millis(LLM_RETRY_BACKOFF_MS.get(idx).copied().unwrap_or(0))
+}
+
+async fn send_with_disconnect_retry_budget<F>(
+    mut build_request: F,
+    error_prefix: &str,
+    timeout_ms: u64,
+    attempts_used: &mut u32,
+    force_close_initial: bool,
+) -> Result<reqwest::Response, String>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    loop {
+        let force_close = force_close_initial || *attempts_used >= 1;
+        let mut req = build_request();
+        if force_close {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        match req.send().await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                let formatted = crate::asr::format_reqwest_error(error_prefix, &err);
+                let is_disconnect = !err.is_timeout()
+                    && (err.is_connect() || is_transient_llm_disconnect_message(&formatted));
+                if is_disconnect && *attempts_used < LLM_TRANSIENT_DISCONNECT_MAX_RETRIES {
+                    let backoff = llm_retry_backoff(*attempts_used);
+                    *attempts_used += 1;
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                if err.is_timeout() {
+                    return Err(format_llm_timeout_error(&formatted, timeout_ms));
+                }
+                if is_disconnect {
+                    return Err(format_llm_disconnect_error(&formatted));
+                }
+                return Err(sanitize_error_message(&formatted));
+            }
+        }
+    }
+}
+
+async fn send_with_disconnect_retry<F>(
+    build_request: F,
+    error_prefix: &str,
+    timeout_ms: u64,
+) -> Result<reqwest::Response, String>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let mut attempts_used = 0u32;
+    send_with_disconnect_retry_budget(
+        build_request,
+        error_prefix,
+        timeout_ms,
+        &mut attempts_used,
+        false,
+    )
+    .await
+}
+
+enum LlmReadError {
+    Disconnect(String),
+    Other(String),
+}
+
+impl LlmReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Disconnect(msg) | Self::Other(msg) => msg,
+        }
+    }
 }
 
 fn format_reqwest_error_sanitized(prefix: &str, err: &reqwest::Error) -> String {
@@ -547,22 +658,35 @@ async fn next_resp_chunk_with_timeout(
     status: reqwest::StatusCode,
     ct_display: &str,
     provider_label: &str,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, LlmReadError> {
     let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
-        return Err(format_llm_timeout_error(
+        return Err(LlmReadError::Other(format_llm_timeout_error(
             &format!("{provider_label} ストリーミング応答 [timeout, body]: 全体上限を超過"),
             total_timeout.as_millis() as u64,
-        ));
+        )));
     }
     let wait = idle_timeout.min(remaining);
     match tokio::time::timeout(wait, resp.chunk()).await {
         Ok(Ok(opt)) => Ok(opt.map(|b| b.to_vec())),
-        Ok(Err(e)) => Err(format_reqwest_error_sanitized_with_timeout(
-            &format!("{provider_label} 応答の読み取り失敗 (HTTP {status}, Content-Type: {ct_display})"),
-            &e,
-            total_timeout.as_millis() as u64,
-        )),
+        Ok(Err(e)) => {
+            let formatted = crate::asr::format_reqwest_error(
+                &format!(
+                    "{provider_label} 応答の読み取り失敗 (HTTP {status}, Content-Type: {ct_display})"
+                ),
+                &e,
+            );
+            if e.is_timeout() {
+                return Err(LlmReadError::Other(format_llm_timeout_error(
+                    &formatted,
+                    total_timeout.as_millis() as u64,
+                )));
+            }
+            if status.is_success() && is_transient_llm_disconnect_message(&formatted) {
+                return Err(LlmReadError::Disconnect(sanitize_error_message(&formatted)));
+            }
+            Err(LlmReadError::Other(sanitize_error_message(&formatted)))
+        }
         Err(_) => {
             let (timeout_ms, reason) = if wait == remaining {
                 (total_timeout.as_millis() as u64, "全体上限を超過")
@@ -572,10 +696,10 @@ async fn next_resp_chunk_with_timeout(
                     "チャンク受信がアイドル上限を超過",
                 )
             };
-            Err(format_llm_timeout_error(
+            Err(LlmReadError::Other(format_llm_timeout_error(
                 &format!("{provider_label} ストリーミング応答 [timeout, body]: {reason}"),
                 timeout_ms,
-            ))
+            )))
         }
     }
 }
@@ -585,7 +709,7 @@ async fn read_openai_compatible_stream_or_json(
     idle_timeout: std::time::Duration,
     total_timeout: std::time::Duration,
     provider_label: &str,
-) -> Result<String, String> {
+) -> Result<String, LlmReadError> {
     let status = resp.status();
     let content_type = response_content_type(&resp);
     let ct_display = if content_type.is_empty() {
@@ -610,12 +734,12 @@ async fn read_openai_compatible_stream_or_json(
         {
             raw_buf.extend_from_slice(&chunk);
         }
-        return Err(format_http_error_bytes(
+        return Err(LlmReadError::Other(format_http_error_bytes(
             status,
             &content_type,
             &raw_buf,
             provider_label,
-        ));
+        )));
     }
 
     let mut is_sse = content_type.contains("text/event-stream");
@@ -649,11 +773,14 @@ async fn read_openai_compatible_stream_or_json(
                 &mut accumulated,
                 &mut saw_reasoning,
                 provider_label,
-            )?
+            )
+            .map_err(LlmReadError::Other)?
         {
             let trimmed = accumulated.trim().to_string();
             if trimmed.is_empty() && saw_reasoning {
-                return Err(format_reasoning_only_error(provider_label));
+                return Err(LlmReadError::Other(format_reasoning_only_error(
+                    provider_label,
+                )));
             }
             return Ok(trimmed);
         }
@@ -662,19 +789,24 @@ async fn read_openai_compatible_stream_or_json(
     if is_sse {
         if !raw_buf.is_empty() {
             let tail = String::from_utf8_lossy(&raw_buf);
-            let _ = parse_openai_sse_line(&tail, &mut accumulated, &mut saw_reasoning, provider_label)?;
+            let _ = parse_openai_sse_line(&tail, &mut accumulated, &mut saw_reasoning, provider_label);
         }
         let trimmed = accumulated.trim().to_string();
         if trimmed.is_empty() && saw_reasoning {
-            return Err(format_reasoning_only_error(provider_label));
+            return Err(LlmReadError::Other(format_reasoning_only_error(
+                provider_label,
+            )));
         }
         return Ok(trimmed);
     }
 
-    let v = parse_json_response_bytes(status, &content_type, &raw_buf, provider_label)?;
+    let v = parse_json_response_bytes(status, &content_type, &raw_buf, provider_label)
+        .map_err(LlmReadError::Other)?;
     let text = extract_openai_message_text(&v);
     if text.is_empty() && has_openai_reasoning_only(&v) {
-        return Err(format_reasoning_only_error(provider_label));
+        return Err(LlmReadError::Other(format_reasoning_only_error(
+            provider_label,
+        )));
     }
     Ok(text)
 }
@@ -696,7 +828,11 @@ fn strip_leading_sse_comments(raw: &str) -> &str {
     }
 }
 
-async fn read_json_response(resp: reqwest::Response, provider_label: &str) -> Result<Value, String> {
+async fn read_json_response_with_timeout(
+    resp: reqwest::Response,
+    provider_label: &str,
+    timeout_ms: u64,
+) -> Result<Value, LlmReadError> {
     let status = resp.status();
     let content_type = response_content_type(&resp);
     let ct_display = if content_type.is_empty() {
@@ -706,12 +842,28 @@ async fn read_json_response(resp: reqwest::Response, provider_label: &str) -> Re
     };
 
     let bytes = resp.bytes().await.map_err(|e| {
-        format_reqwest_error_sanitized(
-            &format!("{provider_label} 応答の読み取り失敗 (HTTP {status}, Content-Type: {ct_display})"),
+        let formatted = crate::asr::format_reqwest_error(
+            &format!(
+                "{provider_label} 応答の読み取り失敗 (HTTP {status}, Content-Type: {ct_display})"
+            ),
             &e,
-        )
+        );
+        if e.is_timeout() {
+            LlmReadError::Other(format_llm_timeout_error(&formatted, timeout_ms))
+        } else if status.is_success() && is_transient_llm_disconnect_message(&formatted) {
+            LlmReadError::Disconnect(sanitize_error_message(&formatted))
+        } else {
+            LlmReadError::Other(sanitize_error_message(&formatted))
+        }
     })?;
     parse_json_response_bytes(status, &content_type, &bytes, provider_label)
+        .map_err(LlmReadError::Other)
+}
+
+async fn read_json_response(resp: reqwest::Response, provider_label: &str) -> Result<Value, String> {
+    read_json_response_with_timeout(resp, provider_label, DEFAULT_LLM_TIMEOUT_MS)
+        .await
+        .map_err(LlmReadError::into_message)
 }
 
 fn extract_openai_message_text(v: &Value) -> String {
@@ -892,81 +1044,136 @@ async fn call_openai_compatible_endpoint_with_opts(
     if let Some(limit) = max_tokens {
         body["max_tokens"] = json!(limit);
     }
-    let mut req = client
-        .post(&url)
-        .header(reqwest::header::ACCEPT, accept_header)
-        .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
-        .header("X-Title", "Notelet")
-        .json(&body);
-    if !key.is_empty() {
-        req = req.bearer_auth(&key);
-    }
-    let resp = req.send().await.map_err(|e| {
-        format_reqwest_error_sanitized_with_timeout(
-            &format!("OpenAI 互換 API 通信エラー ({url})"),
-            &e,
-            timeout_ms,
-        )
-    })?;
+    let send_prefix = format!("OpenAI 互換 API 通信エラー ({url})");
+    let mut attempts_used = 0u32;
+    let mut force_close_next = false;
 
-    if use_stream && resp.status() == reqwest::StatusCode::BAD_REQUEST {
-        let status = resp.status();
-        let content_type = response_content_type(&resp);
-        let err_bytes = resp.bytes().await.map_err(|e| {
-            format_reqwest_error_sanitized_with_timeout(
-                &format!("OpenAI 互換 API 応答の読み取り失敗 (HTTP {status})"),
-                &e,
-                timeout_ms,
-            )
-        })?;
-        if String::from_utf8_lossy(&err_bytes)
-            .to_ascii_lowercase()
-            .contains("stream")
-        {
-            let mut fallback_body = body;
-            fallback_body["stream"] = json!(false);
-            let mut fallback_req = client
-                .post(&url)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
-                .header("X-Title", "Notelet")
-                .json(&fallback_body);
-            if !key.is_empty() {
-                fallback_req = fallback_req.bearer_auth(&key);
-            }
-            let fallback_resp = fallback_req.send().await.map_err(|e| {
+    loop {
+        let resp = send_with_disconnect_retry_budget(
+            || {
+                let mut req = client
+                    .post(&url)
+                    .header(reqwest::header::ACCEPT, accept_header)
+                    .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
+                    .header("X-Title", "Notelet")
+                    .json(&body);
+                if !key.is_empty() {
+                    req = req.bearer_auth(&key);
+                }
+                req
+            },
+            &send_prefix,
+            timeout_ms,
+            &mut attempts_used,
+            force_close_next,
+        )
+        .await?;
+
+        if use_stream && resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            let status = resp.status();
+            let content_type = response_content_type(&resp);
+            let err_bytes = resp.bytes().await.map_err(|e| {
                 format_reqwest_error_sanitized_with_timeout(
-                    &format!("OpenAI 互換 API 通信エラー ({url})"),
+                    &format!("OpenAI 互換 API 応答の読み取り失敗 (HTTP {status})"),
                     &e,
                     timeout_ms,
                 )
             })?;
-            let v = read_json_response(fallback_resp, "OpenAI 互換 API").await?;
-            let text = extract_openai_message_text(&v);
-            if text.is_empty() && has_openai_reasoning_only(&v) {
-                return Err(format_reasoning_only_error("OpenAI 互換 API"));
+            if String::from_utf8_lossy(&err_bytes)
+                .to_ascii_lowercase()
+                .contains("stream")
+            {
+                let mut fallback_body = body.clone();
+                fallback_body["stream"] = json!(false);
+                loop {
+                    let fallback_resp = send_with_disconnect_retry_budget(
+                        || {
+                            let mut fallback_req = client
+                                .post(&url)
+                                .header(reqwest::header::ACCEPT, "application/json")
+                                .header("HTTP-Referer", "https://github.com/Terry-Blossom/Notelet")
+                                .header("X-Title", "Notelet")
+                                .json(&fallback_body);
+                            if !key.is_empty() {
+                                fallback_req = fallback_req.bearer_auth(&key);
+                            }
+                            fallback_req
+                        },
+                        &send_prefix,
+                        timeout_ms,
+                        &mut attempts_used,
+                        force_close_next,
+                    )
+                    .await?;
+                    match read_json_response_with_timeout(
+                        fallback_resp,
+                        "OpenAI 互換 API",
+                        timeout_ms,
+                    )
+                    .await
+                    {
+                        Ok(v) => {
+                            let text = extract_openai_message_text(&v);
+                            if text.is_empty() && has_openai_reasoning_only(&v) {
+                                return Err(format_reasoning_only_error("OpenAI 互換 API"));
+                            }
+                            return Ok(text);
+                        }
+                        Err(LlmReadError::Disconnect(msg)) => {
+                            if attempts_used < LLM_TRANSIENT_DISCONNECT_MAX_RETRIES {
+                                let backoff = llm_retry_backoff(attempts_used);
+                                attempts_used += 1;
+                                force_close_next = true;
+                                tokio::time::sleep(backoff).await;
+                                continue;
+                            }
+                            return Err(format_llm_disconnect_error(&msg));
+                        }
+                        Err(LlmReadError::Other(msg)) => return Err(msg),
+                    }
+                }
             }
-            return Ok(text);
+            return Err(format_http_error_bytes(
+                status,
+                &content_type,
+                &err_bytes,
+                "OpenAI 互換 API",
+            ));
         }
-        return Err(format_http_error_bytes(
-            status,
-            &content_type,
-            &err_bytes,
-            "OpenAI 互換 API",
-        ));
-    }
 
-    if use_stream {
-        let idle = std::time::Duration::from_millis(timeout_ms.min(idle_timeout_ms).max(50));
-        let total = std::time::Duration::from_millis(timeout_ms.max(50));
-        read_openai_compatible_stream_or_json(resp, idle, total, "OpenAI 互換 API").await
-    } else {
-        let v = read_json_response(resp, "OpenAI 互換 API").await?;
-        let text = extract_openai_message_text(&v);
-        if text.is_empty() && has_openai_reasoning_only(&v) {
-            return Err(format_reasoning_only_error("OpenAI 互換 API"));
+        let read_res = if use_stream {
+            let idle = std::time::Duration::from_millis(timeout_ms.min(idle_timeout_ms).max(50));
+            let total = std::time::Duration::from_millis(timeout_ms.max(50));
+            read_openai_compatible_stream_or_json(resp, idle, total, "OpenAI 互換 API").await
+        } else {
+            read_json_response_with_timeout(resp, "OpenAI 互換 API", timeout_ms)
+                .await
+                .and_then(|v| {
+                    let text = extract_openai_message_text(&v);
+                    if text.is_empty() && has_openai_reasoning_only(&v) {
+                        Err(LlmReadError::Other(format_reasoning_only_error(
+                            "OpenAI 互換 API",
+                        )))
+                    } else {
+                        Ok(text)
+                    }
+                })
+        };
+
+        match read_res {
+            Ok(text) => return Ok(text),
+            Err(LlmReadError::Disconnect(msg)) => {
+                if attempts_used < LLM_TRANSIENT_DISCONNECT_MAX_RETRIES {
+                    let backoff = llm_retry_backoff(attempts_used);
+                    attempts_used += 1;
+                    force_close_next = true;
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                return Err(format_llm_disconnect_error(&msg));
+            }
+            Err(LlmReadError::Other(msg)) => return Err(msg),
         }
-        Ok(text)
     }
 }
 
@@ -1055,20 +1262,18 @@ async fn call_llm_with_config(
             if let Some(limit) = max_tokens {
                 body["max_tokens"] = json!(limit);
             }
-            let resp = client
-                .post(&endpoints.openai)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .bearer_auth(key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| {
-                    format_reqwest_error_sanitized_with_timeout(
-                        "OpenAI 通信エラー",
-                        &e,
-                        endpoints.timeout_ms,
-                    )
-                })?;
+            let resp = send_with_disconnect_retry(
+                || {
+                    client
+                        .post(&endpoints.openai)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .bearer_auth(&key)
+                        .json(&body)
+                },
+                "OpenAI 通信エラー",
+                endpoints.timeout_ms,
+            )
+            .await?;
             let v = read_json_response(resp, "OpenAI API").await?;
             Ok(extract_openai_message_text(&v))
         }
@@ -1099,27 +1304,26 @@ async fn call_llm_with_config(
                 .ok_or_else(|| "Anthropic APIキーが未設定です。".to_string())?,
             };
             let model = resolve_provider_model("anthropic", &settings.llm_model);
-            let resp = client
-                .post(&endpoints.anthropic)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&json!({
-                    "model": model,
-                    "stream": false,
-                    "max_tokens": max_tokens.unwrap_or(2048),
-                    "system": system_prompt,
-                    "messages": [{ "role": "user", "content": user_prompt }]
-                }))
-                .send()
-                .await
-                .map_err(|e| {
-                    format_reqwest_error_sanitized_with_timeout(
-                        "Anthropic 通信エラー",
-                        &e,
-                        endpoints.timeout_ms,
-                    )
-                })?;
+            let body = json!({
+                "model": model,
+                "stream": false,
+                "max_tokens": max_tokens.unwrap_or(2048),
+                "system": system_prompt,
+                "messages": [{ "role": "user", "content": user_prompt }]
+            });
+            let resp = send_with_disconnect_retry(
+                || {
+                    client
+                        .post(&endpoints.anthropic)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .header("x-api-key", &key)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&body)
+                },
+                "Anthropic 通信エラー",
+                endpoints.timeout_ms,
+            )
+            .await?;
             let v = read_json_response(resp, "Anthropic API").await?;
             Ok(extract_anthropic_text(&v))
         }
@@ -1133,26 +1337,25 @@ async fn call_llm_with_config(
             let model = resolve_provider_model("gemini", &settings.llm_model);
             let base = endpoints.gemini_base.trim_end_matches('/');
             let url = format!("{base}/{model}:generateContent");
-            let resp = client
-                .post(&url)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header("x-goog-api-key", &key)
-                .json(&json!({
-                    "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                    "contents": [{ "parts": [{ "text": user_prompt }] }],
-                    "generationConfig": {
-                        "maxOutputTokens": max_tokens.unwrap_or(2048)
-                    }
-                }))
-                .send()
-                .await
-                .map_err(|e| {
-                    format_reqwest_error_sanitized_with_timeout(
-                        "Gemini 通信エラー",
-                        &e,
-                        endpoints.timeout_ms,
-                    )
-                })?;
+            let body = json!({
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                "contents": [{ "parts": [{ "text": user_prompt }] }],
+                "generationConfig": {
+                    "maxOutputTokens": max_tokens.unwrap_or(2048)
+                }
+            });
+            let resp = send_with_disconnect_retry(
+                || {
+                    client
+                        .post(&url)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .header("x-goog-api-key", &key)
+                        .json(&body)
+                },
+                "Gemini 通信エラー",
+                endpoints.timeout_ms,
+            )
+            .await?;
             let v = read_json_response(resp, "Gemini API").await?;
             Ok(extract_gemini_text(&v))
         }
@@ -4484,6 +4687,415 @@ mod tests {
         );
         assert!(ctx.contains("発言099"), "latest segment must be retained");
         assert!(!ctx.contains("発言000"), "oldest segment should be trimmed");
+    }
+
+    #[test]
+    fn pool_idle_timeout_is_15_seconds() {
+        assert_eq!(DEFAULT_LLM_POOL_IDLE_TIMEOUT_SECS, 15);
+    }
+
+    #[test]
+    fn is_transient_llm_disconnect_message_classifies_disconnects_and_rejects_others() {
+        let real_err = "OpenAI 互換 API 通信エラー (https://api.commandcode.ai/provider/v1/chat/completions) [request]: error sending request for url (https://api.commandcode.ai/provider/v1/chat/completions) -> client error (SendRequest) -> connection error -> peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+        assert!(is_transient_llm_disconnect_message(real_err));
+        assert!(is_transient_llm_disconnect_message("close_notify"));
+        assert!(is_transient_llm_disconnect_message("unexpected-eof"));
+        assert!(is_transient_llm_disconnect_message("unexpected eof"));
+        assert!(is_transient_llm_disconnect_message("UnexpectedEof"));
+        assert!(is_transient_llm_disconnect_message("connection reset by peer"));
+        assert!(is_transient_llm_disconnect_message("broken pipe"));
+        assert!(is_transient_llm_disconnect_message("incomplete message"));
+        assert!(is_transient_llm_disconnect_message(
+            "connection closed before message completed"
+        ));
+        assert!(is_transient_llm_disconnect_message(
+            "end of file before message length reached"
+        ));
+        assert!(is_transient_llm_disconnect_message("client error (SendRequest)"));
+
+        // Must reject timeouts, auth errors, empty responses, JSON parse errors, empty string
+        assert!(!is_transient_llm_disconnect_message(
+            "OpenAI 互換 API 通信エラー [timeout, request]: operation timed out"
+        ));
+        assert!(!is_transient_llm_disconnect_message(
+            "OpenAI 互換 API — タイムアウトしました（上限 300 秒）"
+        ));
+        assert!(!is_transient_llm_disconnect_message(
+            "unexpected eof after timeout"
+        ));
+        assert!(!is_transient_llm_disconnect_message(
+            "OpenAI 互換 API エラー (401): Unauthorized"
+        ));
+        assert!(!is_transient_llm_disconnect_message(
+            "OpenAI 互換 API から空の応答が返されました (HTTP 200 OK)"
+        ));
+        assert!(!is_transient_llm_disconnect_message(
+            "OpenAI 互換 API 応答解析失敗 (HTTP 200 OK): expected value"
+        ));
+        assert!(!is_transient_llm_disconnect_message(""));
+
+        let formatted = format_llm_disconnect_error(
+            "OpenAI 互換 API 通信エラー (https://api.example.com/v1/chat/completions?key=AIzaSecretEofKey12345) [request]: SendRequest -> unexpected-eof",
+        );
+        assert!(formatted.contains("[request]"));
+        assert!(formatted.contains("https://api.example.com/v1/chat/completions"));
+        assert!(formatted.contains(format_llm_disconnect_hint()));
+        assert!(!formatted.contains("AIzaSecretEofKey12345"));
+        assert!(formatted.contains("[REDACTED]"));
+        // Calling again must not double-append the hint
+        assert_eq!(format_llm_disconnect_error(&formatted), formatted);
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_retries_short_json_on_immediate_eof_with_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&requests);
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+
+        let handle = tokio::spawn(async move {
+            for attempt in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    accepted_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Drop immediately with empty EOF
+                        drop(socket);
+                        continue;
+                    }
+                    let raw_req = read_full_http_request(&mut socket).await;
+                    reqs_clone.lock().unwrap().push(raw_req);
+                    let body =
+                        json!({ "choices": [{ "message": { "content": "再試行で成功" } }] })
+                            .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr}/v1"),
+        );
+        let out = call_llm_with_config(
+            &settings,
+            "sys",
+            "短文テスト",
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+            None,
+        )
+        .await
+        .expect("short JSON should retry once on immediate EOF and succeed");
+
+        let reqs = requests.lock().unwrap().clone();
+        handle.abort();
+
+        assert_eq!(out, "再試行で成功");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].to_ascii_lowercase().contains("connection: close"),
+            "retry request must include Connection: close, got:\n{}",
+            reqs[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_retries_long_sse_on_immediate_eof_with_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&requests);
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+
+        let handle = tokio::spawn(async move {
+            for attempt in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    accepted_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        drop(socket);
+                        continue;
+                    }
+                    let raw_req = read_full_http_request(&mut socket).await;
+                    reqs_clone.lock().unwrap().push(raw_req);
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket
+                        .write_all(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"SSE再試行成功\"}}]}\n\n"
+                                .as_bytes(),
+                        )
+                        .await;
+                    let _ = socket.write_all(b"data: [DONE]\n\n").await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
+        let long_user = "長".repeat(LONG_PROMPT_STREAM_THRESHOLD_CHARS);
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr}/v1"),
+        );
+        let out = call_llm_with_config(
+            &settings,
+            "sys",
+            &long_user,
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+            None,
+        )
+        .await
+        .expect("long SSE should retry once on immediate EOF and succeed");
+
+        let reqs = requests.lock().unwrap().clone();
+        handle.abort();
+
+        assert_eq!(out, "SSE再試行成功");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("\"stream\":true"));
+        assert!(
+            reqs[0].to_ascii_lowercase().contains("connection: close"),
+            "SSE retry request must include Connection: close, got:\n{}",
+            reqs[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_retries_chunked_body_incomplete_message_with_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&requests);
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+
+        let handle = tokio::spawn(async move {
+            for attempt in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    accepted_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let raw_req = read_full_http_request(&mut socket).await;
+                    reqs_clone.lock().unwrap().push(raw_req);
+                    if attempt == 0 {
+                        // Send truncated chunked 200 OK body and drop socket
+                        let partial = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{\"choices\":[{\"message\":";
+                        let _ = socket.write_all(partial.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        drop(socket);
+                        continue;
+                    }
+                    let body =
+                        json!({ "choices": [{ "message": { "content": "本文途中切断から復帰" } }] })
+                            .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr}/v1"),
+        );
+        let out = call_llm_with_config(
+            &settings,
+            "sys",
+            "短文",
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+            None,
+        )
+        .await
+        .expect("incomplete chunked body should retry with Connection: close and succeed");
+
+        let reqs = requests.lock().unwrap().clone();
+        handle.abort();
+
+        assert_eq!(out, "本文途中切断から復帰");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1].to_ascii_lowercase().contains("connection: close"),
+            "body-read retry request must include Connection: close, got:\n{}",
+            reqs[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_fails_with_hint_after_three_consecutive_eof_drops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                accepted_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let settings = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr}/v1"),
+        );
+        let err = call_llm_with_config(
+            &settings,
+            "sys",
+            "連続切断",
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+            None,
+        )
+        .await
+        .expect_err("3 consecutive EOF drops must fail");
+        handle.abort();
+
+        let expected_url = format!("http://{addr}/v1/chat/completions");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            err.contains("[request]") || err.contains("[connect]"),
+            "expected diagnostic tag in error: {err}"
+        );
+        assert!(
+            err.contains(&expected_url),
+            "expected URL {expected_url} in error: {err}"
+        );
+        assert!(
+            err.contains(format_llm_disconnect_hint()),
+            "expected Japanese disconnect hint in error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_does_not_retry_timeout_401_or_500_with_disconnect_text() {
+        // 1. Timeout must NOT retry (attempts == 1)
+        let listener_to = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_to = listener_to.local_addr().unwrap();
+        let accepted_to = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_to_clone = Arc::clone(&accepted_to);
+        let handle_to = tokio::spawn(async move {
+            while let Ok((_socket, _)) = listener_to.accept().await {
+                accepted_to_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let s_to = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr_to}/v1"),
+        );
+        let ep_to = LlmEndpoints {
+            timeout_ms: 150,
+            ..LlmEndpoints::default()
+        };
+        let err_to = call_llm_with_config(&s_to, "sys", "usr", &ep_to, Some("mock-key"), None)
+            .await
+            .expect_err("timeout must error");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        handle_to.abort();
+
+        assert_eq!(accepted_to.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(err_to.contains("[timeout"), "got: {err_to}");
+        assert!(err_to.contains("タイムアウトしました"), "got: {err_to}");
+
+        // 2. HTTP 401 must NOT retry (attempts == 1)
+        let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = listener_401.local_addr().unwrap();
+        let accepted_401 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_401_clone = Arc::clone(&accepted_401);
+        let handle_401 = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_401.accept().await {
+                accepted_401_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_full_http_request(&mut socket).await;
+                let body = "{\"error\":\"unauthorized\"}";
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let s_401 = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr_401}/v1"),
+        );
+        let err_401 = call_llm_with_config(
+            &s_401,
+            "sys",
+            "usr",
+            &LlmEndpoints::default(),
+            Some("bad-key"),
+            None,
+        )
+        .await
+        .expect_err("401 must error");
+        handle_401.abort();
+
+        assert_eq!(accepted_401.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(err_401.contains("401"), "got: {err_401}");
+
+        // 3. HTTP 500 whose body mentions disconnect words must NOT retry (attempts == 1)
+        let listener_500 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_500 = listener_500.local_addr().unwrap();
+        let accepted_500 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_500_clone = Arc::clone(&accepted_500);
+        let handle_500 = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_500.accept().await {
+                accepted_500_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_full_http_request(&mut socket).await;
+                let body = "upstream connection reset without close_notify";
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let s_500 = cloud_only_settings(
+            "openai_compatible",
+            "openai/gpt-4o-mini",
+            &format!("http://{addr_500}/v1"),
+        );
+        let err_500 = call_llm_with_config(
+            &s_500,
+            "sys",
+            "usr",
+            &LlmEndpoints::default(),
+            Some("mock-key"),
+            None,
+        )
+        .await
+        .expect_err("500 must error");
+        handle_500.abort();
+
+        assert_eq!(accepted_500.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(err_500.contains("500"), "got: {err_500}");
     }
 }
 
